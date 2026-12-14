@@ -138,3 +138,28 @@ def test_cli_run_and_info(tmp_path, tiny_sample, capsys):
     assert main(["info", "-c", str(FILE_REPLAY.parent / "hackrf_1080p.yaml")]) == 0
     out = capsys.readouterr().out
     assert "px / element" in out and "authorized" in out
+
+
+def test_cu8_replay_matches_cf32(tmp_path, make_cfg, tiny_sample):
+    """rtl_sdr .cu8 captures replay directly and raster like the float original."""
+    iq = np.fromfile(tiny_sample, np.complex64)
+    scale = 100.0 / np.abs(iq).max()
+    u8 = np.empty(iq.size * 2, np.uint8)
+    u8[0::2] = np.clip(np.round(iq.real * scale + 127.5), 0, 255)
+    u8[1::2] = np.clip(np.round(iq.imag * scale + 127.5), 0, 255)
+    cu8 = tmp_path / "cap.cu8"
+    u8.tofile(cu8)
+    p = Pipeline(make_cfg(cu8), log=quiet)
+    p.run()
+    st = np.load(stage_dir(p.run_dir, "stack") / "stacked.npy")
+    gt = np.load(tiny_sample.with_suffix(".gt.npy"))[0]
+    assert corr(st, gt) > 0.75
+
+
+def test_pending_frames_not_dropped_at_end(make_cfg, scene_sample):
+    """A frame held as a possible scene change at the end of input is kept, not lost."""
+    p = Pipeline(make_cfg(scene_sample, **{"stack.n_frames": 16}), log=quiet)
+    p.run()
+    meta = json.loads((stage_dir(p.run_dir, "stack") / "stack_meta.json").read_text())
+    assert meta["n_frames_consumed"] == 16
+    assert sum(s["n_frames"] for s in meta["segments"]) == 16
