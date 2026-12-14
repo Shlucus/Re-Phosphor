@@ -84,6 +84,43 @@ def cmd_make_sample(args) -> int:
     return 0
 
 
+def cmd_simulate(args) -> int:
+    import numpy as np
+    from PIL import Image
+
+    from rephos.restore.degrade import EmanationParams, simulate_capture, text_screen, write_capture
+
+    cfg = _cfg(args)
+    t = cfg.target
+    if args.image:
+        img = Image.open(args.image).convert("L").resize(t.resolution, Image.LANCZOS)
+        img = np.asarray(img, np.uint8)
+    else:
+        img = text_screen(t, seed=args.seed, dark=args.dark)
+    p = EmanationParams(harmonic=cfg.capture.harmonic, sample_rate_sps=cfg.capture.sample_rate_sps,
+                        snr_db=args.snr_db, clock_ppm=args.clock_ppm, seed=args.seed)
+    iq = simulate_capture(img, t, args.frames, p)
+    out = Path(args.out or cfg.capture.source_path or "data/samples/sim.cf32")
+    write_capture(out, img, iq, {"generator": "rephos.restore.degrade", "frames": args.frames,
+                                 "snr_db": args.snr_db, "clock_ppm": args.clock_ppm,
+                                 "harmonic": p.harmonic, "sample_rate_sps": p.sample_rate_sps,
+                                 "seed": args.seed, "image": args.image})
+    print(f"wrote {out} ({len(iq)} samples) + {out.with_suffix('.gt.png')}")
+    return 0
+
+
+def cmd_demo(args) -> int:
+    from rephos.demo import montage
+
+    cfg = _cfg(args)
+    orig = args.original
+    if orig is None and cfg.capture.source_path:
+        orig = Path(cfg.capture.source_path).with_suffix(".gt.png")
+    crop = tuple(int(v) for v in args.crop.split("x")) if args.crop else None
+    print(f"wrote {montage(cfg, orig, crop)}")
+    return 0
+
+
 def cmd_hash(args) -> int:
     from rephos.io_utils import sha256_file
 
@@ -121,6 +158,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--snr-db", type=float, default=0.0)
     sp.add_argument("--scene-changes", default="", help="comma-separated frame indices")
     sp.set_defaults(fn=cmd_make_sample)
+
+    sp = with_cfg(sub.add_parser(
+        "simulate", help="simulate an HDMI emanation capture of a screen (uses target + capture)"))
+    sp.add_argument("--image", help="screenshot to transmit (default: generated text screen)")
+    sp.add_argument("--out", help="output .cf32 (default: capture.source_path)")
+    sp.add_argument("--frames", type=int, default=8)
+    sp.add_argument("--snr-db", type=float, default=10.0)
+    sp.add_argument("--clock-ppm", type=float, default=120.0, help="monitor clock error")
+    sp.add_argument("--dark", action="store_true", help="dark theme text screen")
+    sp.add_argument("--seed", type=int, default=0)
+    sp.set_defaults(fn=cmd_simulate)
+
+    sp = with_cfg(sub.add_parser("demo", help="side-by-side image of a run's stages"))
+    sp.add_argument("--original", help="ground-truth screen (default: <source>.gt.png)")
+    sp.add_argument("--crop", help="WxH top-left crop, e.g. 800x450")
+    sp.set_defaults(fn=cmd_demo)
 
     sp = sub.add_parser("hash", help="SHA-256 a file (chain of custody)")
     sp.add_argument("file")

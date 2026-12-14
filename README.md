@@ -58,7 +58,17 @@ rephos run -c configs/hackrf_1080p.yaml --set capture.backend=file_replay \
 # -> runs/hackrf_1080p/03_restore/restored.png
 ```
 
-No radio yet? Deep-TEMPEST also released its real captures (1600x900 PNGs, R = I, G = Q).
+No radio yet? Simulate one. `rephos simulate` TMDS-encodes a screen (a generated text screen,
+or `--image your_screenshot.png`), models what the HDMI cable leaks at a pixel-clock harmonic and
+writes the IQ an SDR would record, with clock error, carrier offset and noise:
+
+```bash
+rephos simulate -c configs/demo_restore.yaml     # 1600x900 text screen, 50 MS/s, 3rd harmonic
+rephos run      -c configs/demo_restore.yaml     # raster -> stack -> restore
+rephos demo     -c configs/demo_restore.yaml     # runs/demo_restore/demo.png, side by side
+```
+
+Deep-TEMPEST also released its real captures (1600x900 PNGs, R = I, G = Q).
 `configs/deep_tempest_dataset.yaml` runs one of them through the same restore stage, which is the
 quickest way to see the model work before your own captures are in.
 
@@ -115,12 +125,13 @@ they cannot add horizontal detail that was never captured.
 
 ```
 configs/      default (every key), file_replay (CI), poc_rtlsdr_480p, hackrf_1080p,
-              deep_tempest_dataset (pretrained model on the published captures)
+              demo_restore (simulated capture), deep_tempest_dataset (published captures)
 src/rephos/   cli, config, pipeline, io_utils, capture/, raster/, stack/,
               restore/ (DRUNet inference), classify/ colorize/ upscale/ report/ datasets/
               (placeholders)
               transcribe/  (RESERVED post-G1 hook: semantic.json contract only)
-tests/        test_contracts.py, test_file_replay.py, test_gr_tempest.py, test_restore.py
+tests/        test_contracts.py, test_file_replay.py, test_gr_tempest.py, test_restore.py,
+              test_degrade.py
 scripts/      bootstrap.sh
 data/ runs/   gitignored (captures, datasets, checkpoints, run outputs)
 ```
