@@ -72,7 +72,6 @@ class Stage(Protocol):
 
 
 _PLANNED = {
-    "restore": "Phase B (minimal G1 path: pretrained Deep-TEMPEST DRUNet)",
     "transcribe": "post-G1 (reserved hook; never in the PoC)",
     "classify": "Phase D",
     "colorize": "Phase D",
@@ -94,6 +93,10 @@ def get_stage(name: str) -> Stage:
         from rephos.stack.stage import StackStage
 
         return StackStage()
+    if name == "restore":
+        from rephos.restore.stage import RestoreStage
+
+        return RestoreStage()
     raise NotImplementedError(f"stage {name!r} is not built yet: {_PLANNED.get(name, '?')}")
 
 

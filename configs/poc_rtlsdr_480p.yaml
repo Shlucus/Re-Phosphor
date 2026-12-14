@@ -3,7 +3,7 @@
 run:
   name: poc_rtlsdr_480p
   seed: 1337
-  stages: [capture, raster, stack]   # restore lands in Phase B
+  stages: [capture, raster, stack]   # add restore once a checkpoint is in checkpoints/
 capture:
   backend: soapy
   device: "driver=rtlsdr"
@@ -19,7 +19,7 @@ target:
   v_total: 525
   pixel_clock_hz: 25.175e6
 raster:
-  method: gr_tempest        # set gr_tempest_cmd once deep-tempest's fork is installed
+  method: gr_tempest        # built-in offline port: frame sync + carrier fix + blanking lock
   output: complex
 stack:
   latency_budget_s: 2.5
@@ -28,4 +28,6 @@ stack:
   combine: sigma_clip
 restore:
   model: drunet
-  channels: 1
+  checkpoint: checkpoints/deep_tempest_drunet.pth
+  # The pretrained model saw 1600x900 at 50 MS/s. At 2.4 MS/s / 480p the blur is ~10x wider:
+  # expect weak transfer until it is fine-tuned on RTL-SDR data. Measure, don't assume.

@@ -49,7 +49,12 @@ def synth_iq(
     snr_db: float = 0.0,
     scene_changes: list[int] | None = None,
     freq_offset_hz: float = 1234.5,
+    blank_level: float = 0.0,
+    start_offset: int = 0,
 ) -> SynthResult:
+    """blank_level: emission during blanking. Real HDMI control periods are high-transition TMDS
+    words, so blanking reads as a distinct (often brighter) band; 0 keeps the Phase A fixture.
+    start_offset: drop this many samples so the capture does not start on a frame boundary."""
     rng = np.random.default_rng(seed)
     w, h = target.resolution
     ht, vt = target.h_total, target.v_total
@@ -58,7 +63,7 @@ def synth_iq(
     patterns = [text_like_pattern(w, h, seed + 1000 * (i + 1)) for i in range(len(scene_changes) + 1)]
 
     # Pixel stream at the pixel clock, blanking = 0.
-    px = np.zeros((n_frames, vt, ht), np.float32)
+    px = np.full((n_frames, vt, ht), blank_level, np.float32)
     for k in range(n_frames):
         px[k, :h, :w] = patterns[scene_of_frame[k]]
     px = px.ravel()
@@ -78,7 +83,7 @@ def synth_iq(
     p_sig = float(np.mean(avg[avg > 0] ** 2)) if np.any(avg > 0) else 1.0
     sigma = np.sqrt(p_sig / (10 ** (snr_db / 10)) / 2)
     noise = sigma * (rng.standard_normal(n_samp) + 1j * rng.standard_normal(n_samp))
-    iq = (sig + noise).astype(np.complex64)
+    iq = (sig + noise).astype(np.complex64)[start_offset:]
     meta = {
         "generator": "rephos.capture.synthetic.synth_iq",
         "seed": seed,
@@ -86,6 +91,8 @@ def synth_iq(
         "n_frames": n_frames,
         "scene_changes": scene_changes,
         "freq_offset_hz": freq_offset_hz,
+        "blank_level": blank_level,
+        "start_offset": start_offset,
         "sample_rate_sps": sample_rate_sps,
         "pixel_clock_hz": pclk,
     }

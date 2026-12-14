@@ -3,7 +3,7 @@
 run:
   name: hackrf_1080p
   seed: 1337
-  stages: [capture, raster, stack]   # full list once later phases land:
+  stages: [capture, raster, stack, restore]   # full list once later phases land:
                                      # [capture, raster, stack, restore, classify, colorize, upscale, report]
 capture:
   backend: soapy
@@ -21,7 +21,7 @@ target:
   pixel_clock_hz: 148.5e6
 raster:
   method: gr_tempest
-  output: complex           # needs deep-tempest's gr-tempest fork
+  output: complex           # built-in port of the deep-tempest chain keeps I/Q
 stack:
   latency_budget_s: 2.5
   n_frames: auto            # live only; pin an int for eval
@@ -34,8 +34,9 @@ stack:
   scene_change_threshold: 0.15
 restore:
   model: drunet
-  checkpoint: checkpoints/drunet_tempest_ft.pth
-  channels: 2
+  checkpoint: checkpoints/deep_tempest_drunet.pth   # pretrained, not yet fine-tuned on HackRF
+  input: auto               # 2-channel model => complex_ref
+  tile: 768                 # 1080p fits a 12 GB 3060 whole; tiles keep headroom
 classify:
   enabled: true
   model: convnext_tiny

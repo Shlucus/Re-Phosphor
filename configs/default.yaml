@@ -25,11 +25,19 @@ raster:
   method: builtin           # builtin | gr_tempest | import_frames
   output: complex           # complex | magnitude
   width: null
-  h_offset_px: 0.0
+  h_offset_px: 0.0          # manual trim on top of the blanking lock
   v_offset_lines: 0
   max_frames: null
   frames_dir: null
-  gr_tempest_cmd: null
+  import_format: auto       # auto | gray | deep_tempest_rg (R = I, G = Q)
+  gr_tempest_cmd: null      # optional external dump instead of the built-in port
+  sync_search_frac: 0.005   # gr_tempest: frame-period search window (+-0.5%)
+  sync_refine_frames: 256
+  sync_lock_frames: 8
+  align_blanking: true
+  carrier_correction: true
+  fine_phase_rad: 0.0
+  interp: fft               # fft (band-limited, as the fork) | linear
 stack:
   latency_budget_s: 2.5
   n_frames: 30              # int (deterministic) | auto (live, budget-driven)
@@ -51,8 +59,14 @@ stack:
   primary_segment: longest  # longest | last
 restore:
   model: drunet
-  checkpoint: null
-  channels: 1
+  checkpoint: null          # e.g. checkpoints/deep_tempest_drunet.pth
+  channels: null            # null => read from the checkpoint (2 = complex I/Q)
+  input: auto               # auto | complex_ref | stacked | stacked_phase_ref
+  preprocess: deep_tempest  # deep_tempest | symmetric | minmax
+  device: auto              # auto | cpu | cuda
+  precision: fp32           # fp32 | fp16
+  tile: null                # e.g. 512 if a big frame runs out of VRAM
+  tile_overlap: 32
 classify:
   enabled: false
   model: convnext_tiny

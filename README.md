@@ -6,7 +6,7 @@ readable image. Sits downstream of gr-tempest / TempestSDR and extends the open 
 
 ```
 capture -> raster -> stack -> restore -> classify -> colorize -> upscale -> report
-   ✅        ✅        ✅      Phase B    -------------- Phase D --------------
+   ✅        ✅        ✅        ✅      -------------- Phase D --------------
 ```
 
 > ## ⚠️ Legal / scope (non-negotiable)
@@ -16,13 +16,15 @@ capture -> raster -> stack -> restore -> classify -> colorize -> upscale -> repo
 > 18 U.S.C. §2511). This notice is also written into every capture sidecar and run manifest, and
 > will be in the report footer.
 
-## Status: Phase A (no-radio vertical slice)
+## Status: Phase B, minimal G1 path
 
 Built: config schema, CLI, stage orchestrator with hash-checked caching, SHA-256 sidecars + run
-manifest, `FileReplayBackend`, a deterministic synthetic IQ sample, an offline raster adapter, and
-the stack stage (ECC align, sigma-clip, latency budget, early-stop, scene-change reset).
-Not built yet, by design: restore (Phase B), classify/colorize/upscale/report (Phase D),
-`RtlTcpBackend` (Phase E). `SoapyBackend` is written but untested on hardware (Phase C).
+manifest, `FileReplayBackend`, a deterministic synthetic IQ sample, the raster stage (including an
+offline port of the deep-tempest gr-tempest chain), the stack stage (ECC align, sigma-clip, latency
+budget, early-stop, scene-change reset), and the restore stage (pretrained DRUNet inference).
+Not built yet: the synthetic degradation generator, OCR CER evaluation and fine-tuning (rest of
+Phase B), classify/colorize/upscale/report (Phase D), `RtlTcpBackend` (Phase E). `SoapyBackend`
+is written but untested on hardware (Phase C).
 
 ## Quick start (no radio)
 
@@ -40,8 +42,32 @@ Replay a real `rtl_sdr` recording (raw `.cu8` works as-is):
 ```bash
 rtl_sdr -f 402.8e6 -s 2.4e6 -n 24000000 data/cap_480p.cu8
 rephos run -c configs/poc_rtlsdr_480p.yaml --set capture.backend=file_replay \
-  --set capture.source_path=data/cap_480p.cu8 --set raster.method=builtin --set stack.n_frames=60
+  --set capture.source_path=data/cap_480p.cu8 --set stack.n_frames=60
+cat runs/poc_rtlsdr_480p/01_raster/sync_meta.json   # measured refresh rate, carrier offset, lock
 ```
+
+## Restore with the pretrained Deep-TEMPEST model
+
+```bash
+# 1. install torch with the command pytorch.org gives for your CUDA version (CPU also works)
+pip install -e '.[restore]'                                          # 2.
+# 3. download the pretrained DRUNet linked from github.com/emidan19/deep-tempest/tree/main/end-to-end
+# ("pre-trained model") and save it as checkpoints/deep_tempest_drunet.pth
+rephos run -c configs/hackrf_1080p.yaml --set capture.backend=file_replay \
+  --set capture.source_path=data/cap_1080p.cf32 --set stack.n_frames=30
+# -> runs/hackrf_1080p/03_restore/restored.png
+```
+
+No radio yet? Deep-TEMPEST also released its real captures (1600x900 PNGs, R = I, G = Q).
+`configs/deep_tempest_dataset.yaml` runs one of them through the same restore stage, which is the
+quickest way to see the model work before your own captures are in.
+
+The restore stage reads the network layout from the checkpoint, so a 1-channel (magnitude) or
+fine-tuned model loads without config changes. `restore.input` picks what the network sees:
+`complex_ref` (one complex frame, how Deep-TEMPEST was trained), `stacked` (magnitude stack, for
+1-channel models) or `stacked_phase_ref` (experimental: stack magnitude + reference phase).
+Measure CER before trusting any of them on a new SDR: the pretrained model only saw 50 MS/s USRP
+captures of 1600x900 screens.
 
 Useful flags: `--set stack.n_frames=20` (override any key), `--force` (ignore cache),
 `rephos stage stack -c ...` (run one stage against the previous stage's output).
@@ -77,19 +103,32 @@ they cannot add horizontal detail that was never captured.
 ## Design defaults
 
 * **Raster path = offline-from-IQ.** Record IQ, raster afterwards: reproducible, works without the
-  radio. The `builtin` rasterizer is for the synthetic sample / CI only; real captures go through
-  the deep-tempest gr-tempest fork (`raster.method: gr_tempest`).
+  radio. `raster.method: gr_tempest` is a numpy port of the deep-tempest gr-tempest chain, so
+  no GNU Radio install is needed: it measures the real frame period (autocorrelation, refined over
+  long baselines), removes the carrier drift per line, resamples band-limited onto the pixel grid
+  and locks onto the blanking band. Its measurements land in `sync_meta.json` (`measured`). The
+  `builtin` rasterizer assumes exact timing and is for the synthetic sample / CI only.
 * **Install = conda `environment.yml` + `pyproject.toml` editable install.**
 * **The tiny sample is generated, not committed:** `rephos make-sample` is deterministic (seeded).
 
 ## Layout
 
 ```
-configs/      default (every key), file_replay (CI), poc_rtlsdr_480p, hackrf_1080p
+configs/      default (every key), file_replay (CI), poc_rtlsdr_480p, hackrf_1080p,
+              deep_tempest_dataset (pretrained model on the published captures)
 src/rephos/   cli, config, pipeline, io_utils, capture/, raster/, stack/,
-              restore/ classify/ colorize/ upscale/ report/ datasets/  (placeholders)
+              restore/ (DRUNet inference), classify/ colorize/ upscale/ report/ datasets/
+              (placeholders)
               transcribe/  (RESERVED post-G1 hook: semantic.json contract only)
-tests/        test_contracts.py, test_file_replay.py
+tests/        test_contracts.py, test_file_replay.py, test_gr_tempest.py, test_restore.py
 scripts/      bootstrap.sh
 data/ runs/   gitignored (captures, datasets, checkpoints, run outputs)
 ```
+
+## Credits
+
+The raster port and the DRUNet loader follow [Deep-TEMPEST](https://github.com/emidan19/deep-tempest)
+(Fernández, Martínez, Varela, Musé, Larroca, LADC '24) and
+[gr-tempest](https://github.com/git-artes/gr-tempest); the network layout is KAIR's
+[UNetRes](https://github.com/cszn/KAIR). Both are reimplemented here, not copied. Pretrained
+weights and datasets stay under their authors' terms: download them from the original projects.
