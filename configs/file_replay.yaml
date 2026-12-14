@@ -1,0 +1,28 @@
+# No-radio vertical slice (Phase A exit): rephos make-sample && rephos run -c configs/file_replay.yaml
+# Tiny synthetic 64x48 raster so CI runs in seconds. Keep in sync with
+# rephos.capture.synthetic.TINY_* constants.
+run:
+  name: file_replay
+  seed: 1337
+  stages: [capture, raster, stack]
+capture:
+  backend: file_replay
+  source_path: data/samples/tiny.cf32
+  center_freq_hz: 400.0e6   # nominal; a replay cannot retune
+  sample_rate_sps: 100.0e3
+  gain: auto
+target:
+  resolution: [64, 48]
+  refresh_hz: 60
+  h_total: 80
+  v_total: 52
+raster:
+  method: builtin           # ASSUMPTION: offline-from-IQ (roadmap 13.2)
+  output: complex
+stack:
+  n_frames: 30              # PINNED: replay/CI/eval must be deterministic (roadmap 7.3)
+  align: ecc
+  combine: sigma_clip
+  scene_change_reset: true
+  scene_change_threshold: 0.3   # tiny tiles (16x12 px) are noisier than 480p/1080p tiles
+  scene_change_grid: [4, 4]

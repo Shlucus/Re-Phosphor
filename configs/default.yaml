@@ -1,0 +1,67 @@
+# Every key with its default. Copy this to start a new config.
+run:
+  name: default
+  seed: 1337
+  stages: [capture, raster, stack]
+  runs_dir: runs
+capture:
+  backend: file_replay      # soapy | rtltcp | file_replay
+  device: ""                # soapy: "driver=rtlsdr" / "driver=hackrf" / "driver=uhd"
+  source_path: data/samples/tiny.cf32
+  center_freq_hz: null      # null => harmonic * pixel clock
+  sample_rate_sps: 100.0e3
+  gain: auto
+  duration_s: null
+  harmonic: 3
+  chunk_samples: 262144
+  realtime: false
+target:
+  resolution: [64, 48]
+  refresh_hz: 60
+  h_total: 80
+  v_total: 52
+  pixel_clock_hz: null      # null => h_total * v_total * refresh_hz
+raster:
+  method: builtin           # builtin | gr_tempest | import_frames
+  output: complex           # complex | magnitude
+  width: null
+  h_offset_px: 0.0
+  v_offset_lines: 0
+  max_frames: null
+  frames_dir: null
+  gr_tempest_cmd: null
+stack:
+  latency_budget_s: 2.5
+  n_frames: 30              # int (deterministic) | auto (live, budget-driven)
+  downstream_estimate_s: 0.0
+  early_stop: true
+  early_stop_threshold: 0.02
+  min_frames: 3
+  align: ecc                # ecc | fft_xcorr | none
+  align_downscale: 1
+  ecc_iterations: 50
+  combine: sigma_clip       # mean | median | sigma_clip
+  sigma: 3.0
+  scene_change_reset: true
+  scene_change_threshold: 0.3
+  scene_change_grid: [4, 4]
+  scene_change_min_tiles: 0.25
+  scene_change_confirm: 2
+  scene_change_ignore: []   # [[x, y, w, h], ...] known-dynamic regions (clock, cursor)
+  primary_segment: longest  # longest | last
+restore:
+  model: drunet
+  checkpoint: null
+  channels: 1
+classify:
+  enabled: false
+  model: convnext_tiny
+  checkpoint: null
+  classes: [vscode, terminal, browser]
+colorize:
+  mode: prior
+upscale:
+  method: bicubic
+  scale: 2
+report:
+  evidence_only: true
