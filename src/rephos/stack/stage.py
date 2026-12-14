@@ -138,6 +138,11 @@ class StackStage:
                 if delta < s.early_stop_threshold:
                     stop = "early_stop"
                     break
+        if pending and seg is not None:  # input ended mid-confirmation: not a scene change
+            for pi, pp, pm in pending:
+                pdx, pdy, _ = estimate_shift(seg.welford.mean, pm, s.align, s.align_downscale,
+                                             s.ecc_iterations)
+                seg.add(pp, pdx, pdy, pm, pi)
         realized = ctx.clock() - t0
         if pinned and consumed < s.n_frames:
             stop = f"exhausted({consumed}<{s.n_frames})"

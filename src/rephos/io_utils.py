@@ -87,7 +87,31 @@ def write_sidecar(
 
 
 # ---------------------------------------------------------------- IQ (.cf32 = interleaved float32 I/Q)
-def read_iq(path: str | Path, mmap: bool = True) -> np.ndarray:
+class CU8View:
+    """Lazy complex64 view of an rtl_sdr `.cu8` file (interleaved uint8 I/Q, centre 127.5).
+
+    Slicing converts only the requested samples, so multi-GB captures never load fully.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self._raw = np.memmap(path, dtype=np.uint8, mode="r")
+        self._n = self._raw.size // 2
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, sl: slice) -> np.ndarray:
+        start, stop, step = sl.indices(self._n)
+        if step != 1:
+            raise ValueError("CU8View supports contiguous slices only")
+        raw = np.asarray(self._raw[2 * start : 2 * stop], dtype=np.float32)
+        return ((raw[0::2] - 127.5) + 1j * (raw[1::2] - 127.5)).astype(np.complex64) / 127.5
+
+
+def read_iq(path: str | Path, mmap: bool = True):
+    """Open IQ by extension: `.cf32` (complex64) or `.cu8` (rtl_sdr uint8 I/Q)."""
+    if Path(path).suffix.lower() == ".cu8":
+        return CU8View(path)
     return np.memmap(path, dtype=np.complex64, mode="r") if mmap else np.fromfile(path, np.complex64)
 
 

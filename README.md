@@ -35,6 +35,14 @@ rephos info -c configs/hackrf_1080p.yaml    # resolution math BEFORE you capture
 pytest
 ```
 
+Replay a real `rtl_sdr` recording (raw `.cu8` works as-is):
+
+```bash
+rtl_sdr -f 402.8e6 -s 2.4e6 -n 24000000 data/cap_480p.cu8
+rephos run -c configs/poc_rtlsdr_480p.yaml --set capture.backend=file_replay \
+  --set capture.source_path=data/cap_480p.cu8 --set raster.method=builtin --set stack.n_frames=60
+```
+
 Useful flags: `--set stack.n_frames=20` (override any key), `--force` (ignore cache),
 `rephos stage stack -c ...` (run one stage against the previous stage's output).
 

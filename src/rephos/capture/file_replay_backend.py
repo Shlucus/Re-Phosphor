@@ -1,4 +1,4 @@
-"""FileReplayBackend: replay a recorded .cf32 as if it were a radio.
+"""FileReplayBackend: replay a recorded .cf32 / rtl_sdr .cu8 as if it were a radio.
 
 Default backend for development, CI and the no-radio demo. Tuning calls are recorded but
 cannot change the recording; a mismatch with the file's sidecar is surfaced as a warning.

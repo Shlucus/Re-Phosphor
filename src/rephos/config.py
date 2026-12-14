@@ -51,7 +51,7 @@ class RunConfig(_Strict):
 class CaptureConfig(_Strict):
     backend: Literal["soapy", "rtltcp", "file_replay"] = "file_replay"
     device: str = ""  # Soapy device string, e.g. "driver=hackrf"; rtl_tcp "host:port"
-    source_path: Path | None = None  # file_replay: recorded .cf32 (complex64 interleaved)
+    source_path: Path | None = None  # file_replay: .cf32 (complex64) or rtl_sdr .cu8
     center_freq_hz: float | None = None  # None => harmonic * pixel clock
     sample_rate_sps: float = 2.4e6
     gain: float | Literal["auto"] = "auto"
