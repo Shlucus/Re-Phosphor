@@ -109,6 +109,7 @@ class RasterConfig(_Strict):
     carrier_correction: bool = True  # de-rotate the per-line carrier phase drift
     fine_phase_rad: float = 0.0  # manual extra phase per line (the fork's "fine phase" slider)
     interp: Literal["fft", "linear"] = "fft"  # band-limited (fork) or linear resampling
+    track_frames: bool = True  # re-sync every frame on frame 0 (follows clock wander)
 
 
 class StackConfig(_Strict):

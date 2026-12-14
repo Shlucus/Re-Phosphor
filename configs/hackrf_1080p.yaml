@@ -27,7 +27,7 @@ stack:
   n_frames: auto            # live only; pin an int for eval
   early_stop: true
   early_stop_threshold: 0.02
-  align: ecc
+  align: none              # raster tracks every frame; ECC on noisy frames can jump hundreds of px
   align_downscale: 4        # align on a downscaled frame, apply at full res (2 MP frames)
   combine: sigma_clip
   scene_change_reset: true
