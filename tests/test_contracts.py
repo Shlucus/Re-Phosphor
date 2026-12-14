@@ -113,7 +113,8 @@ def test_config_rejects_typos_and_bad_order():
         Config.model_validate({"run": {"stages": ["stack", "capture"]}})
 
 
-@pytest.mark.parametrize("name", ["default", "file_replay", "poc_rtlsdr_480p", "hackrf_1080p"])
+@pytest.mark.parametrize("name", ["default", "file_replay", "poc_rtlsdr_480p", "hackrf_1080p",
+                                  "deep_tempest_dataset"])
 def test_shipped_configs_validate(name):
     load_config(FILE_REPLAY.parent / f"{name}.yaml")
 
@@ -124,7 +125,7 @@ def test_replay_auto_frames_warns_nondeterministic(make_cfg):
     assert any("NOT reproducible" in w for w in cfg.warnings())
 
 
-@pytest.mark.parametrize("name", ["restore", "classify", "colorize", "upscale", "report",
+@pytest.mark.parametrize("name", ["classify", "colorize", "upscale", "report",
                                   "transcribe"])
 def test_later_stages_not_built(name):
     with pytest.raises(NotImplementedError):

@@ -88,16 +88,27 @@ class TargetConfig(_Strict):
 
 class RasterConfig(_Strict):
     # builtin       : naive offline numpy rasterizer from IQ (dev/CI; assumes pinned timing, no sync)
-    # gr_tempest    : wrap deep-tempest's gr-tempest fork (offline-from-IQ). Not wired in Phase A.
+    # gr_tempest    : offline port of deep-tempest's gr-tempest chain (frame-period sync, carrier
+    #                 drift correction, blanking lock). With gr_tempest_cmd set, shells out instead.
     # import_frames : pass-through import of frames already rastered by TempestSDR / gr-tempest
     method: Literal["builtin", "gr_tempest", "import_frames"] = "builtin"
     output: Literal["complex", "magnitude"] = "complex"
     width: int | None = None  # output columns; None => target width
-    h_offset_px: float = 0.0  # where the active area starts within a line (pixels)
+    h_offset_px: float = 0.0  # manual trim of the active-area start within a line (pixels)
     v_offset_lines: int = 0
     max_frames: int | None = None
     frames_dir: Path | None = None  # import_frames source (.npy or .png)
-    gr_tempest_cmd: list[str] | None = None  # gr_tempest: argv template ({iq}, {out})
+    # import_frames PNG layout: gray, or deep_tempest_rg (R = I, G = Q, as deep-tempest saves them)
+    import_format: Literal["auto", "gray", "deep_tempest_rg"] = "auto"
+    gr_tempest_cmd: list[str] | None = None  # external dump: argv template ({iq}, {out}, {fs})
+    # ---- gr_tempest (native) sync knobs
+    sync_search_frac: float = Field(0.005, gt=0, lt=0.2)  # frame-period search, +-fraction
+    sync_refine_frames: int = Field(256, ge=1)  # longest baseline (frames) to refine the period
+    sync_lock_frames: int = Field(8, ge=1)  # frames averaged to find the blanking
+    align_blanking: bool = True  # find the active area from blanking edges (else offsets only)
+    carrier_correction: bool = True  # de-rotate the per-line carrier phase drift
+    fine_phase_rad: float = 0.0  # manual extra phase per line (the fork's "fine phase" slider)
+    interp: Literal["fft", "linear"] = "fft"  # band-limited (fork) or linear resampling
 
 
 class StackConfig(_Strict):
@@ -122,11 +133,28 @@ class StackConfig(_Strict):
     primary_segment: Literal["longest", "last"] = "longest"
 
 
-# ---- Reserved sections (Phase B+). Parsed + validated now so configs do not churn later. ----
 class RestoreConfig(_Strict):
-    model: Literal["drunet", "nafnet"] = "drunet"
-    checkpoint: Path | None = None
-    channels: Literal[1, 2] = 1  # 2 => complex path; 1 => magnitude-only
+    model: Literal["drunet", "nafnet"] = "drunet"  # nafnet: not built yet (only if DRUNet plateaus)
+    checkpoint: Path | None = None  # e.g. Deep-TEMPEST's pretrained DRUNet .pth
+    # Input channels the checkpoint expects; null => read from the checkpoint. 2 = complex I/Q.
+    channels: Literal[1, 2] | None = None
+    # What to feed the network:
+    #   auto              : complex_ref for a 2-channel model, the magnitude stack for 1-channel
+    #   complex_ref       : one complex frame (what Deep-TEMPEST did: single frame, I/Q)
+    #   stacked           : the sigma-clipped magnitude stack (1-channel models)
+    #   stacked_phase_ref : EXPERIMENTAL. |stack| with the phase of complex_ref, so a 2-channel
+    #                       model gets the stack's SNR. Ablate against complex_ref by CER.
+    input: Literal["auto", "complex_ref", "stacked", "stacked_phase_ref"] = "auto"
+    # deep_tempest: replicate the reference preprocessing exactly (incl. its outlier quirk);
+    # symmetric: same with a textbook outlier filter; minmax: stretch only (pre-processed frames).
+    preprocess: Literal["deep_tempest", "symmetric", "minmax"] = "deep_tempest"
+    device: Literal["auto", "cpu", "cuda"] = "auto"
+    precision: Literal["fp32", "fp16"] = "fp32"  # fp16 halves VRAM on CUDA; check CER before use
+    tile: int | None = Field(None, ge=64)  # tile size (px) for big frames on small GPUs
+    tile_overlap: int = Field(32, ge=0)
+
+
+# ---- Reserved sections (Phase D+). Parsed + validated now so configs do not churn later. ----
 
 
 class ClassifyConfig(_Strict):
@@ -173,8 +201,10 @@ class Config(_Strict):
                 "stack.n_frames=auto on a replay is wall-clock driven and NOT reproducible; "
                 "pin an int for replay/CI/eval. Stack cache disabled."
             )
-        if self.raster.output == "complex" and self.raster.method == "gr_tempest":
-            out.append("complex raster needs deep-tempest's gr-tempest fork, not stock gr-tempest.")
+        if (self.raster.output == "complex" and self.raster.method == "gr_tempest"
+                and self.raster.gr_tempest_cmd):
+            out.append("complex raster via gr_tempest_cmd needs deep-tempest's gr-tempest fork, "
+                       "not stock gr-tempest (stock emits magnitude only).")
         return out
 
 

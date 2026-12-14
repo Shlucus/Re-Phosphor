@@ -1,0 +1,29 @@
+# No-radio G1 check: run the pretrained model on Deep-TEMPEST's released real captures
+# (1600x900, R = I, G = Q PNGs). Point frames_dir at ONE image's capture folder, e.g.
+#   rephos run -c configs/deep_tempest_dataset.yaml --set raster.frames_dir=data/deeptempest/<img>
+# Captures of the same screen are not registered to each other, so stack one frame.
+run:
+  name: deep_tempest_dataset
+  seed: 1337
+  stages: [raster, stack, restore]
+target:
+  resolution: [1600, 900]
+  refresh_hz: 60
+  h_total: 1800
+  v_total: 1000
+raster:
+  method: import_frames
+  output: complex
+  import_format: deep_tempest_rg
+  frames_dir: data/deeptempest/captures
+  max_frames: 1
+stack:
+  n_frames: 1
+  align: none
+  scene_change_reset: false
+restore:
+  model: drunet
+  checkpoint: checkpoints/deep_tempest_drunet.pth
+  input: complex_ref
+  preprocess: minmax        # these PNGs already went through deep-tempest's preprocessing
+  tile: 512

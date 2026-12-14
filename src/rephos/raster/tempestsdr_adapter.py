@@ -7,9 +7,11 @@ without the radio). Three methods:
                   tracking, so it only works when timing is exact (synthetic sample, short
                   captures). It exists so Phase A runs with zero external deps. It is NOT a
                   replacement for gr-tempest's frame sync.
-* gr_tempest    - shell out to deep-tempest's gr-tempest fork (emits complex I/Q frames). Not wired
-                  in Phase A: needs the fork installed + a flowgraph script (Phase B).
-* import_frames - pass-through import of frames already rastered by TempestSDR / gr-tempest.
+* gr_tempest    - offline port of deep-tempest's gr-tempest chain (raster/gr_tempest.py): measured
+                  frame period, carrier-drift de-rotation, band-limited resampling, blanking lock.
+                  With `raster.gr_tempest_cmd` set it shells out to an external dump instead.
+* import_frames - pass-through import of frames already rastered by TempestSDR / gr-tempest,
+                  including deep-tempest's RG-encoded PNGs (R = I, G = Q).
 
 Frames are written as .npy: complex -> (2,H,W) float32 [I,Q]; magnitude -> (H,W) float32,
 plus a 16-bit .png preview of the magnitude.
@@ -33,6 +35,7 @@ from rephos.io_utils import (
     write_png16,
 )
 from rephos.pipeline import StageContext, StageResult
+from rephos.raster.gr_tempest import GrTempestRaster
 
 
 def raster_geometry(cfg: Config, sample_rate: float) -> dict:
@@ -92,17 +95,19 @@ class RasterStage:
         cfg, r = ctx.cfg, ctx.cfg.raster
         complex_out = r.output == "complex"
         fs = (ctx.prev_meta or {}).get("sample_rate_sps", cfg.capture.sample_rate_sps)
+        native = None
         if r.method == "builtin":
-            iq_files = ctx.prev_outputs(".cf32")
-            if not iq_files:
-                raise FileNotFoundError("raster(builtin) needs a capture stage .cf32 input")
-            frames = raster_builtin(read_iq(iq_files[0]), cfg, fs, complex_out)
+            frames = raster_builtin(read_iq(_iq_input(ctx)), cfg, fs, complex_out)
         elif r.method == "import_frames":
-            frames = ((i, read_frame(p)) for i, p in enumerate(_import_list(r.frames_dir)))
+            frames = ((i, _read_import(p, r.import_format))
+                      for i, p in enumerate(_import_list(r.frames_dir)))
             if complex_out:
                 frames = (_require_complex(i, f) for i, f in frames)
-        else:
+        elif r.gr_tempest_cmd:
             frames = _gr_tempest(ctx, fs)
+        else:
+            native = GrTempestRaster(cfg, fs)
+            frames = native.run(read_iq(_iq_input(ctx)))
 
         outputs: list[Path] = []
         for idx, (src, fr) in enumerate(frames):
@@ -128,6 +133,8 @@ class RasterStage:
             **g,
             "n_frames": len(outputs),
         }
+        if native is not None:  # measured, not just configured
+            sync["measured"] = native.sync.as_dict()
         write_json(ctx.out_dir / "sync_meta.json", sync)
         return StageResult(outputs=outputs, notes=f"{len(outputs)} frames via {r.method}",
                            extra={"sync": sync})
@@ -140,6 +147,29 @@ def _import_list(frames_dir: Path | None) -> list[Path]:
     if not files:
         raise FileNotFoundError(f"no .npy/.png frames in {frames_dir}")
     return files
+
+
+def _iq_input(ctx: StageContext) -> Path:
+    iq = ctx.prev_outputs(".cf32") or ctx.prev_outputs(".cu8")
+    if not iq:
+        raise FileNotFoundError(f"raster({ctx.cfg.raster.method}) needs a capture stage IQ input")
+    return iq[0]
+
+
+def _read_import(path: Path, fmt: str) -> np.ndarray:
+    """Read one imported frame. deep-tempest PNGs carry I in R and Q in G (B unused), jointly
+    min-max scaled to 0..255, so zero is unknown: centre on the joint mean (baseband I/Q averages
+    to ~0 once the carrier is de-rotated). Scale is arbitrary; downstream stages re-normalise."""
+    f = read_frame(path)
+    rgb = f.ndim == 3 and f.shape[-1] in (3, 4)
+    # auto: deep-tempest layout = empty blue channel with distinct R/G; anything else is gray.
+    rg = rgb and not np.any(f[..., 2]) and not np.array_equal(f[..., 0], f[..., 1])
+    if fmt == "gray" or (fmt == "auto" and not rg):
+        return f.mean(axis=-1).astype(np.float32) if rgb else f
+    if not rgb:
+        raise ValueError(f"{path}: import_format=deep_tempest_rg needs an RGB PNG")
+    iq = np.moveaxis(f[..., :2], -1, 0) / 255.0
+    return (iq - iq.mean()).astype(np.float32)
 
 
 def _require_complex(i: int, f: np.ndarray):
