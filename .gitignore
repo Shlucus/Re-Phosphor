@@ -1,0 +1,27 @@
+# Captures, datasets, checkpoints, run outputs: never commit (chain of custody lives in hashes)
+data/
+runs/
+checkpoints/
+*.cf32
+*.cu8
+*.npy
+*.pth
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+.venv/
+
+# Obsidian (keep notes, drop per-machine state and binaries)
+vault/.obsidian/workspace*.json
+vault/.obsidian/cache
+vault/**/*.png
+vault/**/*.jpg
+
+# External repos (pinned installs / submodules, not copied in)
+external/

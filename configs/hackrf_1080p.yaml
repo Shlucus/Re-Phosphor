@@ -1,0 +1,50 @@
+# Primary target (roadmap 9). HackRF = 1080p reference device for LAYOUT + LARGE TEXT.
+# 20 MHz => ~7.4 px per element: body text is below capture Nyquist. B200mini for body text.
+run:
+  name: hackrf_1080p
+  seed: 1337
+  stages: [capture, raster, stack]   # full list once later phases land:
+                                     # [capture, raster, stack, restore, classify, colorize, upscale, report]
+capture:
+  backend: soapy
+  device: "driver=hackrf"
+  center_freq_hz: null
+  sample_rate_sps: 20.0e6
+  gain: auto
+  duration_s: 10
+  harmonic: 3               # 3 x 148.5 MHz = 445.5 MHz
+target:
+  resolution: [1920, 1080]
+  refresh_hz: 60
+  h_total: 2200
+  v_total: 1125
+  pixel_clock_hz: 148.5e6
+raster:
+  method: gr_tempest
+  output: complex           # needs deep-tempest's gr-tempest fork
+stack:
+  latency_budget_s: 2.5
+  n_frames: auto            # live only; pin an int for eval
+  early_stop: true
+  early_stop_threshold: 0.02
+  align: ecc
+  align_downscale: 4        # align on a downscaled frame, apply at full res (2 MP frames)
+  combine: sigma_clip
+  scene_change_reset: true
+  scene_change_threshold: 0.15
+restore:
+  model: drunet
+  checkpoint: checkpoints/drunet_tempest_ft.pth
+  channels: 2
+classify:
+  enabled: true
+  model: convnext_tiny
+  checkpoint: checkpoints/app_clf.pth
+  classes: [vscode, terminal, browser]   # OPEN DECISION (roadmap 13.4)
+colorize:
+  mode: prior
+upscale:
+  method: bicubic
+  scale: 2
+report:
+  evidence_only: true

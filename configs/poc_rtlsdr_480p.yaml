@@ -1,0 +1,31 @@
+# Dev/debug rung: built-in RTL-SDR on the uConsole, 640x480 target (roadmap 6.4, 7.0).
+# ~2.4 MHz bandwidth => ~10 px per resolvable element at 480p: large text + layout.
+run:
+  name: poc_rtlsdr_480p
+  seed: 1337
+  stages: [capture, raster, stack]   # restore lands in Phase B
+capture:
+  backend: soapy
+  device: "driver=rtlsdr"
+  center_freq_hz: null      # => harmonic * pixel clock
+  sample_rate_sps: 2.4e6
+  gain: auto
+  duration_s: 5
+  harmonic: 16              # 16 x 25.175 MHz = 402.8 MHz; confirm with the analytical model
+target:
+  resolution: [640, 480]
+  refresh_hz: 59.94
+  h_total: 800
+  v_total: 525
+  pixel_clock_hz: 25.175e6
+raster:
+  method: gr_tempest        # set gr_tempest_cmd once deep-tempest's fork is installed
+  output: complex
+stack:
+  latency_budget_s: 2.5
+  n_frames: auto            # live only
+  align: ecc
+  combine: sigma_clip
+restore:
+  model: drunet
+  channels: 1

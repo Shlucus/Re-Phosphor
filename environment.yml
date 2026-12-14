@@ -1,0 +1,21 @@
+# ASSUMPTION (roadmap 13.3, open decision): conda env + editable pyproject install.
+#   conda env create -f environment.yml && conda activate rephosphor
+# Versions are lower bounds for Phase A. Pin exact versions (conda env export) once the
+# Phase B torch/CUDA stack is chosen on the RTX 3060 box (roadmap 6.2 "pin everything").
+name: rephosphor
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10          # matches deep-tempest
+  - numpy>=1.24
+  - pydantic>=2.5
+  - pyyaml>=6.0
+  - pillow>=10.0
+  - pytest>=7.4
+  - soapysdr             # HAL for RTL-SDR / HackRF / USRP (Phase C); radio modules below
+  - soapysdr-module-rtlsdr
+  - soapysdr-module-hackrf
+  - pip
+  - pip:
+      - opencv-python-headless>=4.8
+      - -e .[dev]
