@@ -39,6 +39,45 @@ Good practice for an assessment:
 * Use the results to fix the leak (see [Reducing leakage](#reducing-leakage)), not to read
   anyone else's screen.
 
+## Colour map (in development)
+
+HDMI sends red, green and blue on three separate wire pairs, but an SDR hears them mixed into one
+signal. Recovering true colour per pixel is beyond consumer radios. What Re-Phosphor aims for
+instead is a **coarse colour map**: a picture of *where* the colour is on screen (title bars,
+panels, buttons, highlighted text) with a best guess at *which* colour it is.
+
+How it is planned to work:
+
+1. **Capture two or more harmonics** of the pixel clock, either one after another on a static
+   screen or with two radios at once. Grey and coloured regions behave differently across
+   harmonics, which a single harmonic cannot show.
+2. **Keep the phase.** Frames are stacked coherently (complex values, not just magnitude), and
+   each radio is phase-referenced to neutral regions of the same frame, so radios with separate
+   clocks can still be combined.
+3. **Calibrate per target** with a short test card that shows known greys and colours, so the
+   map knows what "neutral" looks like for that display, cable and antenna.
+4. **Guess the hue from a palette prior.** Desktop apps use a small set of theme colours. Each
+   candidate colour is run through a model of the HDMI encoding and matched against what was
+   measured.
+5. **Feed the map to the restore model** as an extra input, so it can sharpen text on coloured
+   backgrounds as well as tint the output.
+
+What to expect:
+
+* **Region-level, not text-level.** Large flat areas come out best. Coloured text, thin lines and
+  photos are much harder, and photos may not work at all.
+* **Better radios give sharper maps.** It is designed to work across SDRs: an RTL-SDR may only
+  show large panels and title bars, while a HackRF-class radio is expected to reach button size.
+  These are estimates until measured on real captures.
+* **Set the source to full-range RGB.** YCbCr output modes change how colours are encoded and
+  will confuse the map.
+* Some colour pairs leak almost identically at a given harmonic, and white areas to the right of
+  a coloured element can read as slightly off-white. Using more harmonics reduces both.
+
+The colour map extends published work on HDMI colour classification by Erdeljan & Kuhn and on
+colour reconstruction by De Meulemeester et al. (see [Prior work](#prior-work-and-credits)),
+adapted to sub-pixel-rate consumer radios.
+
 ## Status: Phase B, minimal G1 path
 
 Built: config schema, CLI, stage orchestrator with hash-checked caching, SHA-256 sidecars + run
