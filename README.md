@@ -1,20 +1,43 @@
 # Re-Phosphor (`rephos`)
 
-Reconstruct what is on a monitor from the unintended electromagnetic emanations of its HDMI cable
-(TEMPEST / van Eck), captured with a software-defined radio, then clean the noisy raster into a
-readable image. Sits downstream of gr-tempest / TempestSDR and extends the open Deep-TEMPEST work.
+**Your HDMI cable is a radio transmitter. Re-Phosphor shows what it is broadcasting, using a
+consumer software-defined radio and open-source machine learning.**
+
+Every monitor cable leaks a faint radio copy of the screen. This has been public knowledge since
+Wim van Eck's 1985 paper (the wider field is called TEMPEST), yet testing for it usually means lab
+receivers and test contracts costing tens of thousands. Re-Phosphor is an open-source tool that
+measures that leak with consumer SDRs such as the HackRF, then uses frame stacking and deep
+learning to reconstruct the screen. A coarse colour map, built from several harmonics of the
+signal, is in development. The aim is simple: let security teams and researchers check their own
+exposure for a few hundred dollars.
+
+<!-- Demo: side-by-side video (real screen | reconstruction as frames stack) goes here. -->
+> 🎬 *Side-by-side demo video coming soon.*
 
 ```
 capture -> raster -> stack -> restore -> classify -> colorize -> upscale -> report
    ✅        ✅        ✅        ✅      -------------- Phase D --------------
 ```
 
-> ## ⚠️ Legal / scope (non-negotiable)
+## Responsible use
+
+Re-Phosphor is a tool to **measure, assess and audit** electromagnetic leakage. It is not a
+surveillance tool.
+
+> ### ⚠️ Legal / scope (non-negotiable)
 > Capture **only** equipment you own, or assets explicitly in scope under a **written-authorized**
 > engagement. Through-wall capture, or capturing any screen that is not yours or in scope, is
 > **interception** and is illegal in most jurisdictions (e.g. Canada Criminal Code s.184, US
 > 18 U.S.C. §2511). This notice is also written into every capture sidecar and run manifest, and
 > will be in the report footer.
+
+Good practice for an assessment:
+
+* Test on your own or authorised equipment, in a space you control.
+* Record what you tested (display, cable, resolution, distance, antenna) so results can be
+  reproduced and compared after mitigation.
+* Use the results to fix the leak (see [Reducing leakage](#reducing-leakage)), not to read
+  anyone else's screen.
 
 ## Status: Phase B, minimal G1 path
 
@@ -125,10 +148,46 @@ scripts/      bootstrap.sh
 data/ runs/   gitignored (captures, datasets, checkpoints, run outputs)
 ```
 
-## Credits
+## Reducing leakage
 
-The raster port and the DRUNet loader follow [Deep-TEMPEST](https://github.com/emidan19/deep-tempest)
-(Fernández, Martínez, Varela, Musé, Larroca, LADC '24) and
-[gr-tempest](https://github.com/git-artes/gr-tempest); the network layout is KAIR's
-[UNetRes](https://github.com/cszn/KAIR). Both are reimplemented here, not copied. Pretrained
+If a test shows your setup leaks readable content, these measures help. Re-test after each change
+to see what it actually bought you.
+
+* **Shielded, good-quality cables.** Cheap or damaged HDMI cables with poor shielding radiate far
+  more. Keep runs short and replace cables with loose or bent connectors.
+* **Ferrite chokes** on the video cable near both ends reduce common-mode currents, a main source
+  of radiation.
+* **Distance and walls.** Signal strength falls quickly with distance. Keep sensitive displays
+  away from shared walls, windows and public areas.
+* **DisplayPort instead of HDMI/DVI.** DisplayPort scrambles pixel data, which defeats the simple
+  techniques used here. It is not immune: Erdeljan & Kuhn have shown attacks on it with lab
+  equipment.
+* **Colour and font choices.** Kuhn showed that the leak depends strongly on the exact
+  foreground/background RGB values, because TMDS encodes each byte non-linearly. Some colour pairs
+  give minimal signal contrast, and randomising the least significant RGB bits makes text much
+  harder to recover by averaging ([Kuhn, PET 2004](https://www.cl.cam.ac.uk/~mgk25/pet2004-fpd.pdf)).
+  Older work on filtered "Soft Tempest" fonts makes the same point for analog video.
+* **Certified hardware** (e.g. TEMPEST / SDIP-27 zoned equipment) where the risk justifies the cost.
+
+## Prior work and credits
+
+Re-Phosphor builds on decades of published research:
+
+* W. van Eck, "Electromagnetic radiation from video display units: an eavesdropping risk?",
+  Computers & Security, 1985.
+* M. G. Kuhn, "Electromagnetic eavesdropping risks of flat-panel displays", PET 2004.
+  [PDF](https://www.cl.cam.ac.uk/~mgk25/pet2004-fpd.pdf)
+* D. Erdeljan & M. G. Kuhn, "Benefits of coherent demodulation for eavesdropping on HDMI
+  emissions", EMC Europe 2024. [PDF](https://www.cl.cam.ac.uk/~mgk25/emc2024-coherent-demodulation.pdf)
+* D. Erdeljan & M. G. Kuhn, "Multiband pixel colour classification from HDMI emissions",
+  EMC Europe 2025. [PDF](https://www.cl.cam.ac.uk/~mgk25/emc2025-hdmi-classification.pdf)
+* P. De Meulemeester, B. Scheers, G. Vandenbosch, "A quantitative approach to eavesdrop video
+  display systems exploiting multiple electromagnetic leakage channels", IEEE Trans. EMC, 2019.
+* P. De Meulemeester, B. Scheers, G. Vandenbosch, "Reconstructing video images in color exploiting
+  compromising video emanations", EMC Europe 2020.
+* [Deep-TEMPEST](https://github.com/emidan19/deep-tempest) (Fernández, Martínez, Varela, Musé,
+  Larroca, LADC '24) and [gr-tempest](https://github.com/git-artes/gr-tempest).
+
+The raster port and the DRUNet loader follow Deep-TEMPEST and gr-tempest; the network layout is
+KAIR's [UNetRes](https://github.com/cszn/KAIR). Both are reimplemented here, not copied. Pretrained
 weights and datasets stay under their authors' terms: download them from the original projects.
