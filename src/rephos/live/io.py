@@ -12,7 +12,9 @@ Sinks take uint8 grey frames:
 from __future__ import annotations
 
 import shutil
+import queue
 import subprocess
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -29,20 +31,45 @@ class RtlSdrSource:
         self.cmd = [exe, "-d", str(device), "-f", str(int(freq_hz)), "-s", str(int(rate_sps)),
                     "-g", str(gain_db), "-p", str(ppm), "-"]
         self.proc: subprocess.Popen | None = None
+        self.rate_sps = float(rate_sps)
+        self.backlog = 2  # chunks; more only adds delay
+        self.last_gap_bytes = 0
+        self.dropped_s = 0.0
 
     def chunks(self, nbytes: int) -> Iterator[bytes]:
+        """Chunks of exactly `nbytes`. A reader thread keeps rtl_sdr's pipe drained; if we fall
+        behind by more than `backlog` chunks, whole chunks are dropped here and the bytes lost
+        before each delivered chunk are in `last_gap_bytes` (so the lock can step over them)."""
         self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      bufsize=0)
         assert self.proc.stdout is not None
-        buf = bytearray()
+        out = self.proc.stdout
+        q: queue.Queue = queue.Queue(maxsize=self.backlog)
+
+        def reader() -> None:
+            gap = 0
+            while True:
+                buf = bytearray()
+                while len(buf) < nbytes:
+                    b = out.read(nbytes - len(buf))
+                    if not b:
+                        q.put(None)
+                        return
+                    buf += b
+                try:
+                    q.put_nowait((gap, bytes(buf)))
+                    gap = 0
+                except queue.Full:
+                    gap += nbytes
+
+        threading.Thread(target=reader, daemon=True).start()
         while True:
-            b = self.proc.stdout.read(nbytes - len(buf))
-            if not b:
+            item = q.get()
+            if item is None:
                 return
-            buf += b
-            if len(buf) >= nbytes:
-                yield bytes(buf)
-                buf.clear()
+            self.last_gap_bytes, data = item
+            self.dropped_s += self.last_gap_bytes / 2 / self.rate_sps
+            yield data
 
     def close(self) -> None:
         if self.proc and self.proc.poll() is None:

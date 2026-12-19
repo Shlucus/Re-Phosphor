@@ -19,7 +19,7 @@ def truth_screen() -> np.ndarray:
 
 
 def synth_cu8(seconds: float, ppm: float = 35.0, snr_db: float = 0.0, seed: int = 0,
-              drop_at: float | None = None) -> bytes:
+              drop_at: float | None = None, box_speed: float = 0.0) -> bytes:
     rng = np.random.default_rng(seed)
     fl = NOMINAL * (1 + ppm * 1e-6)
     n = int(FS * seconds)
@@ -31,6 +31,10 @@ def synth_cu8(seconds: float, ppm: float = 35.0, snr_db: float = 0.0, seed: int 
     amp = np.full(n, 0.35)                      # blanking (control periods) level
     act = (x < W) & (y < H)
     amp[act] = 0.2 + 0.6 * scr[y[act], x[act]]
+    if box_speed:                               # a 160 px box sliding across the lower half
+        bx = box_x(np.arange(n) / FS, box_speed)
+        inbox = act & (y >= 400) & (y < 560) & (x >= bx) & (x < bx + 160)
+        amp[inbox] = 0.8
     sig = amp * 30.0
     noise = 30.0 * 10 ** (-snr_db / 20) / np.sqrt(2)
     iq = sig * np.exp(1j * rng.uniform(0, 2 * np.pi)) + noise * (
@@ -42,6 +46,12 @@ def synth_cu8(seconds: float, ppm: float = 35.0, snr_db: float = 0.0, seed: int 
     out[0::2] = np.clip(np.round(iq.real + 127.5), 0, 255)
     out[1::2] = np.clip(np.round(iq.imag + 127.5), 0, 255)
     return out.tobytes()
+
+
+def box_x(t: np.ndarray, speed: float) -> np.ndarray:
+    span = W - 160
+    p = (t * speed) % (2 * span)
+    return np.where(p < span, p, 2 * span - p)
 
 
 class _BytesSource:
@@ -126,3 +136,23 @@ def test_active_view_crops_visible_area():
     view = active_view(rolled, W, H, H_TOTAL, V_TOTAL)
     assert view.shape == (H, act_cols)
     assert _band_corr(view) > 0.95
+
+
+def test_lock_ignores_a_moving_object():
+    """A box sliding across the screen must show up as motion, not drag the lock with it."""
+    fl = NOMINAL * (1 + 35e-6)
+    env = envelope(cu8_to_complex(synth_cu8(6.0, snr_db=6.0, box_speed=300.0)))
+    f = LiveFolder(FS, fl * (1 + 2e-6), V_TOTAL, memory_s=0.3)
+    step = int(0.25 * FS)
+    seen = []
+    for i in range(0, len(env) - step + 1, step):
+        f.push(env[i:i + step])
+        if f.seconds >= 2.0:
+            img = f.image()
+            rows = img[400:560].mean(axis=0) - img[:300].mean(axis=0)   # box minus static bands
+            seen.append((f.seconds, int(np.argmax(rows))))
+    assert abs(f.state.line_rate / fl - 1) < 1e-6
+    # the box's column follows its true position (wrapped raster: compare steps, not values)
+    cols = f.cols
+    moved = [((b - a) + cols // 2) % cols - cols // 2 for (_, a), (_, b) in zip(seen, seen[1:])]
+    assert np.mean(np.abs(moved)) > 1.5

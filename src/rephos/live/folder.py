@@ -72,6 +72,36 @@ def estimate_line_rate(env: np.ndarray, fs: float, nominal: float, ppm: float = 
     return float(np.average(ests, weights=weights)), float(best_snr)
 
 
+def refine_line_rate(env: np.ndarray, fs: float, guess: float, span_hz: float = 3.0,
+                     harmonics: int = 6, step_hz: float = 0.005) -> float:
+    """Sharpen a line-rate guess by folding all harmonics together on a fine grid.
+
+    Moving content puts sidebands around each harmonic, so the single strongest FFT bin can
+    sit a bin or two off. The rate that makes the folded line profile sharpest is the one
+    where the harmonics add up coherently: sum_k |X(k f)|^2, searched within +-span_hz.
+    """
+    e = env.astype(np.float64) - float(env.mean())
+    dec = max(1, int(fs // (20 * harmonics * span_hz + 200)))
+    m = len(e) // dec
+    if m < 16:
+        return guess
+    e = e[: m * dec]
+    t0 = np.arange(dec) / fs
+    tau = (np.arange(m) * dec) / fs
+    base = []
+    for k in range(1, harmonics + 1):
+        rot = np.exp(-2j * np.pi * k * guess * t0)                 # within one block
+        blk = np.exp(-2j * np.pi * k * guess * tau)                # block starts
+        base.append((e.reshape(m, dec) * rot).sum(axis=1) * blk)
+    grid = np.arange(-span_hz, span_hz + step_hz / 2, step_hz)
+    score = np.zeros(len(grid))
+    for k, y in enumerate(base, start=1):
+        w = np.exp(-2j * np.pi * k * np.outer(grid, tau))
+        p = np.abs(w @ y) ** 2
+        score += p / max(p.max(), 1e-30)                           # each harmonic counts once
+    return float(guess + grid[int(np.argmax(score))])
+
+
 @dataclass
 class LockState:
     line_rate: float
@@ -92,11 +122,18 @@ class LiveFolder:
         self.state = LockState(line_rate=float(line_rate), phase=0.0)
         self.sum = np.zeros(self.v_total * self.cols, np.float64)
         self.cnt = np.zeros(self.v_total * self.cols, np.float64)
+        # slow copy of the image that the lock compares against: moving things smear out of it
+        self.ref_memory_s = max(self.memory_s, 8.0)
+        self.ref_sum = np.zeros_like(self.sum)
+        self.ref_cnt = np.zeros_like(self.cnt)
         self._ref_phase: float | None = None
         self._pll_bw = pll_bw_hz
         self._ref_rows: np.ndarray | None = None
         self.slips = 0
+        self._pending_lag: int | None = None
         self.seconds = 0.0
+        self.settle_s = 1.5
+        self._ref_ready = False
 
     # ---- lock -------------------------------------------------------------------------------
     def _line_bins(self, n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -108,17 +145,60 @@ class LiveFolder:
         row = np.mod(line, self.v_total).astype(np.int32)
         return row, col
 
-    def _pll(self, env: np.ndarray, col: np.ndarray, dt: float) -> None:
+    def _profile_err(self, env: np.ndarray, col: np.ndarray) -> float | None:
+        """Phase of the whole line profile against the first one (cycles). Coarse: a moving
+        object drags it, so it only pulls the rate in until the running image has settled."""
         prof = np.bincount(col, weights=env, minlength=self.cols)
         prof /= np.maximum(np.bincount(col, minlength=self.cols), 1)
         z = np.sum((prof - prof.mean()) * np.exp(-2j * np.pi * np.arange(self.cols) / self.cols))
         if abs(z) == 0:
-            return
+            return None
         ph = float(np.angle(z)) / (2 * np.pi)      # cycles
         if self._ref_phase is None:
             self._ref_phase = ph
+            return None
+        return (ph - self._ref_phase + 0.5) % 1.0 - 0.5
+
+    def _image_err(self, env: np.ndarray, row: np.ndarray, col: np.ndarray) -> float | None:
+        """Horizontal shift of this chunk against the running image, from every row at once.
+
+        Each row is matched against the same row of the running image, so the static parts
+        of the screen (and the sync on every line) outvote whatever is moving.
+        """
+        idx = row * self.cols + col
+        n = np.bincount(idx, minlength=self.sum.size).reshape(self.v_total, self.cols)
+        s = np.bincount(idx, weights=env, minlength=self.sum.size).reshape(self.v_total, self.cols)
+        ok = n.min(axis=1) > 0
+        if ok.sum() < self.v_total // 4:
+            return None
+        cur = s[ok] / n[ok]
+        ref = (self.ref_sum / np.maximum(self.ref_cnt, 1e-9)).reshape(self.v_total, self.cols)[ok]
+        cur = cur - cur.mean(axis=1, keepdims=True)
+        ref = ref - ref.mean(axis=1, keepdims=True)
+        xc = np.fft.irfft((np.fft.rfft(cur, axis=1) * np.conj(np.fft.rfft(ref, axis=1))).sum(0),
+                          n=self.cols)
+        reach = max(1, self.cols // 4)
+        lags = np.r_[np.arange(0, reach + 1), np.arange(-reach, 0)]
+        vals = xc[lags % self.cols]
+        i = int(np.argmax(vals))
+        lag = float(lags[i])
+        a, b, c = xc[(lags[i] - 1) % self.cols], xc[lags[i] % self.cols], xc[(lags[i] + 1) % self.cols]
+        den = a - 2 * b + c
+        if den < 0:
+            lag += 0.5 * (a - c) / den
+        return -lag / self.cols
+
+    def _pll(self, env: np.ndarray, row: np.ndarray, col: np.ndarray, dt: float) -> None:
+        if self.seconds >= self.settle_s:
+            if not self._ref_ready:  # start the reference from the settled, short-memory image
+                self.ref_sum[:] = self.sum
+                self.ref_cnt[:] = self.cnt
+                self._ref_ready = True
+            err = self._image_err(env, row, col)
+        else:
+            err = self._profile_err(env, col)
+        if err is None:
             return
-        err = (ph - self._ref_phase + 0.5) % 1.0 - 0.5   # +: content moved right -> we're slow
         # 2nd-order loop: correct phase now, integrate frequency
         wn = 2 * np.pi * self._pll_bw
         kp = min(0.8, 2 * 0.707 * wn * dt)
@@ -134,15 +214,30 @@ class LiveFolder:
         if acc is None or not np.any(rp):
             return
         acc = acc - acc.mean()
-        xc = np.fft.irfft(np.fft.rfft(rp) * np.conj(np.fft.rfft(acc)), n=self.v_total)
+        norm = np.sqrt(np.dot(rp, rp) * np.dot(acc, acc))
+        if norm == 0:
+            return
+        xc = np.fft.irfft(np.fft.rfft(rp) * np.conj(np.fft.rfft(acc)), n=self.v_total) / norm
         lag = int(np.argmax(xc))
         if lag > self.v_total // 2:
             lag -= self.v_total
-        peak, zero = xc.max(), xc[0]
-        if lag != 0 and peak > 0 and zero < 0.6 * peak:
-            # chunk content sits `lag` rows lower than the running image -> pull it back
-            self.state.phase -= lag
-            self.slips += 1
+        # a real slip moves the whole frame: the chunk must match the running image clearly
+        # better at the new lag than in place, and twice in a row (dark or moving content
+        # gives weak, wandering row profiles)
+        if lag == 0 or xc.max() < 0.6 or xc.max() - xc[0] < 0.3:
+            self._pending_lag = None
+            return
+        if self._pending_lag is None or abs(self._pending_lag - lag) > 1:
+            self._pending_lag = lag
+            return
+        self._pending_lag = None
+        self.state.phase -= lag  # chunk content sits `lag` rows lower -> pull it back
+        self.slips += 1
+
+    def skip(self, n: int) -> None:
+        """The source dropped `n` samples on purpose: step the phase over them."""
+        self.state.phase += n * self.state.line_rate / self.fs
+        self.state.phase -= self.v_total * np.floor(self.state.phase / self.v_total)
 
     def row_profile(self) -> np.ndarray | None:
         if self.cnt.sum() == 0:
@@ -157,7 +252,7 @@ class LiveFolder:
             return
         dt = n / self.fs
         row, col = self._line_bins(n)
-        self._pll(env, col, dt)
+        self._pll(env, row, col, dt)
         if self.seconds >= self.memory_s:  # need a settled running image to compare with
             self._fix_row_slip(env, row)
         row, col = self._line_bins(n)  # with the corrected phase
@@ -165,8 +260,15 @@ class LiveFolder:
         self.sum *= decay
         self.cnt *= decay
         idx = row * self.cols + col
-        self.sum += np.bincount(idx, weights=env, minlength=self.sum.size)
-        self.cnt += np.bincount(idx, minlength=self.cnt.size)
+        add_s = np.bincount(idx, weights=env, minlength=self.sum.size)
+        add_n = np.bincount(idx, minlength=self.cnt.size)
+        self.sum += add_s
+        self.cnt += add_n
+        slow = np.exp(-dt / self.ref_memory_s)
+        self.ref_sum *= slow
+        self.ref_cnt *= slow
+        self.ref_sum += add_s
+        self.ref_cnt += add_n
         self.state.phase += n * self.state.line_rate / self.fs
         self.seconds += dt
         # keep the float exact: drop whole frames
@@ -176,27 +278,37 @@ class LiveFolder:
         return (self.sum / np.maximum(self.cnt, 1e-9)).reshape(self.v_total, self.cols)
 
 
+def _rect_sums(t: np.ndarray, h: int, w: int, v: int, c: int) -> np.ndarray:
+    """Sum of every wrapped h x w window of a v x c array (t is its 2x2 tiling)."""
+    ii = np.zeros((t.shape[0] + 1, t.shape[1] + 1))
+    ii[1:, 1:] = t.cumsum(0).cumsum(1)
+    return ii[h:h + v, w:w + c] - ii[:v, w:w + c] - ii[h:h + v, :c] + ii[:v, :c]
+
+
 def find_blanking(img: np.ndarray, h_blank_frac: float, v_blank_lines: int) -> tuple[int, int]:
     """(first active row, first active col) of a folded raster whose origin is arbitrary.
 
-    Columns: the horizontal blanking is the same control period on every line, so it is the
-    window whose columns vary least down the frame. Rows: a vertical-blanking line is control
-    period all the way across, so its "active" part matches its own horizontal blanking.
+    The blanking is an L: the horizontal blanking columns on every line plus the vertical
+    blanking lines all the way across. Both carry the same control period, so the true L is
+    the one place where the whole L sits at one level. A dark strip of screen content can be
+    as flat as blanking on its own, but its L crosses the real blanking and picks up variance.
     """
     v, c = img.shape
-    wc = max(1, int(round(h_blank_frac * c)))
-    cs = img.std(axis=0)
-    csum = np.array([cs[np.arange(i, i + wc) % c].sum() for i in range(c)])
-    hb0 = int(np.argmin(csum))
-    c0 = (hb0 + wc) % c
-    rolled = np.roll(img, -c0, axis=1)
-    act, blank = rolled[:, : c - wc], rolled[:, c - wc:]
-    # average across the line first, then square: keeps the noise from swamping dark content
-    d = (act.mean(axis=1) - blank.mean(axis=1)) ** 2
-    k = max(1, v_blank_lines)
-    dk = np.convolve(np.r_[d, d[: k - 1]], np.ones(k), "valid")[:v]
-    r0 = (int(np.argmin(dk)) + k) % v
-    return r0, c0
+    wc = min(c - 1, max(1, int(round(h_blank_frac * c))))
+    k = min(v - 1, max(1, v_blank_lines))
+    x = img.astype(np.float64)
+    x = (x - x.mean()) / (x.std() + 1e-12)
+    out = []
+    for z in (x, x * x):
+        t = np.tile(z, (2, 2))
+        col = _rect_sums(t, v, wc, v, c)[0]          # all rows, columns [b, b+wc)
+        row = _rect_sums(t, k, c, v, c)[:, 0]        # rows [a, a+k), all columns
+        both = _rect_sums(t, k, wc, v, c)            # the corner, counted twice
+        out.append(col[None, :] + row[:, None] - both)
+    n = v * wc + k * c - k * wc
+    mean, sq = out[0] / n, out[1] / n
+    a, b = np.unravel_index(int(np.argmin(sq - mean * mean)), (v, c))
+    return (int(a) + k) % v, (int(b) + wc) % c
 
 
 def active_view(img: np.ndarray, width: int, height: int, h_total: int, v_total: int,

@@ -15,6 +15,7 @@ from rephos.live.folder import (
     cu8_to_complex,
     envelope,
     estimate_line_rate,
+    refine_line_rate,
     find_blanking,
     to_gray8,
 )
@@ -59,6 +60,8 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
         return None
     env0 = np.concatenate(acq)
     fl, snr = estimate_line_rate(env0, cfg.rate_sps, cfg.nominal_line_rate)
+    if snr >= cfg.min_snr_db:
+        fl = refine_line_rate(env0, cfg.rate_sps, fl)
     ppm = (fl / cfg.nominal_line_rate - 1) * 1e6
     log(f"line rate {fl:.3f} Hz ({ppm:+.1f} ppm vs {cfg.nominal_line_rate:.3f}), "
         f"strongest harmonic {snr:.1f} dB")
@@ -80,6 +83,9 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
     frames = 0
     for b in chunks:
         t0 = time.monotonic()
+        gap = getattr(source, "last_gap_bytes", 0)
+        if gap:
+            folder.skip(gap // 2)
         folder.push(envelope(cu8_to_complex(b)))
         busy += time.monotonic() - t0
         for s in sinks:
@@ -97,7 +103,8 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
             frames += 1
             elapsed = max(now - t_start, 1e-9)
             sys.stderr.write(f"\r[{elapsed:6.1f}s] line {folder.state.line_rate:.3f} Hz  "
-                             f"slips {folder.slips}  cpu {100 * busy / elapsed:4.0f}%  "
+                             f"slips {folder.slips}  dropped {getattr(source, 'dropped_s', 0.0):.1f}s  "
+                             f"cpu {100 * busy / elapsed:4.0f}%  "
                              f"views {frames}   ")
             sys.stderr.flush()
             t_next = now + cfg.refresh_s
