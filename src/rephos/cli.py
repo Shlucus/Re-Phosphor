@@ -133,6 +133,11 @@ def cmd_colour_sim(args) -> int:
     rows = []
     for seed in range(args.seed, args.seed + args.screens):
         r = run_colour_sim(ColourSimSpec(seed=seed, **kw), log=lambda *_: None)
+        if args.image_dir:
+            from rephos.colorize.evaluate import montage
+
+            Path(args.image_dir).mkdir(parents=True, exist_ok=True)
+            montage(r, Path(args.image_dir) / f"colour_sim_{seed}.png")
         rows.append({k: v for k, v in r.items() if not k.startswith("_")})
         print(json.dumps({k: v for k, v in rows[-1].items() if k != "spec"}), flush=True)
     if args.out:
@@ -230,6 +235,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--screens", type=int, default=3)
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--out", help="write all results as JSON")
+    sp.add_argument("--image-dir", help="write a side-by-side picture per screen here")
     sp.set_defaults(fn=cmd_colour_sim)
 
     sp = sub.add_parser("train-hint", help="fine-tune restore with/without the colour map")

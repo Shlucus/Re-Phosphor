@@ -177,7 +177,8 @@ def run_colour_sim(spec: ColourSimSpec, log=print) -> dict:
 
     lut = AmplitudeLUT.fit(amps, card_rgb)
     cls_, lut_colour = lut.predict(tile_means(s_mag, spec.tile).ravel())
-    res = {"spec": asdict(spec), "calibration_residual": round(cal.residual, 4),
+    res = {"_screen": screen, "_mag": s_mag, "_lut_rgb": lut.rgb(cls_).reshape(*shape, 3),
+           "spec": asdict(spec), "calibration_residual": round(cal.residual, 4),
            "phase_drift_rad": round(max(i["phase_drift_rad"] for i in s_info), 3),
            "lock_error_px": [list(i["lock_error_px"]) for i in c_info + s_info],
            "cm0_lut": score(lut_colour.reshape(shape), lut.rgb(cls_).reshape(*shape, 3), gt, mask)}
@@ -198,3 +199,48 @@ def run_colour_sim(spec: ColourSimSpec, log=print) -> dict:
         res["_" + name] = out | {"mask": mask, "gt": gt, "thr": thr}
     res["seconds"] = round(time.monotonic() - t0, 1)
     return res
+
+
+def montage(res: dict, path) -> None:
+    """Side-by-side picture of one colour-sim result: true screen, what the radio gives
+    (greyscale), the brightness-band guess, the 2-harmonic vibrance map, its colour guess and
+    the greyscale capture tinted where the map says colour is."""
+    import cv2
+    from PIL import Image, ImageDraw, ImageFont
+
+    screen = res["_screen"]
+    h, w = screen.shape[:2]
+    up = lambda a: cv2.resize(np.asarray(a, np.float32), (w, h),  # noqa: E731
+                              interpolation=cv2.INTER_NEAREST)
+    mag = res["_mag"]
+    lo, hi = np.percentile(mag, [1, 99])
+    grey = np.clip((mag - lo) / (hi - lo + 1e-12), 0, 1)
+    grey3 = np.repeat(grey[..., None], 3, -1)
+    m = res["_cm2_map"]
+    vib = m["vibrance"].reshape(m["mask"].shape)
+    v = np.clip(vib / (4 * m["thr"]), 0, 1)
+    heat = cv2.applyColorMap((up(v) * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)[..., ::-1]
+    guess = up(m["rgb"].reshape(*m["mask"].shape, 3) / 255.0)
+    on = up((vib > m["thr"]).astype(np.float32))[..., None]
+    soft = cv2.GaussianBlur(on, (0, 0), 6)[..., None] if on.ndim == 3 else on
+    tinted = grey3 * (1 - soft) + (0.35 * grey3 + 0.65 * guess) * soft
+    panels = [("true screen", screen / 255.0),
+              ("radio, greyscale stack (what restore sees)", grey3),
+              ("brightness lookup, 1 harmonic (CM0)", up(res["_lut_rgb"] / 255.0)),
+              ("colour map, 2 harmonics (vibrance)", heat / 255.0),
+              ("2-harmonic colour guess per tile", guess),
+              ("greyscale + map tint", tinted)]
+    font = ImageFont.load_default(size=max(14, h // 26))
+    bar = font.size + 10
+    tiles = []
+    for name, a in panels:
+        im = Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8))
+        d = ImageDraw.Draw(im)
+        d.rectangle([0, 0, w, bar], fill=(0, 0, 0))
+        d.text((6, 4), name, fill=(255, 210, 0), font=font)
+        tiles.append(im)
+    gap = 8
+    out = Image.new("RGB", (3 * w + 2 * gap, 2 * h + gap), (40, 40, 40))
+    for i, t in enumerate(tiles):
+        out.paste(t, ((i % 3) * (w + gap), (i // 3) * (h + gap)))
+    out.save(path)
