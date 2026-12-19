@@ -15,8 +15,8 @@ from rephos.live.folder import (
     cu8_to_complex,
     envelope,
     estimate_line_rate,
-    refine_line_rate,
     find_blanking,
+    refine_line_rate,
     to_gray8,
 )
 

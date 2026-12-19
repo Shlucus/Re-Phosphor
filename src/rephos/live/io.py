@@ -11,8 +11,8 @@ Sinks take uint8 grey frames:
 
 from __future__ import annotations
 
-import shutil
 import queue
+import shutil
 import subprocess
 import threading
 import time

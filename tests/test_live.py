@@ -154,5 +154,6 @@ def test_lock_ignores_a_moving_object():
     assert abs(f.state.line_rate / fl - 1) < 1e-6
     # the box's column follows its true position (wrapped raster: compare steps, not values)
     cols = f.cols
-    moved = [((b - a) + cols // 2) % cols - cols // 2 for (_, a), (_, b) in zip(seen, seen[1:])]
+    cols_seen = np.array([c for _, c in seen])
+    moved = (np.diff(cols_seen) + cols // 2) % cols - cols // 2
     assert np.mean(np.abs(moved)) > 1.5
