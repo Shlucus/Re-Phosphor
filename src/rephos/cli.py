@@ -121,6 +121,51 @@ def cmd_demo(args) -> int:
     return 0
 
 
+def cmd_colour_sim(args) -> int:
+    from rephos.colorize.evaluate import ColourSimSpec, run_colour_sim
+
+    kw = {"harmonics": tuple(int(k) for k in args.harmonics.split(",")),
+          "n_frames": args.frames, "snr_db": args.snr_db, "sample_rate_sps": args.sample_rate,
+          "lanes": args.lanes}
+    if args.resolution:
+        w, h, ht, vt = (int(v) for v in args.resolution.split(","))
+        kw |= {"resolution": (w, h), "h_total": ht, "v_total": vt}
+    rows = []
+    for seed in range(args.seed, args.seed + args.screens):
+        r = run_colour_sim(ColourSimSpec(seed=seed, **kw), log=lambda *_: None)
+        rows.append({k: v for k, v in r.items() if not k.startswith("_")})
+        print(json.dumps({k: v for k, v in rows[-1].items() if k != "spec"}), flush=True)
+    if args.out:
+        Path(args.out).write_text(json.dumps(rows, indent=1))
+    return 0
+
+
+def cmd_train_hint(args) -> int:
+    from rephos.restore.colour_hint import HintSimSpec
+    from rephos.restore.train import TrainSpec, train
+
+    for use_map in ((True, False) if args.arm == "both" else (args.arm == "map",)):
+        spec = TrainSpec(use_map=use_map, steps=args.steps, batch=args.batch, crop=args.crop,
+                         lr=args.lr, seed=args.seed, workers=args.workers,
+                         checkpoint=args.checkpoint, tiny=args.tiny, device=args.device)
+        print(f"wrote {train(spec, HintSimSpec(), Path(args.out))}")
+    return 0
+
+
+def cmd_eval_hint(args) -> int:
+
+    from rephos.restore.colour_hint import HintSimSpec
+    from rephos.restore.train import evaluate
+
+    seeds = range(10_000_000, 10_000_000 + args.screens)  # disjoint from training seeds
+    for ckpt in args.checkpoints:
+        for use_map in (True, False):
+            if not use_map or "no_map" not in Path(ckpt).name:
+                print(json.dumps(evaluate(Path(ckpt), HintSimSpec(), seeds, use_map,
+                                          args.device)), flush=True)
+    return 0
+
+
 def cmd_hash(args) -> int:
     from rephos.io_utils import sha256_file
 
@@ -174,6 +219,38 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--original", help="ground-truth screen (default: <source>.gt.png)")
     sp.add_argument("--crop", help="WxH top-left crop, e.g. 800x450")
     sp.set_defaults(fn=cmd_demo)
+
+    sp = sub.add_parser("colour-sim", help="score colour-map estimators on simulated captures")
+    sp.add_argument("--harmonics", default="3,4")
+    sp.add_argument("--frames", type=int, default=60)
+    sp.add_argument("--snr-db", type=float, default=0.0, help="per-sample SNR")
+    sp.add_argument("--sample-rate", type=float, default=20e6)
+    sp.add_argument("--resolution", help="W,H,H_TOTAL,V_TOTAL (default 640,480,800,525)")
+    sp.add_argument("--lanes", choices=["random", "equal"], default="random")
+    sp.add_argument("--screens", type=int, default=3)
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--out", help="write all results as JSON")
+    sp.set_defaults(fn=cmd_colour_sim)
+
+    sp = sub.add_parser("train-hint", help="fine-tune restore with/without the colour map")
+    sp.add_argument("--arm", choices=["both", "map", "no-map"], default="both")
+    sp.add_argument("--checkpoint", help="pretrained 2-channel DRUNet (.pth)")
+    sp.add_argument("--steps", type=int, default=2000)
+    sp.add_argument("--batch", type=int, default=8)
+    sp.add_argument("--crop", type=int, default=256)
+    sp.add_argument("--lr", type=float, default=1e-4)
+    sp.add_argument("--workers", type=int, default=2)
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--tiny", action="store_true", help="small network (CPU smoke test)")
+    sp.add_argument("--device", default="auto")
+    sp.add_argument("--out", default="checkpoints/colour_hint")
+    sp.set_defaults(fn=cmd_train_hint)
+
+    sp = sub.add_parser("eval-hint", help="PSNR + per-tier CER of trained hint checkpoints")
+    sp.add_argument("checkpoints", nargs="+")
+    sp.add_argument("--screens", type=int, default=8)
+    sp.add_argument("--device", default="auto")
+    sp.set_defaults(fn=cmd_eval_hint)
 
     sp = sub.add_parser("hash", help="SHA-256 a file (chain of custody)")
     sp.add_argument("file")
