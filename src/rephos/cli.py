@@ -6,7 +6,7 @@
     rephos validate --config configs/default.yaml
     rephos make-sample [--out data/samples/tiny.cf32]
     rephos hash     <file>
-    rephos live     --freq 320.2e6            # live rolling-average view of the target
+    rephos live     --freq 320.2e6 --mode 1920x1080@60   # live view of the target
 """
 
 from __future__ import annotations
@@ -182,10 +182,22 @@ def cmd_hash(args) -> int:
 def cmd_live(args) -> int:
     from rephos.live import LiveConfig, run_live, view_shape
     from rephos.live.io import FfplaySink, FileSource, PngSink, RtlSdrSource, TkSink
+    from rephos.live.mode import lookup
 
-    px = args.pixel_clock or args.h_total * args.v_total * args.refresh
-    cfg = LiveConfig(rate_sps=args.rate, pixel_clock_hz=px, width=args.width,
-                     height=args.height, h_total=args.h_total, v_total=args.v_total,
+    # the target's timing: a named mode, with any explicit value overriding it
+    base = lookup(args.mode) if args.mode else None
+    t = {k: getattr(args, k) if getattr(args, k) is not None else
+         (getattr(base, k) if base else None)
+         for k in ("width", "height", "h_total", "v_total")}
+    refresh = args.refresh if args.refresh is not None else (base.refresh_hz if base else None)
+    missing = [k for k, v in {**t, "refresh": refresh}.items() if v is None]
+    if missing:
+        raise ValueError("say what the target is sending: --mode WxH@HZ (e.g. 1920x1080@60), "
+                         f"or all of --width --height --h-total --v-total --refresh "
+                         f"(missing {', '.join(missing)})")
+    px = args.pixel_clock or t["h_total"] * t["v_total"] * refresh
+    cfg = LiveConfig(rate_sps=args.rate, pixel_clock_hz=px, width=t["width"],
+                     height=t["height"], h_total=t["h_total"], v_total=t["v_total"],
                      memory_s=args.memory, refresh_s=args.every, crop=not args.no_crop,
                      adaptive=not args.no_adaptive, smooth_rows=args.smooth)
     if args.file:
@@ -195,13 +207,14 @@ def cmd_live(args) -> int:
             raise ValueError("give --freq (Hz) for a live radio, or --file to replay a .cu8")
         source = RtlSdrSource(args.freq, args.rate, args.gain, device=args.device, ppm=args.ppm)
     h, w = view_shape(cfg)
+    # square screen pixels: the window keeps the screen's (or the whole raster's) shape
+    vh = round(args.view_width * (cfg.height / cfg.width if cfg.crop else cfg.v_total / cfg.h_total))
     sinks = []
     if not args.no_window:
-        vh = args.view_width * h // args.width if cfg.crop else h
         sinks.append(TkSink(args.view_width, vh) if args.viewer == "tk"
                      else FfplaySink(w, h, args.view_width, vh))
     if args.png:
-        sinks.append(PngSink(args.png, scale_w=args.view_width))
+        sinks.append(PngSink(args.png, scale_w=args.view_width, scale_h=vh))
     print(f"live: {cfg.width}x{cfg.height} ({cfg.h_total}x{cfg.v_total}) "
           f"px clock {px / 1e6:.4f} MHz, {args.rate / 1e6:.3f} MS/s, view {w}x{h} "
           f"every {cfg.refresh_s:g} s, memory {cfg.memory_s:g} s. Ctrl+C to stop.")
@@ -304,18 +317,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--gain", type=float, default=40.0)
     sp.add_argument("--device", type=int, default=0, help="rtl_sdr device index")
     sp.add_argument("--ppm", type=int, default=0)
-    sp.add_argument("--width", type=int, default=800)
-    sp.add_argument("--height", type=int, default=600)
-    sp.add_argument("--h-total", type=int, default=1056)
-    sp.add_argument("--v-total", type=int, default=628)
-    sp.add_argument("--refresh", type=float, default=60.317, help="target refresh (Hz)")
+    sp.add_argument("--mode", help="target video mode, e.g. 1920x1080@60 or 800x600@60 "
+                                   "(VESA/CEA timings); the flags below override it")
+    sp.add_argument("--width", type=int)
+    sp.add_argument("--height", type=int)
+    sp.add_argument("--h-total", type=int, help="pixels per line, blanking included")
+    sp.add_argument("--v-total", type=int, help="lines per frame, blanking included")
+    sp.add_argument("--refresh", type=float, help="target refresh (Hz)")
     sp.add_argument("--pixel-clock", type=float, help="Hz; default h_total*v_total*refresh")
     sp.add_argument("--memory", type=float, default=0.5,
                     help="averaging memory (s) where the screen changes")
     sp.add_argument("--every", type=float, default=0.25, help="view refresh (s)")
     sp.add_argument("--no-adaptive", action="store_true",
                     help="one average everywhere (default: ~8 s where the screen is still)")
-    sp.add_argument("--smooth", type=int, default=3, help="average N neighbouring lines")
+    sp.add_argument("--smooth", type=int,
+                    help="average N neighbouring lines (default: from pixels per sample)")
     sp.add_argument("--seconds", type=float, help="stop after this long")
     sp.add_argument("--no-crop", action="store_true", help="show the whole raster + blanking")
     sp.add_argument("--no-window", action="store_true", help="no window (e.g. --png only)")

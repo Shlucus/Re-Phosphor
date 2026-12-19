@@ -42,7 +42,7 @@ def cu8_envelope(buf: bytes | np.ndarray) -> np.ndarray:
         v = np.arange(65536)
         i = (v & 0xFF).astype(np.float64) - 127.5          # little-endian: low byte is I
         q = (v >> 8).astype(np.float64) - 127.5
-        _CU8_ENV = np.hypot(i, q).astype(np.float32)
+        _CU8_ENV = np.hypot(i, q)   # float64: np.bincount would convert to it anyway
     a = np.frombuffer(buf, dtype=np.uint8)
     return _CU8_ENV[a[: len(a) // 2 * 2].view("<u2")]
 
@@ -54,10 +54,19 @@ def estimate_line_rate(env: np.ndarray, fs: float, nominal: float, ppm: float = 
     Searches +-ppm around k*nominal for k=1..harmonics, interpolates each peak and returns
     (line_rate_hz, snr_db of the strongest harmonic). snr_db < ~15 means no lock.
     """
-    e = env.astype(np.float64) - float(env.mean())
-    n = len(e)
-    spec = np.abs(np.fft.rfft(e * np.hanning(n))) ** 2
-    df = fs / n
+    return _estimate_from_spectrum(_power_spectrum(env), fs / len(env), nominal, ppm, harmonics)
+
+
+def _power_spectrum(env: np.ndarray) -> np.ndarray:
+    e = env.astype(np.float32) - np.float32(env.mean())
+    e *= np.hanning(len(e)).astype(np.float32)
+    spec = np.abs(np.fft.rfft(e))
+    spec *= spec
+    return spec
+
+
+def _estimate_from_spectrum(spec: np.ndarray, df: float, nominal: float, ppm: float,
+                            harmonics: int) -> tuple[float, float]:
     found = []  # (estimate, snr_db, k)
     for k in range(1, harmonics + 1):
         f0 = k * nominal
@@ -69,9 +78,9 @@ def estimate_line_rate(env: np.ndarray, fs: float, nominal: float, ppm: float = 
         seg = spec[lo:hi]
         j = int(np.argmax(seg))
         side = np.r_[spec[lo - 4 * half:lo], spec[hi:hi + 4 * half]]
-        snr = 10 * np.log10(seg[j] / max(np.median(side), 1e-30))
+        snr = 10 * np.log10(float(seg[j]) / max(float(np.median(side)), 1e-30))
         if 0 < j < len(seg) - 1:  # parabolic interpolation on log power
-            a, b, c = np.log(seg[j - 1:j + 2] + 1e-30)
+            a, b, c = np.log(seg[j - 1:j + 2].astype(np.float64) + 1e-30)
             den = a - 2 * b + c
             delta = 0.5 * (a - c) / den if den != 0 else 0.0
         else:
@@ -89,6 +98,39 @@ def estimate_line_rate(env: np.ndarray, fs: float, nominal: float, ppm: float = 
     return float(np.average(ests, weights=weights)), float(best_snr)
 
 
+def search_line_rate(env: np.ndarray, fs: float, nominal: float, ppm: float = 1500.0,
+                     harmonics: int = 6) -> tuple[float, float]:
+    """Line rate within +-ppm of nominal (wide enough for 59.94 vs 60 Hz and a cheap crystal).
+
+    Screen content puts sidebands at multiples of the frame rate around every harmonic, and
+    over a wide window one of them can beat the carrier. Only the true rate lines up at every
+    harmonic at once (a sideband sits at a different offset/k for each k), so candidates are
+    scored by their summed log-SNR over the harmonics, then estimate_line_rate interpolates
+    close around the winner.
+    """
+    spec = _power_spectrum(env)
+    df = fs / len(env)
+    span = nominal * ppm * 1e-6
+    grid = nominal + np.arange(-span, span + df / 4, df / 2)
+    score = np.zeros(len(grid))
+    used = 0
+    for k in range(1, harmonics + 1):
+        i = np.round(k * grid / df).astype(np.int64)
+        lo, hi = int(i[0]) - 2, int(i[-1]) + 3
+        if lo < 1 or hi >= len(spec):
+            break
+        seg = spec[lo:hi]
+        noise = max(float(np.median(seg)), 1e-30)
+        p = np.maximum(np.maximum(spec[i - 1], spec[i]), spec[i + 1])   # rounding: +-1 bin
+        score += np.clip(np.log10(p / noise), 0.0, None)
+        used += 1
+    if not used:
+        return _estimate_from_spectrum(spec, df, nominal, 400.0, harmonics)
+    best = float(grid[int(np.argmax(score))])
+    # close in: a few bins around each harmonic of the winner
+    return _estimate_from_spectrum(spec, df, best, max(1.0, 3 * df / best * 1e6), harmonics)
+
+
 def refine_line_rate(env: np.ndarray, fs: float, guess: float, span_hz: float = 3.0,
                      harmonics: int = 6, step_hz: float = 0.005) -> float:
     """Sharpen a line-rate guess by folding all harmonics together on a fine grid.
@@ -97,24 +139,27 @@ def refine_line_rate(env: np.ndarray, fs: float, guess: float, span_hz: float = 
     sit a bin or two off. The rate that makes the folded line profile sharpest is the one
     where the harmonics add up coherently: sum_k |X(k f)|^2, searched within +-span_hz.
     """
-    e = env.astype(np.float64) - float(env.mean())
+    e = env.astype(np.float32) - np.float32(env.mean())
     dec = max(1, int(fs // (20 * harmonics * span_hz + 200)))
     m = len(e) // dec
     if m < 16:
         return guess
-    e = e[: m * dec]
+    blocks = e[: m * dec].reshape(m, dec)
     t0 = np.arange(dec) / fs
     tau = (np.arange(m) * dec) / fs
-    base = []
-    for k in range(1, harmonics + 1):
-        rot = np.exp(-2j * np.pi * k * guess * t0)                 # within one block
-        blk = np.exp(-2j * np.pi * k * guess * tau)                # block starts
-        base.append((e.reshape(m, dec) * rot).sum(axis=1) * blk)
+    fb = fs / dec                                                  # block rate
     grid = np.arange(-span_hz, span_hz + step_hz / 2, step_hz)
     score = np.zeros(len(grid))
-    for k, y in enumerate(base, start=1):
-        w = np.exp(-2j * np.pi * k * np.outer(grid, tau))
-        p = np.abs(w @ y) ** 2
+    for k in range(1, harmonics + 1):
+        ph = 2 * np.pi * k * guess * t0
+        y = (blocks @ np.cos(ph).astype(np.float32)) - 1j * (blocks @ np.sin(ph).astype(np.float32))
+        y = y * np.exp(-2j * np.pi * k * guess * tau)              # baseband, one value a block
+        # |sum_j y_j exp(-2 pi i k g tau_j)|^2 on the grid g: a zero-padded FFT samples it
+        # every fb/nfft Hz in k*g, i.e. pick nfft so that spacing is k*step_hz
+        nfft = max(m, int(round(fb / (k * step_hz))))
+        spec = np.fft.fft(y, nfft)
+        bins = np.round(k * grid * nfft / fb).astype(np.int64) % nfft
+        p = np.abs(spec[bins]) ** 2
         score += p / max(p.max(), 1e-30)                           # each harmonic counts once
     return float(guess + grid[int(np.argmax(score))])
 
@@ -164,14 +209,25 @@ class LiveFolder:
         Bin index = floor(line position * cols) mod (v_total * cols): one multiply-add, one
         cast and one remainder per sample."""
         n = len(env)
+        size = self.sum.size
         if self._k is None or len(self._k) < n:
             self._k = np.arange(n, dtype=np.float64)
-        x = self._k[:n] * (self.state.line_rate * self.cols / self.fs)
-        x += self.state.phase * self.cols
-        idx = x.astype(np.int64)
-        np.remainder(idx, self.sum.size, out=idx)
-        s = np.bincount(idx, weights=env, minlength=self.sum.size)
-        c = np.bincount(idx, minlength=self.sum.size).astype(np.float64)
+            self._x = np.empty(n, np.float64)
+            self._idx = np.empty(n, np.int64)
+        x, idx = self._x[:n], self._idx[:n]
+        # float64 on purpose: x reaches ~1e6 bins, float32 would smear by ~0.1 bin
+        np.multiply(self._k[:n], self.state.line_rate * self.cols / self.fs, out=x)
+        x += (self.state.phase * self.cols) % size                 # start in [0, size)
+        np.copyto(idx, x, casting="unsafe")
+        # idx only grows: wrap each whole-raster segment with one subtraction
+        top = int(idx[-1]) if n else 0
+        if top >= size:
+            ks = np.searchsorted(idx, np.arange(1, top // size + 1) * size)
+            for w, a in enumerate(ks, start=1):
+                b = ks[w] if w < len(ks) else n
+                idx[a:b] -= w * size
+        s = np.bincount(idx, weights=env, minlength=size)
+        c = np.bincount(idx, minlength=size).astype(np.float64)
         return s, c
 
     def _profile_err(self, s: np.ndarray, c: np.ndarray) -> float | None:
@@ -324,25 +380,42 @@ class LiveFolder:
     def slow_image(self) -> np.ndarray:
         return (self.ref_sum / np.maximum(self.ref_cnt, 1e-9)).reshape(self.v_total, self.cols)
 
+    def _restart_slow(self, w: np.ndarray) -> None:
+        """Blend the slow average toward the fast one by w (0..1) per bin."""
+        if not np.any(w):
+            return
+        self.ref_sum += w * (self.sum - self.ref_sum)
+        self.ref_cnt += w * (self.cnt - self.ref_cnt)
+
     def view(self, adaptive: bool = True, smooth_rows: int = 1) -> np.ndarray:
         """The picture to show.
 
         adaptive: per pixel, use the slow (~8 s) average where the screen is still and the
         fast one only where it changed. Still areas get the long average's low noise (and
         interference that drifts across the frame averages out); moving areas stay live.
-        smooth_rows: average this many neighbouring lines. A bin is ~16 px wide but only one
-        line tall, so a few lines of vertical blur cost almost no visible detail and cut the
-        noise by sqrt(smooth_rows).
+        smooth_rows: average this many neighbouring lines. A bin is many pixels wide (the pixel
+        clock over the sample rate) but only one line tall, so a few lines of vertical blur
+        cost almost no visible detail and cut the noise by sqrt(smooth_rows).
         """
         img = self.image()
         if adaptive and self._ref_ready:
             slow = self.slow_image()
             d = img - slow
-            ds = _box(d, 5, 3)                      # motion is a blob, noise is not
-            med = float(np.median(ds))
-            sig = 1.4826 * float(np.median(np.abs(ds - med))) + 1e-12
-            moving = np.clip((np.abs(ds - med) - 2.0 * sig) / (2.0 * sig), 0.0, 1.0)
+            # noise of one bin of d, from line-to-line steps: noise is independent from line to
+            # line while a changed area is a blob, so its steps are few (even when the whole
+            # screen changed at once, which a spread-of-d estimate would mistake for noise)
+            step = np.diff(d, axis=0).ravel()
+            step = step[:: max(1, step.size // 20000)]
+            noise = 1.4826 * float(np.median(np.abs(step))) / np.sqrt(2) + 1e-12
+            # motion is a blob, noise is not: ~1 % of the frame tall, ~5 % of a line wide
+            r, c = max(3, round(self.v_total / 120)) | 1, max(1, round(self.cols / 22)) | 1
+            ds = _box(d, r, c)
+            thr = 3.0 * noise / np.sqrt(r * c)
+            moving = np.clip((np.abs(ds) - thr) / thr, 0.0, 1.0)
             img = slow + moving * d
+            # where it changed, the slow average starts over from the new picture, so the old
+            # one doesn't linger as a ghost for ~8 s (and a whole new scene is clean at once)
+            self._restart_slow(moving.ravel())
         if smooth_rows > 1:
             img = _box(img, smooth_rows, 1)
         return img
@@ -350,18 +423,39 @@ class LiveFolder:
 
 def _box(a: np.ndarray, rows: int, cols: int) -> np.ndarray:
     """Mean over a rows x cols window, wrapping around (the raster is periodic both ways)."""
-    out = np.zeros_like(a, dtype=np.float64)
-    for dr in range(-(rows // 2), rows - rows // 2):
-        for dc in range(-(cols // 2), cols - cols // 2):
-            out += np.roll(a, (dr, dc), axis=(0, 1))
+    v, c = a.shape
+    out = a.astype(np.float64)
+    if rows > 1:
+        lo = rows // 2
+        p = np.concatenate([out[v - lo:], out, out[: rows - lo - 1]], axis=0)
+        out = p[0:v].copy()
+        for d in range(1, rows):
+            out += p[d:d + v]
+    if cols > 1:
+        lo = cols // 2
+        p = np.concatenate([out[:, c - lo:], out, out[:, : cols - lo - 1]], axis=1)
+        out = p[:, 0:c].copy()
+        for d in range(1, cols):
+            out += p[:, d:d + c]
     return out / (rows * cols)
 
 
-def _rect_sums(t: np.ndarray, h: int, w: int, v: int, c: int) -> np.ndarray:
-    """Sum of every wrapped h x w window of a v x c array (t is its 2x2 tiling)."""
-    ii = np.zeros((t.shape[0] + 1, t.shape[1] + 1))
-    ii[1:, 1:] = t.cumsum(0).cumsum(1)
-    return ii[h:h + v, w:w + c] - ii[:v, w:w + c] - ii[h:h + v, :c] + ii[:v, :c]
+def _wsum(v: np.ndarray, w: int) -> np.ndarray:
+    """Sum of every wrapped window [i, i+w) of a 1-D array."""
+    p = np.concatenate([[0.0], np.cumsum(np.concatenate([v, v[:w]]))])
+    return p[w:w + len(v)] - p[:len(v)]
+
+
+def _wsum2(z: np.ndarray, h: int, w: int) -> np.ndarray:
+    """Sum of every wrapped h x w window of a 2-D array (top-left corner at each element)."""
+    v, c = z.shape
+    cs = np.cumsum(np.concatenate([z, z[:h]], axis=0), axis=0)
+    r = cs[h - 1:h - 1 + v].copy()
+    r[1:] -= cs[:v - 1]
+    cs = np.cumsum(np.concatenate([r, r[:, :w]], axis=1), axis=1)
+    out = cs[:, w - 1:w - 1 + c].copy()
+    out[:, 1:] -= cs[:, :c - 1]
+    return out
 
 
 def find_blanking(img: np.ndarray, h_blank_frac: float, v_blank_lines: int) -> tuple[int, int]:
@@ -379,10 +473,9 @@ def find_blanking(img: np.ndarray, h_blank_frac: float, v_blank_lines: int) -> t
     x = (x - x.mean()) / (x.std() + 1e-12)
     out = []
     for z in (x, x * x):
-        t = np.tile(z, (2, 2))
-        col = _rect_sums(t, v, wc, v, c)[0]          # all rows, columns [b, b+wc)
-        row = _rect_sums(t, k, c, v, c)[:, 0]        # rows [a, a+k), all columns
-        both = _rect_sums(t, k, wc, v, c)            # the corner, counted twice
+        col = _wsum(z.sum(0), wc)                    # all rows, columns [b, b+wc)
+        row = _wsum(z.sum(1), k)                     # rows [a, a+k), all columns
+        both = _wsum2(z, k, wc)                      # the corner, counted twice
         out.append(col[None, :] + row[:, None] - both)
     n = v * wc + k * c - k * wc
     mean, sq = out[0] / n, out[1] / n
@@ -416,9 +509,9 @@ class CropLock:
         self._seen = 0
         self.confirm = confirm
 
-    def update(self, found: tuple[int, int], tol: int = 2) -> tuple[int, int]:
+    def update(self, found: tuple[int, int], tol: int = 2, col_tol: int = 1) -> tuple[int, int]:
         def near(a, b):
-            return a is not None and abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= 1
+            return a is not None and abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= col_tol
 
         if self.origin is None or near(self.origin, found):
             self.origin = self.origin or found
@@ -434,6 +527,7 @@ class CropLock:
 
 
 def to_gray8(img: np.ndarray, lo_pct: float = 1.0, hi_pct: float = 99.0) -> np.ndarray:
-    lo, hi = np.percentile(img, [lo_pct, hi_pct])
+    flat = img.ravel()
+    lo, hi = np.percentile(flat[:: max(1, flat.size // 20000)], [lo_pct, hi_pct])
     g = (img - lo) / max(hi - lo, 1e-9)
     return (np.clip(g, 0, 1) * 255).astype(np.uint8)

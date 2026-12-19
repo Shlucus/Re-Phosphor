@@ -33,6 +33,7 @@ class RtlSdrSource:
         self.proc: subprocess.Popen | None = None
         self.rate_sps = float(rate_sps)
         self.backlog = 2  # chunks; more only adds delay
+        self.realtime = True
         self.last_gap_bytes = 0
         self.dropped_s = 0.0
 
@@ -146,7 +147,7 @@ class TkSink:
         from PIL import Image, ImageTk
 
         im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
-        im = im.resize(self.size, Image.NEAREST)
+        im = im.resize(self.size, Image.BOX)   # BOX: shrinking 1080 lines keeps them all
         self._photo = ImageTk.PhotoImage(im)
         self.label.configure(image=self._photo)
         return self.poll()
@@ -195,19 +196,24 @@ class FfplaySink:
 
 
 class PngSink:
-    def __init__(self, path: str | Path, scale_w: int | None = None) -> None:
+    def __init__(self, path: str | Path, scale_w: int | None = None,
+                 scale_h: int | None = None) -> None:
         self.path = Path(path)
         self.scale_w = scale_w
+        self.scale_h = scale_h
 
     def show(self, frame: np.ndarray) -> bool:
         from PIL import Image
 
         im = Image.fromarray(frame, mode="L")
         if self.scale_w:
-            im = im.resize((self.scale_w, frame.shape[0]), Image.NEAREST)
+            im = im.resize((self.scale_w, self.scale_h or frame.shape[0]), Image.BOX)
         tmp = self.path.with_suffix(".tmp.png")
         im.save(tmp, compress_level=1)   # speed over size: this file is rewritten every view
-        tmp.replace(self.path)
+        try:
+            tmp.replace(self.path)
+        except PermissionError:          # Windows: a viewer has it open; skip this view
+            pass
         return True
 
     def close(self) -> None:

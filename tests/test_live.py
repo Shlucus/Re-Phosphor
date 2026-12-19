@@ -155,3 +155,22 @@ def test_lock_ignores_a_moving_object():
     # the box's column follows its true position across the screen
     # (the box sweeps 640 of 800 px: a lock that follows it keeps it in a few columns)
     assert len({c for _, c in seen}) >= 0.3 * f.cols
+
+
+def test_view_follows_a_whole_scene_change():
+    f = LiveFolder(FS, NOMINAL, V_TOTAL, memory_s=0.5)
+    rng = np.random.default_rng(3)
+    n = int(FS * 0.125)
+    bands = ((np.arange(V_TOTAL) // 75) % 2 == 0).astype(np.float64)
+
+    def chunk(i: int, scene: np.ndarray) -> np.ndarray:
+        line = (np.arange(i * n, (i + 1) * n) * (NOMINAL / FS)).astype(np.int64) % V_TOTAL
+        return scene[line] + 0.5 * rng.standard_normal(n)
+
+    for i in range(80):                      # 10 s: the slow average has settled on scene 1
+        f.push(chunk(i, bands))
+    for i in range(80, 88):                  # 1 s of the inverted scene
+        f.push(chunk(i, 1.0 - bands))
+    rows = f.view(True, 1).mean(axis=1)
+    # the new scene, not a ghost of the old one
+    assert max(np.corrcoef(np.roll(rows, s), 1.0 - bands)[0, 1] for s in range(-4, 5)) > 0.9
