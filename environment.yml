@@ -8,6 +8,7 @@ channels:
 dependencies:
   - python=3.10          # matches deep-tempest
   - numpy>=1.24
+  - scipy>=1.10
   - pydantic>=2.5
   - pyyaml>=6.0
   - pillow>=10.0

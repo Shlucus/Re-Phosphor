@@ -58,7 +58,47 @@ rephos run -c configs/hackrf_1080p.yaml --set capture.backend=file_replay \
 # -> runs/hackrf_1080p/03_restore/restored.png
 ```
 
-No radio yet? Deep-TEMPEST also released its real captures (1600x900 PNGs, R = I, G = Q).
+No radio yet? Simulate one. `rephos simulate` TMDS-encodes a screen (a generated text screen,
+or `--image your_screenshot.png`), models what the HDMI cable leaks at a pixel-clock harmonic and
+writes the IQ an SDR would record, with clock error, carrier offset and noise:
+
+```bash
+rephos simulate -c configs/demo_restore.yaml     # 1600x900 text screen, 50 MS/s, 3rd harmonic
+rephos run      -c configs/demo_restore.yaml     # raster -> stack -> restore
+rephos demo     -c configs/demo_restore.yaml     # runs/demo_restore/demo.png, side by side
+```
+
+### Colour map (simulation)
+
+One harmonic cannot tell most colours from grey: a colour's TMDS codes land on the same complex
+value as some grey. Two harmonics from different `k mod 10` classes (for example 3 and 4) can,
+once a test card has calibrated the monitor and cable. `rephos colour-sim` simulates both
+captures (4-lane TMDS model: per-pair gain, skew and edge rate, the clock pair, real control
+periods), rasters and stacks them coherently, and scores three estimators on a generated UI
+screen: a 7-colour brightness-band lookup on one harmonic (the baseline), the calibrated map on
+one harmonic, and the calibrated map on two:
+
+```bash
+rephos colour-sim --harmonics 3,4 --snr-db 0 --frames 60 --screens 3 --out colour.json
+```
+
+Each capture is scaled by its own blanking interval, whose control tokens are identical on every
+capture of the same monitor, so a test card taken once applies to later captures. Note that the
+map measures whether the three TMDS pairs carry different bytes, so tinted greys (`#E1E1E4`)
+count as colour.
+
+The map can also feed the restore network as a third input channel. `rephos train-hint`
+fine-tunes two copies of the network, one with the map and one without, on the same simulated
+samples, and `rephos eval-hint` reports PSNR and OCR character error rate (CER) per text size
+for each (OCR needs `tesseract` and `pip install pytesseract`):
+
+```bash
+rephos train-hint --checkpoint checkpoints/deep_tempest_drunet.pth --steps 20000 --workers 6
+rephos eval-hint checkpoints/colour_hint/with_map.pth checkpoints/colour_hint/no_map.pth
+rephos train-hint --tiny --steps 30 --crop 128   # CPU smoke test, small network
+```
+
+Deep-TEMPEST also released its real captures (1600x900 PNGs, R = I, G = Q).
 `configs/deep_tempest_dataset.yaml` runs one of them through the same restore stage, which is the
 quickest way to see the model work before your own captures are in.
 
@@ -83,7 +123,8 @@ Useful flags: `--set stack.n_frames=20` (override any key), `--force` (ignore ca
   config change (gate G5).
 * **Frames:** raster writes `(2,H,W)` I/Q `.npy` (complex path) or `(H,W)` magnitude, plus 16-bit
   PNG previews. Stack combines **magnitude** for SNR and carries a **complex single frame**
-  (`complex_ref.npy`) forward. Complex frames are never averaged (not phase-coherent).
+  (`complex_ref.npy`) forward. The colour path is the exception: it rotates every complex
+  frame onto a reference before averaging (`colorize/stack.py`), so phase survives.
 * **Determinism:** `stack.n_frames: auto` (latency-budget slider) is live-only and is never cached.
   Pin an integer for replay / CI / eval.
 
@@ -115,12 +156,14 @@ they cannot add horizontal detail that was never captured.
 
 ```
 configs/      default (every key), file_replay (CI), poc_rtlsdr_480p, hackrf_1080p,
-              deep_tempest_dataset (pretrained model on the published captures)
+              demo_restore (simulated capture), deep_tempest_dataset (published captures)
 src/rephos/   cli, config, pipeline, io_utils, capture/, raster/, stack/,
-              restore/ (DRUNet inference), classify/ colorize/ upscale/ report/ datasets/
-              (placeholders)
+              restore/ (DRUNet inference, HDMI simulator, colour-hint training),
+              colorize/ (colour physics model, coherent stacking, colour map, metrics),
+              classify/ upscale/ report/ datasets/ (placeholders)
               transcribe/  (RESERVED post-G1 hook: semantic.json contract only)
-tests/        test_contracts.py, test_file_replay.py, test_gr_tempest.py, test_restore.py
+tests/        test_contracts.py, test_file_replay.py, test_gr_tempest.py, test_restore.py,
+              test_degrade.py, test_colour.py
 scripts/      bootstrap.sh
 data/ runs/   gitignored (captures, datasets, checkpoints, run outputs)
 ```

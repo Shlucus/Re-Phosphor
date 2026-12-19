@@ -111,3 +111,16 @@ def test_import_deep_tempest_rg_png(tmp_path, make_cfg):
     p.run()
     f = np.load(sorted(stage_dir(p.run_dir, "raster").glob("frame_*.npy"))[0])
     assert f.shape == (2, 48, 64) and abs(float(f.mean())) < 1e-6
+
+
+def test_locks_through_strong_spurs_and_tracks_wander():
+    """CW interferers and PSU-like hash beat with |IQ| and used to pull the lock by whole lines."""
+    res = drifted_capture(150, 900, snr_db=3)
+    n = np.arange(len(res.iq))
+    rms = float(np.sqrt(np.mean(np.abs(res.iq) ** 2)))
+    tones = sum(a * rms * np.exp(2j * np.pi * f * n / TINY_SAMPLE_RATE)
+                for a, f in ((0.6, 3170.0), (0.4, -21400.0), (0.3, 8890.0)))
+    g = GrTempestRaster(cfg_for(), TINY_SAMPLE_RATE)
+    frames = [magnitude(f) for _, f in g.run((res.iq + tones).astype(np.complex64))]
+    assert g.sync.period_ppm == pytest.approx(-150, abs=15)
+    assert corr(np.mean(frames, 0), res.patterns[0]) > 0.6

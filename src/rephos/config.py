@@ -94,6 +94,9 @@ class RasterConfig(_Strict):
     method: Literal["builtin", "gr_tempest", "import_frames"] = "builtin"
     output: Literal["complex", "magnitude"] = "complex"
     width: int | None = None  # output columns; None => target width
+    # Output the whole raster (v_total x h_total), active area top-left, blanking right/below.
+    # The blanking is a per-capture amplitude/phase reference (colour calibration).
+    full_frame: bool = False
     h_offset_px: float = 0.0  # manual trim of the active-area start within a line (pixels)
     v_offset_lines: int = 0
     max_frames: int | None = None
@@ -107,8 +110,11 @@ class RasterConfig(_Strict):
     sync_lock_frames: int = Field(8, ge=1)  # frames averaged to find the blanking
     align_blanking: bool = True  # find the active area from blanking edges (else offsets only)
     carrier_correction: bool = True  # de-rotate the per-line carrier phase drift
+    # Refine the carrier rate on the blanking (identical tokens every line): unbiased by content
+    blanking_carrier_refine: bool = True
     fine_phase_rad: float = 0.0  # manual extra phase per line (the fork's "fine phase" slider)
     interp: Literal["fft", "linear"] = "fft"  # band-limited (fork) or linear resampling
+    track_frames: bool = True  # re-sync every frame on frame 0 (follows clock wander)
 
 
 class StackConfig(_Strict):

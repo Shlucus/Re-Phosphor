@@ -1,0 +1,34 @@
+# No-radio restore demo on a simulated HDMI capture, at the settings the pretrained Deep-TEMPEST
+# model was trained on (1600x900@60, 3rd pixel harmonic, 50 MS/s):
+#   rephos simulate -c configs/demo_restore.yaml      # text screen -> data/samples/demo_1600x900.cf32
+#   rephos run      -c configs/demo_restore.yaml      # raster -> stack -> restore
+#   rephos demo     -c configs/demo_restore.yaml      # runs/demo_restore/demo.png
+# Use your own screenshot: rephos simulate -c configs/demo_restore.yaml --image shot.png
+run:
+  name: demo_restore
+  seed: 1337
+  stages: [capture, raster, stack, restore]
+capture:
+  backend: file_replay
+  source_path: data/samples/demo_1600x900.cf32
+  sample_rate_sps: 50.0e6
+  harmonic: 3
+target:
+  resolution: [1600, 900]
+  refresh_hz: 60
+  h_total: 1800
+  v_total: 1000
+raster:
+  method: gr_tempest
+  output: complex
+stack:
+  n_frames: 7
+  align: ecc
+  align_downscale: 4
+  combine: sigma_clip
+  scene_change_reset: false
+restore:
+  model: drunet
+  checkpoint: checkpoints/deep_tempest_drunet.pth
+  input: complex_ref
+  tile: 512

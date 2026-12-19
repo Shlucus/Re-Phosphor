@@ -114,7 +114,7 @@ def test_config_rejects_typos_and_bad_order():
 
 
 @pytest.mark.parametrize("name", ["default", "file_replay", "poc_rtlsdr_480p", "hackrf_1080p",
-                                  "deep_tempest_dataset"])
+                                  "deep_tempest_dataset", "demo_restore"])
 def test_shipped_configs_validate(name):
     load_config(FILE_REPLAY.parent / f"{name}.yaml")
 
