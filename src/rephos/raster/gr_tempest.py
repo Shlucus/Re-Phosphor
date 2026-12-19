@@ -26,6 +26,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 
 import numpy as np
+import scipy.fft as sfft
 
 from rephos.config import Config
 from rephos.io_utils import magnitude
@@ -45,6 +46,7 @@ class SyncEstimate:
     start_sample: float  # sample index of the first active pixel of frame 0
     h_shift_px: int  # detected active-area start within a line (pixels)
     v_shift_lines: int
+    blanking_phase_rad: float = 0.0  # residual carrier phase per line measured on blanking
     tracked_max_offset: float = 0.0  # largest per-frame timing correction applied (samples)
     blanking_confidence: float = 0.0  # z-score of the blanking match vs other offsets (<~3: check)
 
@@ -72,10 +74,10 @@ def _xcorr(ref: np.ndarray, seg: np.ndarray, phat: bool = True) -> np.ndarray:
     (adjacent lines look alike at low SDR bandwidth)."""
     n = len(ref) + len(seg)
     nfft = 1 << (n - 1).bit_length()
-    C = np.fft.fft(seg, nfft) * np.conj(np.fft.fft(ref, nfft))
+    C = sfft.fft(seg, nfft, workers=-1) * np.conj(sfft.fft(ref, nfft, workers=-1))
     if phat:
         C /= np.abs(C) + 1e-12
-    return np.abs(np.fft.ifft(C))[: len(seg) - len(ref) + 1]
+    return np.abs(sfft.ifft(C, workers=-1, overwrite_x=True))[: len(seg) - len(ref) + 1]
 
 
 def _subsample(ref: np.ndarray, seg: np.ndarray, i: int) -> float:
@@ -152,16 +154,21 @@ def estimate_line_phase(x: np.ndarray, line_len: int) -> float:
 
 
 def fft_upsample(x: np.ndarray, factor: int) -> np.ndarray:
-    """Band-limited integer upsampling (zero-padded spectrum): output j sits at input j / factor."""
+    """Band-limited integer upsampling (zero-padded spectrum): output j sits at input j / factor.
+
+    The input is zero-padded to an FFT-friendly length first (awkward lengths are ~10x slower);
+    that only touches the last samples, which callers keep as margin.
+    """
     if factor <= 1:
         return x
     n = len(x)
-    X = np.fft.fft(x)
-    Y = np.zeros(n * factor, dtype=np.complex128)
-    h = n // 2
+    m = sfft.next_fast_len(n)
+    X = sfft.fft(x, m, workers=-1)
+    Y = np.zeros(m * factor, dtype=X.dtype)
+    h = m // 2
     Y[:h] = X[:h]
-    Y[-(n - h):] = X[h:]
-    return np.fft.ifft(Y) * factor
+    Y[-(m - h):] = X[h:]
+    return sfft.ifft(Y, workers=-1, overwrite_x=True)[: n * factor] * factor
 
 
 def _window_contrast(profile: np.ndarray, blank: int) -> np.ndarray:
@@ -261,13 +268,30 @@ class GrTempestRaster:
         cx, ry, conf = find_blanking(acc, self.w, self.h)
         if not r.align_blanking:
             cx, ry, conf = 0, 0, float("nan")
+        blank_phase = 0.0
+        if r.carrier_correction and r.blanking_carrier_refine and self.ht > self.w:
+            # Blanking carries the same control tokens on every line, so the phase step between
+            # consecutive lines there is the residual carrier rate, free of the content bias of
+            # the line-lag estimate (which compares different pixels at a fractional lag).
+            cols = (cx + self.w + np.arange(self.ht - self.w)) % self.ht
+            step = 0j
+            for k in range(min(2, n_lock)):
+                g = self._frame_grid(iq, _MARGIN + k * period, period, rate, self.vt)
+                if g is None:
+                    break
+                b = g[:, cols]
+                step += np.vdot(b[:-1], b[1:])
+            if step:
+                blank_phase = float(np.angle(step))
+                rate += blank_phase / line
         spp = period / (self.ht * self.vt)
         start0 = _MARGIN + ((ry + r.v_offset_lines) * line + (cx + r.h_offset_px) * spp) % period
         self.sync = SyncEstimate(
             frame_period_samples=period, nominal_period_samples=self.nominal,
             period_ppm=(period / self.nominal - 1) * 1e6, refresh_hz_est=self.fs / period,
             period_refine_frames=used, line_phase_rad=line_phase,
-            carrier_offset_hz_mod_line=line_phase / (2 * np.pi) * self.fs / L,
+            carrier_offset_hz_mod_line=(rate * L) / (2 * np.pi) * self.fs / L,
+            blanking_phase_rad=blank_phase,
             start_sample=start0, h_shift_px=cx, v_shift_lines=ry, blanking_confidence=conf,
         )
 
@@ -293,11 +317,11 @@ class GrTempestRaster:
                         self.sync.tracked_max_offset = max(self.sync.tracked_max_offset,
                                                            abs(offset))
             # Active lines only, then active columns (wrap-safe: lines run past h_total).
-            g = self._frame_grid(iq, s, period, rate, self.h)
+            g = self._frame_grid(iq, s, period, rate, self.vt if r.full_frame else self.h)
             if g is None:
                 break
-            act = g[:, : self.w]
-            if W != self.w:
+            act = g if r.full_frame else g[:, : self.w]
+            if W != self.w and not r.full_frame:
                 xs = (np.arange(W) + 0.5) * (self.w / W) - 0.5
                 act = np.stack([np.interp(xs, np.arange(self.w), row.real)
                                 + 1j * np.interp(xs, np.arange(self.w), row.imag) for row in act])
