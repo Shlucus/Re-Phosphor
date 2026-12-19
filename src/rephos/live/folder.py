@@ -7,7 +7,8 @@ At RTL rates (2-3 MS/s) a bin holds ~16 pixels horizontally and one line vertica
 
 Lock:
   * line rate  - estimated once from the envelope spectrum (line-rate harmonics), then tracked
-                 with a 2nd-order PLL on the phase of the chunk's line profile.
+                 with a 2nd-order PLL. Its phase detector matches each ~0.25 s block, row by
+                 row, against a slow (~8 s) average, so moving content can't drag the lock.
   * frame row  - the absolute line count is arbitrary; slips (dropped USB samples) are fixed by
                  cross-correlating each chunk's row profile with the running one.
 """
@@ -28,6 +29,22 @@ def cu8_to_complex(buf: bytes | np.ndarray) -> np.ndarray:
 
 def envelope(iq: np.ndarray) -> np.ndarray:
     return np.abs(iq).astype(np.float32)
+
+
+_CU8_ENV: np.ndarray | None = None
+
+
+def cu8_envelope(buf: bytes | np.ndarray) -> np.ndarray:
+    """rtl_sdr bytes straight to |I + jQ| (float32) through a 64k-entry table: one gather per
+    sample instead of a float conversion, a complex build and a square root."""
+    global _CU8_ENV
+    if _CU8_ENV is None:
+        v = np.arange(65536)
+        i = (v & 0xFF).astype(np.float64) - 127.5          # little-endian: low byte is I
+        q = (v >> 8).astype(np.float64) - 127.5
+        _CU8_ENV = np.hypot(i, q).astype(np.float32)
+    a = np.frombuffer(buf, dtype=np.uint8)
+    return _CU8_ENV[a[: len(a) // 2 * 2].view("<u2")]
 
 
 def estimate_line_rate(env: np.ndarray, fs: float, nominal: float, ppm: float = 400.0,
@@ -134,22 +151,34 @@ class LiveFolder:
         self.seconds = 0.0
         self.settle_s = 1.5
         self._ref_ready = False
+        self._k: np.ndarray | None = None
+        self.lock_s = 0.25
+        self._lock_s = np.zeros_like(self.sum)
+        self._lock_c = np.zeros_like(self.cnt)
+        self._lock_dt = 0.0
 
     # ---- lock -------------------------------------------------------------------------------
-    def _line_bins(self, n: int) -> tuple[np.ndarray, np.ndarray]:
-        k = np.arange(n, dtype=np.float64)
-        theta = self.state.phase + k * (self.state.line_rate / self.fs)
-        line = np.floor(theta)
-        col = ((theta - line) * self.cols).astype(np.int32)
-        np.minimum(col, self.cols - 1, out=col)
-        row = np.mod(line, self.v_total).astype(np.int32)
-        return row, col
+    def _bin(self, env: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(sum, count) of this chunk per (row, column) bin at the current phase, flattened.
 
-    def _profile_err(self, env: np.ndarray, col: np.ndarray) -> float | None:
+        Bin index = floor(line position * cols) mod (v_total * cols): one multiply-add, one
+        cast and one remainder per sample."""
+        n = len(env)
+        if self._k is None or len(self._k) < n:
+            self._k = np.arange(n, dtype=np.float64)
+        x = self._k[:n] * (self.state.line_rate * self.cols / self.fs)
+        x += self.state.phase * self.cols
+        idx = x.astype(np.int64)
+        np.remainder(idx, self.sum.size, out=idx)
+        s = np.bincount(idx, weights=env, minlength=self.sum.size)
+        c = np.bincount(idx, minlength=self.sum.size).astype(np.float64)
+        return s, c
+
+    def _profile_err(self, s: np.ndarray, c: np.ndarray) -> float | None:
         """Phase of the whole line profile against the first one (cycles). Coarse: a moving
         object drags it, so it only pulls the rate in until the running image has settled."""
-        prof = np.bincount(col, weights=env, minlength=self.cols)
-        prof /= np.maximum(np.bincount(col, minlength=self.cols), 1)
+        prof = s.reshape(self.v_total, self.cols).sum(0)
+        prof /= np.maximum(c.reshape(self.v_total, self.cols).sum(0), 1)
         z = np.sum((prof - prof.mean()) * np.exp(-2j * np.pi * np.arange(self.cols) / self.cols))
         if abs(z) == 0:
             return None
@@ -159,15 +188,14 @@ class LiveFolder:
             return None
         return (ph - self._ref_phase + 0.5) % 1.0 - 0.5
 
-    def _image_err(self, env: np.ndarray, row: np.ndarray, col: np.ndarray) -> float | None:
+    def _image_err(self, s: np.ndarray, c: np.ndarray) -> float | None:
         """Horizontal shift of this chunk against the running image, from every row at once.
 
         Each row is matched against the same row of the running image, so the static parts
         of the screen (and the sync on every line) outvote whatever is moving.
         """
-        idx = row * self.cols + col
-        n = np.bincount(idx, minlength=self.sum.size).reshape(self.v_total, self.cols)
-        s = np.bincount(idx, weights=env, minlength=self.sum.size).reshape(self.v_total, self.cols)
+        n = c.reshape(self.v_total, self.cols)
+        s = s.reshape(self.v_total, self.cols)
         ok = n.min(axis=1) > 0
         if ok.sum() < self.v_total // 4:
             return None
@@ -188,15 +216,15 @@ class LiveFolder:
             lag += 0.5 * (a - c) / den
         return -lag / self.cols
 
-    def _pll(self, env: np.ndarray, row: np.ndarray, col: np.ndarray, dt: float) -> None:
+    def _pll(self, s: np.ndarray, c: np.ndarray, dt: float) -> None:
         if self.seconds >= self.settle_s:
             if not self._ref_ready:  # start the reference from the settled, short-memory image
                 self.ref_sum[:] = self.sum
                 self.ref_cnt[:] = self.cnt
                 self._ref_ready = True
-            err = self._image_err(env, row, col)
+            err = self._image_err(s, c)
         else:
-            err = self._profile_err(env, col)
+            err = self._profile_err(s, c)
         if err is None:
             return
         # 2nd-order loop: correct phase now, integrate frequency
@@ -206,9 +234,9 @@ class LiveFolder:
         self.state.phase += kp * err
         self.state.line_rate += ki * err / dt
 
-    def _fix_row_slip(self, env: np.ndarray, row: np.ndarray) -> None:
-        rp = np.bincount(row, weights=env, minlength=self.v_total)
-        rp /= np.maximum(np.bincount(row, minlength=self.v_total), 1)
+    def _fix_row_slip(self, s: np.ndarray, c: np.ndarray) -> None:
+        rp = s.reshape(self.v_total, self.cols).sum(1)
+        rp /= np.maximum(c.reshape(self.v_total, self.cols).sum(1), 1)
         rp -= rp.mean()
         acc = self.row_profile()
         if acc is None or not np.any(rp):
@@ -247,28 +275,44 @@ class LiveFolder:
 
     # ---- accumulate -------------------------------------------------------------------------
     def push(self, env: np.ndarray) -> None:
+        """Add a chunk of envelope samples. Any chunk length works: the lock itself always
+        looks at ~lock_s of signal at a time (shorter blocks are too noisy to lock on), so
+        short chunks only make the picture update more often."""
         n = len(env)
         if n == 0:
             return
         dt = n / self.fs
-        row, col = self._line_bins(n)
-        self._pll(env, row, col, dt)
-        if self.seconds >= self.memory_s:  # need a settled running image to compare with
-            self._fix_row_slip(env, row)
-        row, col = self._line_bins(n)  # with the corrected phase
+        s, c = self._bin(env)
+        self._lock_s += s
+        self._lock_c += c
+        self._lock_dt += dt
+        if self._lock_dt >= self.lock_s * 0.999:
+            before = self.state.phase
+            self._pll(self._lock_s, self._lock_c, self._lock_dt)
+            if self.seconds >= self.memory_s:  # need a settled running image to compare with
+                self._fix_row_slip(self._lock_s, self._lock_c)
+            # the lock moved the phase: every sample moves by the same number of bins, so a
+            # (near) whole-bin move is just a roll of this chunk's bins; otherwise bin again
+            shift = (self.state.phase - before) * self.cols
+            m = int(round(shift))
+            if abs(shift - m) <= 0.25:
+                if m:
+                    s, c = np.roll(s, m), np.roll(c, m)
+            else:
+                s, c = self._bin(env)
+            self._lock_s[:] = 0.0
+            self._lock_c[:] = 0.0
+            self._lock_dt = 0.0
         decay = np.exp(-dt / self.memory_s)
         self.sum *= decay
         self.cnt *= decay
-        idx = row * self.cols + col
-        add_s = np.bincount(idx, weights=env, minlength=self.sum.size)
-        add_n = np.bincount(idx, minlength=self.cnt.size)
-        self.sum += add_s
-        self.cnt += add_n
+        self.sum += s
+        self.cnt += c
         slow = np.exp(-dt / self.ref_memory_s)
         self.ref_sum *= slow
         self.ref_cnt *= slow
-        self.ref_sum += add_s
-        self.ref_cnt += add_n
+        self.ref_sum += s
+        self.ref_cnt += c
         self.state.phase += n * self.state.line_rate / self.fs
         self.seconds += dt
         # keep the float exact: drop whole frames
@@ -276,6 +320,41 @@ class LiveFolder:
 
     def image(self) -> np.ndarray:
         return (self.sum / np.maximum(self.cnt, 1e-9)).reshape(self.v_total, self.cols)
+
+    def slow_image(self) -> np.ndarray:
+        return (self.ref_sum / np.maximum(self.ref_cnt, 1e-9)).reshape(self.v_total, self.cols)
+
+    def view(self, adaptive: bool = True, smooth_rows: int = 1) -> np.ndarray:
+        """The picture to show.
+
+        adaptive: per pixel, use the slow (~8 s) average where the screen is still and the
+        fast one only where it changed. Still areas get the long average's low noise (and
+        interference that drifts across the frame averages out); moving areas stay live.
+        smooth_rows: average this many neighbouring lines. A bin is ~16 px wide but only one
+        line tall, so a few lines of vertical blur cost almost no visible detail and cut the
+        noise by sqrt(smooth_rows).
+        """
+        img = self.image()
+        if adaptive and self._ref_ready:
+            slow = self.slow_image()
+            d = img - slow
+            ds = _box(d, 5, 3)                      # motion is a blob, noise is not
+            med = float(np.median(ds))
+            sig = 1.4826 * float(np.median(np.abs(ds - med))) + 1e-12
+            moving = np.clip((np.abs(ds - med) - 2.0 * sig) / (2.0 * sig), 0.0, 1.0)
+            img = slow + moving * d
+        if smooth_rows > 1:
+            img = _box(img, smooth_rows, 1)
+        return img
+
+
+def _box(a: np.ndarray, rows: int, cols: int) -> np.ndarray:
+    """Mean over a rows x cols window, wrapping around (the raster is periodic both ways)."""
+    out = np.zeros_like(a, dtype=np.float64)
+    for dr in range(-(rows // 2), rows - rows // 2):
+        for dc in range(-(cols // 2), cols - cols // 2):
+            out += np.roll(a, (dr, dc), axis=(0, 1))
+    return out / (rows * cols)
 
 
 def _rect_sums(t: np.ndarray, h: int, w: int, v: int, c: int) -> np.ndarray:

@@ -206,7 +206,7 @@ class PngSink:
         if self.scale_w:
             im = im.resize((self.scale_w, frame.shape[0]), Image.NEAREST)
         tmp = self.path.with_suffix(".tmp.png")
-        im.save(tmp)
+        im.save(tmp, compress_level=1)   # speed over size: this file is rewritten every view
         tmp.replace(self.path)
         return True
 

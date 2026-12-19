@@ -152,8 +152,6 @@ def test_lock_ignores_a_moving_object():
             rows = img[400:560].mean(axis=0) - img[:300].mean(axis=0)   # box minus static bands
             seen.append((f.seconds, int(np.argmax(rows))))
     assert abs(f.state.line_rate / fl - 1) < 1e-6
-    # the box's column follows its true position (wrapped raster: compare steps, not values)
-    cols = f.cols
-    cols_seen = np.array([c for _, c in seen])
-    moved = (np.diff(cols_seen) + cols // 2) % cols - cols // 2
-    assert np.mean(np.abs(moved)) > 1.5
+    # the box's column follows its true position across the screen
+    # (the box sweeps 640 of 800 px: a lock that follows it keeps it in a few columns)
+    assert len({c for _, c in seen}) >= 0.3 * f.cols

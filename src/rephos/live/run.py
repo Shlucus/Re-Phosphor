@@ -12,8 +12,7 @@ from rephos.live.folder import (
     CropLock,
     LiveFolder,
     active_view,
-    cu8_to_complex,
-    envelope,
+    cu8_envelope,
     estimate_line_rate,
     find_blanking,
     refine_line_rate,
@@ -29,13 +28,16 @@ class LiveConfig:
     height: int = 600
     h_total: int = 1056
     v_total: int = 628
-    memory_s: float = 2.0
-    refresh_s: float = 1.0
-    chunk_s: float = 0.25
+    memory_s: float = 0.5
+    refresh_s: float = 0.25
+    chunk_s: float = 0.25          # never longer than refresh_s (see run_live)
+    crop_every_s: float = 1.0
     acquire_s: float = 3.0
     pll_bw_hz: float = 0.3
     crop: bool = True
     min_snr_db: float = 15.0
+    adaptive: bool = True          # slow average where still, fast where moving
+    smooth_rows: int = 3
 
     @property
     def nominal_line_rate(self) -> float:
@@ -45,14 +47,16 @@ class LiveConfig:
 def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = None,
              log=None) -> LiveFolder | None:
     log = log or (lambda m: print(m, flush=True))
-    chunk_bytes = 2 * int(round(cfg.rate_sps * cfg.chunk_s))
+    # a view can't come faster than a chunk (refresh_s 0 = a view per chunk)
+    chunk_s = min(cfg.chunk_s, cfg.refresh_s) if cfg.refresh_s > 0 else cfg.chunk_s
+    chunk_bytes = 2 * int(round(cfg.rate_sps * chunk_s))
     chunks = source.chunks(chunk_bytes)
 
     # 1) acquire + estimate the line rate
     acq = []
-    need = int(cfg.acquire_s / cfg.chunk_s)
+    need = int(cfg.acquire_s / chunk_s)
     for b in chunks:
-        acq.append(envelope(cu8_to_complex(b)))
+        acq.append(cu8_envelope(b))
         if len(acq) >= need:
             break
     if not acq:
@@ -79,6 +83,7 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
     crop = CropLock()
     t_start = time.monotonic()
     t_next = t_start
+    t_crop = t_start
     busy = 0.0
     frames = 0
     for b in chunks:
@@ -86,18 +91,24 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
         gap = getattr(source, "last_gap_bytes", 0)
         if gap:
             folder.skip(gap // 2)
-        folder.push(envelope(cu8_to_complex(b)))
+        folder.push(cu8_envelope(b))
         busy += time.monotonic() - t0
         for s in sinks:
             if hasattr(s, "poll") and not s.poll():
                 max_seconds = 0.0  # window closed
         now = time.monotonic()
-        if now >= t_next:
-            img = folder.image()
+        if now >= t_next - 0.5 * chunk_s:   # chunks arrive on a fixed beat: don't miss one
+            img = folder.view(cfg.adaptive, cfg.smooth_rows)
             if cfg.crop:
-                found = find_blanking(img, 1 - cfg.width / cfg.h_total, cfg.v_total - cfg.height)
+                # the raster only moves on a slip, so the (costly) search runs about once a
+                # second; CropLock still wants a few agreeing looks before it moves the crop
+                if crop.origin is None or now >= t_crop:
+                    found = find_blanking(folder.slow_image(), 1 - cfg.width / cfg.h_total,
+                                          cfg.v_total - cfg.height)
+                    crop.update(found)
+                    t_crop = now + cfg.crop_every_s
                 img = active_view(img, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                                  origin=crop.update(found))
+                                  origin=crop.origin)
             g = to_gray8(img)
             alive = all(s.show(g) for s in sinks)
             frames += 1
@@ -107,7 +118,7 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
                              f"cpu {100 * busy / elapsed:4.0f}%  "
                              f"views {frames}   ")
             sys.stderr.flush()
-            t_next = now + cfg.refresh_s
+            t_next = max(t_next + cfg.refresh_s, now - 0.5 * chunk_s)
             if not alive:
                 break
         if max_seconds is not None and now - t_start >= max_seconds:

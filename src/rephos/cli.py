@@ -186,7 +186,8 @@ def cmd_live(args) -> int:
     px = args.pixel_clock or args.h_total * args.v_total * args.refresh
     cfg = LiveConfig(rate_sps=args.rate, pixel_clock_hz=px, width=args.width,
                      height=args.height, h_total=args.h_total, v_total=args.v_total,
-                     memory_s=args.memory, refresh_s=args.every, crop=not args.no_crop)
+                     memory_s=args.memory, refresh_s=args.every, crop=not args.no_crop,
+                     adaptive=not args.no_adaptive, smooth_rows=args.smooth)
     if args.file:
         source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
     else:
@@ -309,8 +310,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--v-total", type=int, default=628)
     sp.add_argument("--refresh", type=float, default=60.317, help="target refresh (Hz)")
     sp.add_argument("--pixel-clock", type=float, help="Hz; default h_total*v_total*refresh")
-    sp.add_argument("--memory", type=float, default=2.0, help="averaging memory (s)")
-    sp.add_argument("--every", type=float, default=1.0, help="view refresh (s)")
+    sp.add_argument("--memory", type=float, default=0.5,
+                    help="averaging memory (s) where the screen changes")
+    sp.add_argument("--every", type=float, default=0.25, help="view refresh (s)")
+    sp.add_argument("--no-adaptive", action="store_true",
+                    help="one average everywhere (default: ~8 s where the screen is still)")
+    sp.add_argument("--smooth", type=int, default=3, help="average N neighbouring lines")
     sp.add_argument("--seconds", type=float, help="stop after this long")
     sp.add_argument("--no-crop", action="store_true", help="show the whole raster + blanking")
     sp.add_argument("--no-window", action="store_true", help="no window (e.g. --png only)")
