@@ -6,6 +6,7 @@
     rephos validate --config configs/default.yaml
     rephos make-sample [--out data/samples/tiny.cf32]
     rephos hash     <file>
+    rephos live     --freq 320.2e6            # live rolling-average view of the target
 """
 
 from __future__ import annotations
@@ -178,6 +179,42 @@ def cmd_hash(args) -> int:
     return 0
 
 
+def cmd_live(args) -> int:
+    from rephos.live import LiveConfig, run_live, view_shape
+    from rephos.live.io import FfplaySink, FileSource, PngSink, RtlSdrSource, TkSink
+
+    px = args.pixel_clock or args.h_total * args.v_total * args.refresh
+    cfg = LiveConfig(rate_sps=args.rate, pixel_clock_hz=px, width=args.width,
+                     height=args.height, h_total=args.h_total, v_total=args.v_total,
+                     memory_s=args.memory, refresh_s=args.every, crop=not args.no_crop)
+    if args.file:
+        source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
+    else:
+        if args.freq is None:
+            raise ValueError("give --freq (Hz) for a live radio, or --file to replay a .cu8")
+        source = RtlSdrSource(args.freq, args.rate, args.gain, device=args.device, ppm=args.ppm)
+    h, w = view_shape(cfg)
+    sinks = []
+    if not args.no_window:
+        vh = args.view_width * h // args.width if cfg.crop else h
+        sinks.append(TkSink(args.view_width, vh) if args.viewer == "tk"
+                     else FfplaySink(w, h, args.view_width, vh))
+    if args.png:
+        sinks.append(PngSink(args.png, scale_w=args.view_width))
+    print(f"live: {cfg.width}x{cfg.height} ({cfg.h_total}x{cfg.v_total}) "
+          f"px clock {px / 1e6:.4f} MHz, {args.rate / 1e6:.3f} MS/s, view {w}x{h} "
+          f"every {cfg.refresh_s:g} s, memory {cfg.memory_s:g} s. Ctrl+C to stop.")
+    try:
+        run_live(cfg, source, sinks, max_seconds=args.seconds)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        source.close()
+        for s in sinks:
+            s.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="rephos", description="Re-Phosphor TEMPEST reconstruction")
     p.add_argument("--version", action="version", version=f"rephos {__version__}")
@@ -257,6 +294,32 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--screens", type=int, default=8)
     sp.add_argument("--device", default="auto")
     sp.set_defaults(fn=cmd_eval_hint)
+
+    sp = sub.add_parser("live", help="live view: lock to the line rate, show a rolling average")
+    src = sp.add_mutually_exclusive_group()
+    src.add_argument("--freq", type=float, help="tune frequency in Hz (rtl_sdr), e.g. 320.2e6")
+    src.add_argument("--file", help="replay a .cu8 recording instead of the radio")
+    sp.add_argument("--rate", type=float, default=2.5e6, help="sample rate (S/s)")
+    sp.add_argument("--gain", type=float, default=40.0)
+    sp.add_argument("--device", type=int, default=0, help="rtl_sdr device index")
+    sp.add_argument("--ppm", type=int, default=0)
+    sp.add_argument("--width", type=int, default=800)
+    sp.add_argument("--height", type=int, default=600)
+    sp.add_argument("--h-total", type=int, default=1056)
+    sp.add_argument("--v-total", type=int, default=628)
+    sp.add_argument("--refresh", type=float, default=60.317, help="target refresh (Hz)")
+    sp.add_argument("--pixel-clock", type=float, help="Hz; default h_total*v_total*refresh")
+    sp.add_argument("--memory", type=float, default=2.0, help="averaging memory (s)")
+    sp.add_argument("--every", type=float, default=1.0, help="view refresh (s)")
+    sp.add_argument("--seconds", type=float, help="stop after this long")
+    sp.add_argument("--no-crop", action="store_true", help="show the whole raster + blanking")
+    sp.add_argument("--no-window", action="store_true", help="no window (e.g. --png only)")
+    sp.add_argument("--viewer", choices=["tk", "ffplay"], default="tk", help="window backend")
+    sp.add_argument("--png", help="also rewrite this PNG every refresh")
+    sp.add_argument("--view-width", type=int, default=800, help="window width (px)")
+    sp.add_argument("--fast", action="store_true", help="--file: don't pace to real time")
+    sp.add_argument("--loop", action="store_true", help="--file: loop forever")
+    sp.set_defaults(fn=cmd_live)
 
     sp = sub.add_parser("hash", help="SHA-256 a file (chain of custody)")
     sp.add_argument("file")
