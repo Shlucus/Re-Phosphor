@@ -35,7 +35,7 @@ class LiveConfig:
     chunk_s: float = 0.25          # never longer than refresh_s (see run_live)
     crop_every_s: float = 1.0
     acquire_s: float = 3.0
-    rate_walk_ppm: float = 0.02     # lock: how fast the target's clock may wander (ppm/sqrt(s))
+    pll_bw_hz: float = 0.3
     ets: int | None = None          # sub-sample bins per sample; None: as many as fill (<= 4)
                                     # and this host can fold in real time
     fold_budget: float = 0.35       # auto ets: max CPU share for fold + view (leave room for
@@ -105,7 +105,7 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
     for ets in range(top, 0, -1):
         folder = LiveFolder(cfg.rate_sps, fl, cfg.v_total, cols=view_cols(cfg),
                             memory_s=cfg.memory_s, ets=ets, adaptive=cfg.adaptive,
-                            max_memory_s=cfg.max_memory_s, rate_walk_ppm=cfg.rate_walk_ppm)
+                            max_memory_s=cfg.max_memory_s, pll_bw_hz=cfg.pll_bw_hz)
         load = _fold_load(folder, acq, chunk_s, rows,
                           give_up=None if ets == 1 or cfg.ets is not None else 1.5 * cfg.fold_budget)
         if cfg.ets is not None or ets == 1 or load <= cfg.fold_budget:

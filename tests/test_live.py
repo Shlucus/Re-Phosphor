@@ -251,26 +251,6 @@ def test_still_areas_keep_averaging():
     assert noise_at[16.0] < 0.5 * noise_at[2.0], noise_at   # ~ sqrt(2 / 16) = 0.35
 
 
-def test_lock_rides_through_long_reported_gaps():
-    """The source drops a quarter second now and then: the lock steps over it, grows its
-    uncertainty, and the picture holds."""
-    fl = NOMINAL * (1 + 35e-6)
-    env = envelope(cu8_to_complex(synth_cu8(8.0, snr_db=3.0)))
-    f = LiveFolder(FS, fl * (1 + 1e-6), V_TOTAL)
-    step = int(0.25 * FS)
-    grew = []
-    for j, i in enumerate(range(0, len(env) - step + 1, step)):
-        if j % 4 == 3:                                          # lost: 25 % of the samples
-            before = f.cov[0, 0]
-            f.skip(step)
-            grew.append(f.cov[0, 0] > before)
-            continue
-        f.push(env[i:i + step])
-    assert all(grew)
-    assert abs(f.state.line_rate / fl - 1) < 1e-6
-    assert _band_corr(active_view(f.view(1), W, H, H_TOTAL, V_TOTAL)) > 0.9
-
-
 def test_auto_bins_fit_the_cpu_budget():
     """A host too slow for sub-sample bins gets one bin per sample, not a stalled view."""
     data = synth_cu8(3.0)

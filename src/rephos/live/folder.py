@@ -11,10 +11,8 @@ the screen fill k sub-bins per sample over a second or so.
 
 Lock:
   * line rate  - estimated once from the envelope spectrum (line-rate harmonics), then tracked
-                 with a Kalman filter on (phase, rate). Each ~0.25 s block is matched, row by
-                 row, against the running image; how much a match counts comes from its own
-                 noise, so dark or noisy blocks barely move the lock and moving content is
-                 rejected as an outlier.
+                 with a 2nd-order PLL. Its phase detector matches each ~0.25 s block, row by
+                 row, against a slow (~8 s) average, so moving content can't drag the lock.
   * frame row  - the absolute line count is arbitrary; slips (dropped USB samples) are fixed by
                  cross-correlating each chunk's row profile with the running one.
 
@@ -209,10 +207,8 @@ class LiveFolder:
 
     cols = base columns (about one per sample) x `ets` sub-sample bins.
 
-    Lock: a 2-state Kalman filter (phase, line rate). Each ~lock_s block is matched against the
-    running image; the match's noise comes from the measured sample noise and the image's
-    sharpness, so blocks with little to lock on (dark, flat, noisy) barely move it and clean
-    ones pull it in hard. Dropped samples grow the uncertainty instead of guessing.
+    Lock: a fixed-gain 2nd-order PLL. Each ~lock_s block is matched against a slow (~8 s)
+    copy of the image that starts over where the picture changed.
 
     Average: a per-pixel recursive (Kalman / Wiener) average. Each pixel keeps its mean and
     the variance of that mean; still pixels keep averaging (up to max_memory_s), and where
@@ -222,7 +218,7 @@ class LiveFolder:
 
     def __init__(self, fs: float, line_rate: float, v_total: int, cols: int | None = None,
                  memory_s: float = 2.0, ets: int = 1, adaptive: bool = True,
-                 max_memory_s: float = 3.0, rate_walk_ppm: float = 0.02) -> None:
+                 max_memory_s: float = 3.0, pll_bw_hz: float = 0.3) -> None:
         self.fs = float(fs)
         self.v_total = int(v_total)
         self.ets = max(1, int(ets))
@@ -241,15 +237,15 @@ class LiveFolder:
         self._ref_cache: tuple[np.ndarray, np.ndarray] | None = None
         self._img_cache: np.ndarray | None = None
         self._noise_t = 0.0
-        # lock: Kalman covariance of (phase [lines], line rate [lines/s])
-        self.cov = np.diag([0.01, max(0.05, 1e-6 * line_rate) ** 2])   # rate known to ~0.05 Hz
-        self._q_rate = (rate_walk_ppm * 1e-6 * line_rate) ** 2   # rate random walk, per second
-        # loosest the lock gets on its own: 0.02 line of phase, 2 ppm of rate
-        self._cov_cap = np.array([[0.02 ** 2, 1.0], [1.0, (2e-6 * line_rate) ** 2]])
-        self._pending: float | None = None
-        self._seen = 0
-        self._r_scale = 1.0
-        self.outliers = 0
+        # lock: 2nd-order PLL against a slow (~8 s) copy of the image at one bin per sample,
+        # restarted where the picture changed so a moved window doesn't drag it
+        self._pll_bw = pll_bw_hz
+        self.ref_memory_s = 8.0
+        self.ref_sum = np.zeros((self.v_total, self.base_cols), np.float64)
+        self.ref_cnt = np.zeros_like(self.ref_sum)
+        self._ref_phase: float | None = None
+        self._ref_ready = False
+        self._changed: np.ndarray | None = None
         self.slips = 0
         self._pending_lag: int | None = None
         self.seconds = 0.0
@@ -328,84 +324,66 @@ class LiveFolder:
                 self._ref_cache = self._coarse(self.mean * w) / ws, 1.0 / ws
         return self._ref_cache
 
-    def _image_err(self, s: np.ndarray, c: np.ndarray) -> tuple[float, float] | None:
-        """(horizontal shift of this block against the running image, its variance), lines.
+    def _profile_err(self, s: np.ndarray, c: np.ndarray) -> float | None:
+        """Phase of the whole line profile against the first one (cycles). Coarse: a moving
+        object drags it, so it only pulls the rate in until the running image has settled."""
+        s, c = self._coarse(s), self._coarse(c)
+        prof = s.sum(0) / np.maximum(c.sum(0), 1)
+        n = len(prof)
+        z = np.sum((prof - prof.mean()) * np.exp(-2j * np.pi * np.arange(n) / n))
+        if abs(z) == 0:
+            return None
+        ph = float(np.angle(z)) / (2 * np.pi)      # cycles
+        if self._ref_phase is None:
+            self._ref_phase = ph
+            return None
+        return (ph - self._ref_phase + 0.5) % 1.0 - 0.5
 
-        Each row is matched against the same row of the running image, so the static parts
-        of the screen (and the sync on every line) outvote whatever is moving. The variance is
-        the shift-estimate bound: noise per bin over the image's squared slope.
+    def _image_err(self, s: np.ndarray, c: np.ndarray) -> float | None:
+        """Horizontal shift of this chunk against the slow image, from every row at once.
+
+        Each row is matched against the same row of the slow image, so the static parts
+        of the screen (and the sync on every line) outvote whatever is moving.
         """
         s, n = self._coarse(s), self._coarse(c)
-        ok = n.min(axis=1) > 0
-        if ok.sum() < self.v_total // 4 or self.noise_var is None:
-            return None
-        ref, rvar = self._ref()
-        if not np.all(np.isfinite(ref[ok])) or rvar[ok].max() >= _UNSEEN / 10:
-            return None
         cols = self.base_cols
+        ok = n.min(axis=1) > 0
+        if ok.sum() < self.v_total // 4:
+            return None
         cur = s[ok] / n[ok]
-        ref, rvar = ref[ok], rvar[ok]
+        ref = (self.ref_sum / np.maximum(self.ref_cnt, 1e-9))[ok]
         cur = cur - cur.mean(axis=1, keepdims=True)
         ref = ref - ref.mean(axis=1, keepdims=True)
-        # rows where the picture just changed (a moving window, a video) have a young, noisy
-        # mean that already sits where the object was a moment ago: they would pull the lock
-        # along with the motion, so they count less the younger they are
-        age = rvar.mean(axis=1)
-        wr = np.minimum(1.0, float(np.median(age)) / age) ** 2
-        lag = _fourier_peak(
-            (wr[:, None] * np.fft.rfft(cur, axis=1) * np.conj(np.fft.rfft(ref, axis=1))).sum(0),
-            cols)
-        slope = 0.5 * (np.roll(ref, -1, axis=1) - np.roll(ref, 1, axis=1))
-        g2 = slope * slope - 0.5 * rvar                           # slope power minus its noise
-        noise = self.noise_var / n[ok] + rvar
-        energy = float((wr[:, None] * g2).sum())
-        if energy <= 0:
-            return None
-        r_bins = float((wr[:, None] ** 2 * np.maximum(g2, 0.0) * noise).sum()) / energy ** 2
-        return -lag / cols, r_bins / cols ** 2
+        xc = np.fft.irfft((np.fft.rfft(cur, axis=1) * np.conj(np.fft.rfft(ref, axis=1))).sum(0),
+                          n=cols)
+        reach = max(1, cols // 4)
+        lags = np.r_[np.arange(0, reach + 1), np.arange(-reach, 0)]
+        i = int(np.argmax(xc[lags % cols]))
+        lag = float(lags[i])
+        a, b, cc = xc[(lags[i] - 1) % cols], xc[lags[i] % cols], xc[(lags[i] + 1) % cols]
+        den = a - 2 * b + cc
+        if den < 0:
+            lag += 0.5 * (a - cc) / den
+        return -lag / cols
 
-    def _predict(self, dt: float) -> None:
-        f = np.array([[1.0, dt], [0.0, 1.0]])
-        q = self._q_rate * np.array([[dt ** 3 / 3, dt ** 2 / 2], [dt ** 2 / 2, dt]])
-        self.cov = f @ self.cov @ f.T + q
-
-    def _lock(self, s: np.ndarray, c: np.ndarray) -> None:
-        m = self._image_err(s, c)
-        if m is None:
+    def _lock(self, s: np.ndarray, c: np.ndarray, dt: float) -> None:
+        if self.seconds >= self.settle_s:
+            if not self._ref_ready:  # start the slow image from the settled running one
+                ref, _ = self._ref()
+                self.ref_cnt[:] = np.maximum(self._coarse(c), 1.0)
+                self.ref_sum[:] = ref * self.ref_cnt
+                self._ref_ready = True
+            err = self._image_err(s, c)
+        else:
+            err = self._profile_err(s, c)
+        if err is None:
             return
-        err, r = m
-        # the bound is optimistic (bin quantisation, envelope non-linearity, real targets'
-        # jitter): scale it by how big the innovations actually are, learnt as we go
-        r = max(r, 1e-12) * self._r_scale
-        p = self.cov
-        innov = p[0, 0] + r
-        ratio = err * err / innov
-        if ratio > 16.0:
-            # 4 sigma off: a moving object, a real jump (unreported dropped samples), or the
-            # lock being too sure of itself. Loosen the lock a little each time (it then takes
-            # a steady error on board), and take a jump once three looks in a row agree.
-            self.outliers += 1
-            # bounded: endless motion must not loosen the lock until motion drags it
-            self.cov = np.minimum(p * 2.0, self._cov_cap)
-            self.cov[0, 1] = self.cov[1, 0] = float(np.clip(
-                self.cov[0, 1], -np.sqrt(self.cov[0, 0] * self.cov[1, 1]),
-                np.sqrt(self.cov[0, 0] * self.cov[1, 1])))
-            if self._pending is not None and abs(err - self._pending) ** 2 < 16.0 * (2 * r):
-                self._seen += 1
-            else:
-                self._pending, self._seen = err, 1
-            if self._seen >= 3:
-                self.state.phase += err
-                self.cov[0, 0] = r
-                self.cov[0, 1] = self.cov[1, 0] = 0.0
-                self._pending, self._seen = None, 0
-            return
-        self._pending, self._seen = None, 0
-        self._r_scale = float(np.clip(self._r_scale * (1 + 0.05 * (ratio - 1)), 1.0, 30.0))
-        k = p[:, 0] / innov
-        self.state.phase += k[0] * err
-        self.state.line_rate += k[1] * err
-        self.cov = p - np.outer(k, p[0, :])
+        # 2nd-order loop: correct phase now, integrate frequency
+        wn = 2 * np.pi * self._pll_bw
+        kp = min(0.8, 2 * 0.707 * wn * dt)
+        ki = (wn * dt) ** 2
+        self.state.phase += kp * err
+        self.state.line_rate += ki * err / dt
 
     def _fix_row_slip(self, s: np.ndarray, c: np.ndarray) -> None:
         rp = s.reshape(self.v_total, self.cols).sum(1)
@@ -436,12 +414,9 @@ class LiveFolder:
         self.slips += 1
 
     def skip(self, n: int) -> None:
-        """The source dropped `n` samples on purpose: step the phase over them. The lock's
-        uncertainty grows with the gap (the rate is only known so well)."""
-        dt = n / self.fs
-        self.state.phase += dt * self.state.line_rate
+        """The source dropped `n` samples on purpose: step the phase over them."""
+        self.state.phase += n * self.state.line_rate / self.fs
         self.state.phase -= self.v_total * np.floor(self.state.phase / self.v_total)
-        self._predict(dt)
 
     def row_profile(self) -> np.ndarray | None:
         ref, rvar = self._ref()
@@ -466,13 +441,12 @@ class LiveFolder:
             self._noise_t = self.seconds + 1.0
         else:
             s, c = self._bin(env)
-        self._predict(dt)
         self._lock_s += s
         self._lock_c += c
         self._lock_dt += dt
         if self._lock_dt >= self.lock_s * 0.999:
             before = self.state.phase
-            self._lock(self._lock_s, self._lock_c)
+            self._lock(self._lock_s, self._lock_c, self._lock_dt)
             if self.seconds >= self.settle_s:          # needs a settled running image
                 self._fix_row_slip(self._lock_s, self._lock_c)
             # the lock moved the phase: every sample moves by the same number of bins, so a
@@ -488,7 +462,19 @@ class LiveFolder:
             self._lock_s[:] = 0.0
             self._lock_c[:] = 0.0
             self._lock_dt = 0.0
+        self._changed = None
         self._average(s, c)
+        # slow image for the lock: where the picture just changed it starts over from this
+        # chunk, so the old content can't hold the lock back and a moving window can't drag it
+        cs, cc = self._coarse(s), self._coarse(c)
+        decay = np.exp(-dt / self.ref_memory_s)
+        self.ref_sum *= decay
+        self.ref_cnt *= decay
+        if self._changed is not None and self._changed.any():
+            self.ref_sum[self._changed] = 0.0
+            self.ref_cnt[self._changed] = 0.0
+        self.ref_sum += cs
+        self.ref_cnt += cc
         self.state.phase += n * self.state.line_rate / self.fs
         self.seconds += dt
         # keep the float exact: drop whole frames
@@ -505,8 +491,9 @@ class LiveFolder:
         nu -= self.mean
         p = self.var
         if self.adaptive:
-            pd = p.reshape(self.v_total, self.base_cols, self.ets) + \
-                self._change_power(nu, c, p, nv)[..., None]
+            change = self._change_power(nu, c, p, nv)
+            self._changed = change > 0
+            pd = p.reshape(self.v_total, self.base_cols, self.ets) + change[..., None]
             pd = pd.reshape(-1)
             floor = nv / (self._rate_per_bin * self.max_memory_s)
         else:
@@ -592,34 +579,6 @@ class LiveFolder:
 
 
 _UNSEEN = 1e30     # variance of a bin with no samples yet
-
-
-def _fourier_peak(x: np.ndarray, n: int) -> float:
-    """Lag (in samples, within +-n/2) of the peak of a periodic cross-correlation given by its
-    one-sided spectrum x (rfft of length n), found to a fraction of a sample by Newton steps on
-    the band-limited (Fourier-series) correlation itself. A parabola through three samples of
-    a correlation only a few dozen bins long is biased by up to ~0.1 bin."""
-    k = np.arange(len(x), dtype=np.float64)
-    w = np.full(len(x), 2.0)
-    w[0] = 1.0
-    if n % 2 == 0:
-        w[-1] = 1.0
-    xc = np.fft.irfft(x, n=n)
-    t = float(int(np.argmax(xc)))
-    a = w * np.abs(x)
-    ph = np.angle(x)
-    om = 2 * np.pi * k / n
-    for _ in range(4):
-        arg = om * t + ph
-        d1 = -float(np.sum(a * om * np.sin(arg)))
-        d2 = -float(np.sum(a * om * om * np.cos(arg)))
-        if d2 >= 0:
-            break
-        step = -d1 / d2
-        t += float(np.clip(step, -0.5, 0.5))
-        if abs(step) < 1e-4:
-            break
-    return (t + n / 2) % n - n / 2
 
 
 def _wsum2c(z: np.ndarray, h: int, w: int) -> np.ndarray:
