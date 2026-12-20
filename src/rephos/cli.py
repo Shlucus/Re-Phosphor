@@ -200,7 +200,8 @@ def cmd_live(args) -> int:
                      height=t["height"], h_total=t["h_total"], v_total=t["v_total"],
                      memory_s=args.memory, max_memory_s=args.max_memory,
                      refresh_s=args.every, crop=not args.no_crop,
-                     adaptive=not args.no_adaptive, smooth_rows=args.smooth, ets=args.ets)
+                     adaptive=not args.no_adaptive, smooth_rows=args.smooth, ets=args.ets,
+                     fold_budget=args.fold_budget)
     if args.file:
         source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
     else:
@@ -335,7 +336,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "long as they stay still, follow changed areas at once)")
     sp.add_argument("--ets", type=int,
                     help="bins per sample (sub-sample detail on still content); default: as "
-                         "many as the sample rate allows, up to 4. 1 = off")
+                         "many as the sample rate and this CPU allow, up to 4. 1 = off")
+    sp.add_argument("--fold-budget", type=float, default=0.35,
+                    help="auto --ets: largest share of one CPU core the fold + view may use")
     sp.add_argument("--smooth", type=int,
                     help="average N neighbouring lines (default: from pixels per sample)")
     sp.add_argument("--seconds", type=float, help="stop after this long")
