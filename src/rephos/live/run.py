@@ -37,6 +37,9 @@ class LiveConfig:
     acquire_s: float = 3.0
     rate_walk_ppm: float = 0.02     # lock: how fast the target's clock may wander (ppm/sqrt(s))
     ets: int | None = None          # sub-sample bins per sample; None: as many as fill (<= 4)
+                                    # and this host can fold in real time
+    fold_budget: float = 0.35       # auto ets: max CPU share for fold + view (leave room for
+                                    # the radio reader, crop and the window)
     crop: bool = True
     min_snr_db: float = 15.0
     adaptive: bool = True          # long average where still, follow at once where it changes
@@ -91,18 +94,27 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
         log(f"WARNING: weak line-rate signal (<{cfg.min_snr_db:.0f} dB): no lock likely. "
             "Check frequency, antenna on the cable, screen mode.")
 
-    ets = cfg.ets if cfg.ets is not None else ets_factor(cfg.rate_sps, fl, cfg.v_total,
+    top = cfg.ets if cfg.ets is not None else ets_factor(cfg.rate_sps, fl, cfg.v_total,
                                                          cfg.px_per_sample)
-    if cfg.ets is None and ets == 1 and cfg.px_per_sample >= 2:
+    if cfg.ets is None and top == 1 and cfg.px_per_sample >= 2:
         log("note: the sample rate is (near) a whole number of samples per frame, so the fold "
             "can't get finer than one sample; a rate a little off (e.g. +0.3 %) lets it")
-    folder = LiveFolder(cfg.rate_sps, fl, cfg.v_total, cols=view_cols(cfg), memory_s=cfg.memory_s,
-                        ets=ets, adaptive=cfg.adaptive, max_memory_s=cfg.max_memory_s,
-                        rate_walk_ppm=cfg.rate_walk_ppm)
-    log(f"fold: {folder.cols} bins per line ({ets} per sample)")
+    # finer bins cost CPU in proportion: time the fold + a view on this host and take the
+    # finest that keeps up (an explicit --ets is used as given)
+    rows = cfg.rows_to_smooth
+    for ets in range(top, 0, -1):
+        folder = LiveFolder(cfg.rate_sps, fl, cfg.v_total, cols=view_cols(cfg),
+                            memory_s=cfg.memory_s, ets=ets, adaptive=cfg.adaptive,
+                            max_memory_s=cfg.max_memory_s, rate_walk_ppm=cfg.rate_walk_ppm)
+        load = _fold_load(folder, acq, chunk_s, rows,
+                          give_up=None if ets == 1 or cfg.ets is not None else 1.5 * cfg.fold_budget)
+        if cfg.ets is not None or ets == 1 or load <= cfg.fold_budget:
+            break
+        log(f"fold: {ets} bins per sample needs {100 * load:.0f}% of this CPU "
+            f"(budget {100 * cfg.fold_budget:.0f}%), trying fewer")
+    log(f"fold: {folder.cols} bins per line ({ets} per sample), "
+        f"~{100 * load:.0f}% CPU for fold + view")
     folder.state.snr_db = snr
-    for e in acq:
-        folder.push(e)
 
     # 2) live loop
     crop = CropLock()
@@ -114,7 +126,6 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
     refresh = cfg.refresh_s
     load = 0.0                         # recent share of wall time spent working
     paced = getattr(source, "realtime", False)   # a live radio, or a file replayed in real time
-    rows = cfg.rows_to_smooth
     h_blank = 1 - cfg.width / cfg.h_total
     col_tol = max(1, round(0.02 * folder.cols))
     for b in chunks:
@@ -163,6 +174,24 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
             break
     sys.stderr.write("\n")
     return folder
+
+
+def _fold_load(folder: LiveFolder, acq: list, chunk_s: float, rows: int,
+               give_up: float | None = None) -> float:
+    """Push the acquisition chunks into `folder` and return the CPU share (of real time) that
+    folding plus one view per chunk took on this thread, from the chunks after the first.
+    With give_up, stop early once a second of signal shows the share is clearly above it."""
+    spent, signal = 0.0, 0.0
+    for i, e in enumerate(acq):
+        t0 = time.thread_time()
+        folder.push(e)
+        folder.view(rows)
+        if i:
+            spent += time.thread_time() - t0
+            signal += chunk_s
+            if give_up is not None and signal >= 1.0 and spent / signal > give_up:
+                break
+    return spent / signal if signal else 0.0
 
 
 def view_cols(cfg: LiveConfig) -> int:

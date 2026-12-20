@@ -269,3 +269,15 @@ def test_lock_rides_through_long_reported_gaps():
     assert all(grew)
     assert abs(f.state.line_rate / fl - 1) < 1e-6
     assert _band_corr(active_view(f.view(1), W, H, H_TOTAL, V_TOTAL)) > 0.9
+
+
+def test_auto_bins_fit_the_cpu_budget():
+    """A host too slow for sub-sample bins gets one bin per sample, not a stalled view."""
+    data = synth_cu8(3.0)
+    picks = {}
+    for budget in (1e-6, 100.0):
+        cfg = LiveConfig(rate_sps=FS, refresh_s=0.0, acquire_s=2.0, fold_budget=budget)
+        folder = run_live(cfg, _BytesSource(data), [_Keep()], max_seconds=0.0,
+                          log=lambda *_: None)
+        picks[budget] = folder.ets
+    assert picks[1e-6] == 1 and picks[100.0] == 4, picks
