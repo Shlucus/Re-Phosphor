@@ -244,6 +244,8 @@ class LiveFolder:
         # lock: Kalman covariance of (phase [lines], line rate [lines/s])
         self.cov = np.diag([0.01, max(0.05, 1e-6 * line_rate) ** 2])   # rate known to ~0.05 Hz
         self._q_rate = (rate_walk_ppm * 1e-6 * line_rate) ** 2   # rate random walk, per second
+        # loosest the lock gets on its own: 0.02 line of phase, 2 ppm of rate
+        self._cov_cap = np.array([[0.02 ** 2, 1.0], [1.0, (2e-6 * line_rate) ** 2]])
         self._pending: float | None = None
         self._seen = 0
         self._r_scale = 1.0
@@ -383,7 +385,11 @@ class LiveFolder:
             # lock being too sure of itself. Loosen the lock a little each time (it then takes
             # a steady error on board), and take a jump once three looks in a row agree.
             self.outliers += 1
-            self.cov = p * 2.0
+            # bounded: endless motion must not loosen the lock until motion drags it
+            self.cov = np.minimum(p * 2.0, self._cov_cap)
+            self.cov[0, 1] = self.cov[1, 0] = float(np.clip(
+                self.cov[0, 1], -np.sqrt(self.cov[0, 0] * self.cov[1, 1]),
+                np.sqrt(self.cov[0, 0] * self.cov[1, 1])))
             if self._pending is not None and abs(err - self._pending) ** 2 < 16.0 * (2 * r):
                 self._seen += 1
             else:
