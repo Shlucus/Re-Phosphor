@@ -328,8 +328,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--pixel-clock", type=float, help="Hz; default h_total*v_total*refresh")
     sp.add_argument("--memory", type=float, default=0.5,
                     help="averaging memory (s) with --no-adaptive")
-    sp.add_argument("--max-memory", type=float, default=20.0,
-                    help="longest average (s) where the screen stays still")
+    sp.add_argument("--max-memory", type=float, default=3.0,
+                    help="longest average (s) where the screen stays still. Longer = cleaner "
+                         "still test screens, but a change too faint to detect can linger "
+                         "this long")
     sp.add_argument("--every", type=float, default=0.25, help="view refresh (s)")
     sp.add_argument("--no-adaptive", action="store_true",
                     help="one --memory average everywhere (default: average still areas for as "

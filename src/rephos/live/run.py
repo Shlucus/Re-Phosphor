@@ -30,7 +30,7 @@ class LiveConfig:
     h_total: int = 1056
     v_total: int = 628
     memory_s: float = 0.5           # averaging memory with adaptive off
-    max_memory_s: float = 20.0      # adaptive: longest average where the screen stays still
+    max_memory_s: float = 3.0       # adaptive: longest average where the screen stays still
     refresh_s: float = 0.25
     chunk_s: float = 0.25          # never longer than refresh_s (see run_live)
     crop_every_s: float = 1.0

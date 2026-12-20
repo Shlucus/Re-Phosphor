@@ -222,7 +222,7 @@ class LiveFolder:
 
     def __init__(self, fs: float, line_rate: float, v_total: int, cols: int | None = None,
                  memory_s: float = 2.0, ets: int = 1, adaptive: bool = True,
-                 max_memory_s: float = 20.0, rate_walk_ppm: float = 0.02) -> None:
+                 max_memory_s: float = 3.0, rate_walk_ppm: float = 0.02) -> None:
         self.fs = float(fs)
         self.v_total = int(v_total)
         self.ets = max(1, int(ets))
@@ -534,10 +534,10 @@ class LiveFolder:
         n = _wsum2c(self._coarse((cv > 0).astype(np.float32)), r, w)
         b = _wsum2c(self._coarse(cv * p), r, w) + nv * n
         cnt = _wsum2c(self._coarse(cv), r, w)
-        # under no change a/b ~ chi2(n)/n: only the excess beyond its 1-in-10^4 point counts
+        # under no change a/b ~ chi2(n)/n: only the excess beyond its 1-in-1000 point counts
         # (Wilson-Hilferty; a fixed "3 sigma" fires far too often when n is small)
         q = 2.0 / (9.0 * np.maximum(n, 1.0))
-        b *= (1.0 - q + 3.7 * np.sqrt(q)) ** 3
+        b *= (1.0 - q + 3.1 * np.sqrt(q)) ** 3
         a -= b
         np.maximum(a, 0.0, out=a)
         a /= np.maximum(cnt, 1e-9)
