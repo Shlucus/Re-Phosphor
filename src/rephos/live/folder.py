@@ -2,15 +2,23 @@
 
 The receiver sees the HDMI link as an amplitude pattern that repeats every line (h_total pixels)
 and every frame (v_total lines). We never resample: each incoming sample is dropped into the
-(row, column) bin its timestamp maps to, and the bins are averaged with an exponential decay.
-At RTL rates (2-3 MS/s) a bin holds ~16 pixels horizontally and one line vertically.
+(row, column) bin its timestamp maps to, and each bin keeps a running estimate.
+At RTL rates (2-3 MS/s) a sample spans ~16 pixels horizontally and a bin one line vertically.
+
+Bins can be finer than one sample (equivalent-time sampling): a frame is rarely a whole number
+of samples, so every frame lands the samples at a new sub-sample offset, and static parts of
+the screen fill k sub-bins per sample over a second or so.
 
 Lock:
   * line rate  - estimated once from the envelope spectrum (line-rate harmonics), then tracked
-                 with a 2nd-order PLL. Its phase detector matches each ~0.25 s block, row by
-                 row, against a slow (~8 s) average, so moving content can't drag the lock.
+                 with a Kalman filter on (phase, rate). Each ~0.25 s block is matched, row by
+                 row, against the running image; how much a match counts comes from its own
+                 noise, so dark or noisy blocks barely move the lock and moving content is
+                 rejected as an outlier.
   * frame row  - the absolute line count is arbitrary; slips (dropped USB samples) are fixed by
                  cross-correlating each chunk's row profile with the running one.
+
+Average: per-pixel recursive (Kalman) average with change detection, see LiveFolder.
 """
 
 from __future__ import annotations
@@ -172,44 +180,94 @@ class LockState:
     snr_db: float = float("nan")
 
 
+def ets_factor(fs: float, line_rate: float, v_total: int, px_per_sample: float,
+               max_bins: int = 4, fill_s: float = 1.0, max_raster: int = 1_000_000) -> int:
+    """How many bins per sample the fold can fill (equivalent-time sampling).
+
+    The screen repeats every frame, and a frame is rarely a whole number of samples, so each
+    frame lands the samples at a slightly different sub-sample offset. Over a second the
+    offsets cover the sample spacing, and the bins can be k times finer than one sample.
+    Returns the largest k (<= max_bins, <= pixels per sample) whose k sub-bins all get a fair
+    share of visits within fill_s; 1 when samples per frame is (near) a whole number. The
+    work per chunk grows with the raster, so k also keeps it under max_raster bins (1080p at
+    20 MS/s gets 2-3; ask for more with an explicit ets on a fast host).
+    """
+    spf = fs * v_total / line_rate                    # samples per frame
+    frames = max(4, int(fill_s * line_rate / v_total))
+    u = (np.arange(frames) * spf) % 1.0               # sub-sample offset of each frame's visit
+    base = v_total * max(8, round(fs / line_rate))
+    top = min(max_bins, max(1, int(px_per_sample)), max(1, max_raster // base))
+    for k in range(top, 1, -1):
+        hits = np.bincount((u * k).astype(np.int64) % k, minlength=k)
+        if hits.min() * k >= 0.4 * frames:            # every sub-bin gets >= 40 % of its share
+            return k
+    return 1
+
+
 class LiveFolder:
-    """Accumulates envelope samples into a (v_total, cols) rolling average."""
+    """Accumulates envelope samples into a (v_total, cols) per-pixel running estimate.
+
+    cols = base columns (about one per sample) x `ets` sub-sample bins.
+
+    Lock: a 2-state Kalman filter (phase, line rate). Each ~lock_s block is matched against the
+    running image; the match's noise comes from the measured sample noise and the image's
+    sharpness, so blocks with little to lock on (dark, flat, noisy) barely move it and clean
+    ones pull it in hard. Dropped samples grow the uncertainty instead of guessing.
+
+    Average: a per-pixel recursive (Kalman / Wiener) average. Each pixel keeps its mean and
+    the variance of that mean; still pixels keep averaging (up to max_memory_s), and where
+    the new samples disagree with the mean by more than the noise allows (pooled over a small
+    blob so noise alone doesn't trip it), the gain jumps toward 1 and the pixel follows at once.
+    """
 
     def __init__(self, fs: float, line_rate: float, v_total: int, cols: int | None = None,
-                 memory_s: float = 2.0, pll_bw_hz: float = 0.3) -> None:
+                 memory_s: float = 2.0, ets: int = 1, adaptive: bool = True,
+                 max_memory_s: float = 20.0, rate_walk_ppm: float = 0.02) -> None:
         self.fs = float(fs)
         self.v_total = int(v_total)
-        self.cols = int(cols or max(8, round(fs / line_rate)))
+        self.ets = max(1, int(ets))
+        self.base_cols = int(cols or max(8, round(fs / line_rate)))
+        self.cols = self.base_cols * self.ets
         self.memory_s = float(memory_s)
+        self.adaptive = bool(adaptive)
+        self.max_memory_s = float(max(max_memory_s, memory_s))
         self.state = LockState(line_rate=float(line_rate), phase=0.0)
-        self.sum = np.zeros(self.v_total * self.cols, np.float64)
-        self.cnt = np.zeros(self.v_total * self.cols, np.float64)
-        # slow copy of the image that the lock compares against: moving things smear out of it
-        self.ref_memory_s = max(self.memory_s, 8.0)
-        self.ref_sum = np.zeros_like(self.sum)
-        self.ref_cnt = np.zeros_like(self.cnt)
-        self._ref_phase: float | None = None
-        self._pll_bw = pll_bw_hz
-        self._ref_rows: np.ndarray | None = None
+        size = self.v_total * self.cols
+        # per-pixel estimate: mean and variance of the mean (envelope units^2)
+        # float32: the state is touched every chunk and memory bandwidth is the cost
+        self.mean = np.zeros(size, np.float32)
+        self.var = np.full(size, _UNSEEN, np.float32)
+        self.noise_var: float | None = None             # one sample's noise variance
+        self._ref_cache: tuple[np.ndarray, np.ndarray] | None = None
+        self._img_cache: np.ndarray | None = None
+        self._noise_t = 0.0
+        # lock: Kalman covariance of (phase [lines], line rate [lines/s])
+        self.cov = np.diag([0.01, max(0.05, 1e-6 * line_rate) ** 2])   # rate known to ~0.05 Hz
+        self._q_rate = (rate_walk_ppm * 1e-6 * line_rate) ** 2   # rate random walk, per second
+        self._pending: float | None = None
+        self._seen = 0
+        self._r_scale = 1.0
+        self.outliers = 0
         self.slips = 0
         self._pending_lag: int | None = None
         self.seconds = 0.0
         self.settle_s = 1.5
-        self._ref_ready = False
         self._k: np.ndarray | None = None
         self.lock_s = 0.25
-        self._lock_s = np.zeros_like(self.sum)
-        self._lock_c = np.zeros_like(self.cnt)
+        self._lock_s = np.zeros(size, np.float32)
+        self._lock_c = np.zeros(size, np.float32)
         self._lock_dt = 0.0
+        # change-detection blob: ~1 % of the frame tall, ~5 % of a line wide
+        self._blob = (max(3, round(self.v_total / 120)) | 1, max(1, round(self.base_cols / 22)) | 1)
 
-    # ---- lock -------------------------------------------------------------------------------
-    def _bin(self, env: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """(sum, count) of this chunk per (row, column) bin at the current phase, flattened.
+    # ---- binning ----------------------------------------------------------------------------
+    def _bin(self, env: np.ndarray, squares: bool = False):
+        """(sum, count[, sum of squares]) of this chunk per (row, column) bin, flattened.
 
         Bin index = floor(line position * cols) mod (v_total * cols): one multiply-add, one
         cast and one remainder per sample."""
         n = len(env)
-        size = self.sum.size
+        size = self.mean.size
         if self._k is None or len(self._k) < n:
             self._k = np.arange(n, dtype=np.float64)
             self._x = np.empty(n, np.float64)
@@ -226,69 +284,122 @@ class LiveFolder:
             for w, a in enumerate(ks, start=1):
                 b = ks[w] if w < len(ks) else n
                 idx[a:b] -= w * size
-        s = np.bincount(idx, weights=env, minlength=size)
-        c = np.bincount(idx, minlength=size).astype(np.float64)
+        s = np.bincount(idx, weights=env, minlength=size).astype(np.float32)
+        c = np.bincount(idx, minlength=size).astype(np.float32)
+        if squares:
+            return s, c, np.bincount(idx, weights=env * env, minlength=size)
         return s, c
 
-    def _profile_err(self, s: np.ndarray, c: np.ndarray) -> float | None:
-        """Phase of the whole line profile against the first one (cycles). Coarse: a moving
-        object drags it, so it only pulls the rate in until the running image has settled."""
-        prof = s.reshape(self.v_total, self.cols).sum(0)
-        prof /= np.maximum(c.reshape(self.v_total, self.cols).sum(0), 1)
-        z = np.sum((prof - prof.mean()) * np.exp(-2j * np.pi * np.arange(self.cols) / self.cols))
-        if abs(z) == 0:
-            return None
-        ph = float(np.angle(z)) / (2 * np.pi)      # cycles
-        if self._ref_phase is None:
-            self._ref_phase = ph
-            return None
-        return (ph - self._ref_phase + 0.5) % 1.0 - 0.5
+    def _coarse(self, a: np.ndarray) -> np.ndarray:
+        """Sum the ets sub-bins of every sample-wide bin: (v_total, base_cols)."""
+        a = a.reshape(self.v_total, self.base_cols, self.ets)
+        out = a[..., 0].copy()
+        for j in range(1, self.ets):            # explicit adds: a sum over a short last axis
+            out += a[..., j]                    # is several times slower in numpy
+        return out
 
-    def _image_err(self, s: np.ndarray, c: np.ndarray) -> float | None:
-        """Horizontal shift of this chunk against the running image, from every row at once.
+    # ---- noise ------------------------------------------------------------------------------
+    def _update_noise(self, s: np.ndarray, c: np.ndarray, sq: np.ndarray) -> None:
+        """One sample's noise variance from the spread inside each bin (median over bins, so
+        edges inside a bin and moving areas don't count)."""
+        ok = c >= 2
+        if ok.sum() < 16:
+            return
+        cc = c[ok]
+        v = (sq[ok] - s[ok] * s[ok] / cc) / (cc - 1)
+        dof = float(np.median(cc)) - 1
+        est = float(np.median(v)) / (1 - 2 / (9 * dof)) ** 3      # median -> mean of chi2/dof
+        if est <= 0:
+            return
+        self.noise_var = est if self.noise_var is None else 0.7 * self.noise_var + 0.3 * est
+
+    # ---- lock -------------------------------------------------------------------------------
+    def _ref(self) -> tuple[np.ndarray, np.ndarray]:
+        """(mean, variance) of the running image at one bin per sample."""
+        if self._ref_cache is None:
+            if self.ets == 1:
+                shape = (self.v_total, self.cols)
+                self._ref_cache = self.mean.reshape(shape), self.var.reshape(shape)
+            else:
+                w = 1.0 / self.var
+                ws = self._coarse(w)
+                self._ref_cache = self._coarse(self.mean * w) / ws, 1.0 / ws
+        return self._ref_cache
+
+    def _image_err(self, s: np.ndarray, c: np.ndarray) -> tuple[float, float] | None:
+        """(horizontal shift of this block against the running image, its variance), lines.
 
         Each row is matched against the same row of the running image, so the static parts
-        of the screen (and the sync on every line) outvote whatever is moving.
+        of the screen (and the sync on every line) outvote whatever is moving. The variance is
+        the shift-estimate bound: noise per bin over the image's squared slope.
         """
-        n = c.reshape(self.v_total, self.cols)
-        s = s.reshape(self.v_total, self.cols)
+        s, n = self._coarse(s), self._coarse(c)
         ok = n.min(axis=1) > 0
-        if ok.sum() < self.v_total // 4:
+        if ok.sum() < self.v_total // 4 or self.noise_var is None:
             return None
+        ref, rvar = self._ref()
+        if not np.all(np.isfinite(ref[ok])) or rvar[ok].max() >= _UNSEEN / 10:
+            return None
+        cols = self.base_cols
         cur = s[ok] / n[ok]
-        ref = (self.ref_sum / np.maximum(self.ref_cnt, 1e-9)).reshape(self.v_total, self.cols)[ok]
+        ref, rvar = ref[ok], rvar[ok]
         cur = cur - cur.mean(axis=1, keepdims=True)
         ref = ref - ref.mean(axis=1, keepdims=True)
-        xc = np.fft.irfft((np.fft.rfft(cur, axis=1) * np.conj(np.fft.rfft(ref, axis=1))).sum(0),
-                          n=self.cols)
-        reach = max(1, self.cols // 4)
-        lags = np.r_[np.arange(0, reach + 1), np.arange(-reach, 0)]
-        vals = xc[lags % self.cols]
-        i = int(np.argmax(vals))
-        lag = float(lags[i])
-        a, b, c = xc[(lags[i] - 1) % self.cols], xc[lags[i] % self.cols], xc[(lags[i] + 1) % self.cols]
-        den = a - 2 * b + c
-        if den < 0:
-            lag += 0.5 * (a - c) / den
-        return -lag / self.cols
+        # rows where the picture just changed (a moving window, a video) have a young, noisy
+        # mean that already sits where the object was a moment ago: they would pull the lock
+        # along with the motion, so they count less the younger they are
+        age = rvar.mean(axis=1)
+        wr = np.minimum(1.0, float(np.median(age)) / age) ** 2
+        lag = _fourier_peak(
+            (wr[:, None] * np.fft.rfft(cur, axis=1) * np.conj(np.fft.rfft(ref, axis=1))).sum(0),
+            cols)
+        slope = 0.5 * (np.roll(ref, -1, axis=1) - np.roll(ref, 1, axis=1))
+        g2 = slope * slope - 0.5 * rvar                           # slope power minus its noise
+        noise = self.noise_var / n[ok] + rvar
+        energy = float((wr[:, None] * g2).sum())
+        if energy <= 0:
+            return None
+        r_bins = float((wr[:, None] ** 2 * np.maximum(g2, 0.0) * noise).sum()) / energy ** 2
+        return -lag / cols, r_bins / cols ** 2
 
-    def _pll(self, s: np.ndarray, c: np.ndarray, dt: float) -> None:
-        if self.seconds >= self.settle_s:
-            if not self._ref_ready:  # start the reference from the settled, short-memory image
-                self.ref_sum[:] = self.sum
-                self.ref_cnt[:] = self.cnt
-                self._ref_ready = True
-            err = self._image_err(s, c)
-        else:
-            err = self._profile_err(s, c)
-        if err is None:
+    def _predict(self, dt: float) -> None:
+        f = np.array([[1.0, dt], [0.0, 1.0]])
+        q = self._q_rate * np.array([[dt ** 3 / 3, dt ** 2 / 2], [dt ** 2 / 2, dt]])
+        self.cov = f @ self.cov @ f.T + q
+
+    def _lock(self, s: np.ndarray, c: np.ndarray) -> None:
+        m = self._image_err(s, c)
+        if m is None:
             return
-        # 2nd-order loop: correct phase now, integrate frequency
-        wn = 2 * np.pi * self._pll_bw
-        kp = min(0.8, 2 * 0.707 * wn * dt)
-        ki = (wn * dt) ** 2
-        self.state.phase += kp * err
-        self.state.line_rate += ki * err / dt
+        err, r = m
+        # the bound is optimistic (bin quantisation, envelope non-linearity, real targets'
+        # jitter): scale it by how big the innovations actually are, learnt as we go
+        r = max(r, 1e-12) * self._r_scale
+        p = self.cov
+        innov = p[0, 0] + r
+        ratio = err * err / innov
+        if ratio > 16.0:
+            # 4 sigma off: a moving object, a real jump (unreported dropped samples), or the
+            # lock being too sure of itself. Loosen the lock a little each time (it then takes
+            # a steady error on board), and take a jump once three looks in a row agree.
+            self.outliers += 1
+            self.cov = p * 2.0
+            if self._pending is not None and abs(err - self._pending) ** 2 < 16.0 * (2 * r):
+                self._seen += 1
+            else:
+                self._pending, self._seen = err, 1
+            if self._seen >= 3:
+                self.state.phase += err
+                self.cov[0, 0] = r
+                self.cov[0, 1] = self.cov[1, 0] = 0.0
+                self._pending, self._seen = None, 0
+            return
+        self._pending, self._seen = None, 0
+        self._r_scale = float(np.clip(self._r_scale * (1 + 0.05 * (ratio - 1)), 1.0, 30.0))
+        k = p[:, 0] / innov
+        self.state.phase += k[0] * err
+        self.state.line_rate += k[1] * err
+        self.cov = p - np.outer(k, p[0, :])
 
     def _fix_row_slip(self, s: np.ndarray, c: np.ndarray) -> None:
         rp = s.reshape(self.v_total, self.cols).sum(1)
@@ -319,15 +430,18 @@ class LiveFolder:
         self.slips += 1
 
     def skip(self, n: int) -> None:
-        """The source dropped `n` samples on purpose: step the phase over them."""
-        self.state.phase += n * self.state.line_rate / self.fs
+        """The source dropped `n` samples on purpose: step the phase over them. The lock's
+        uncertainty grows with the gap (the rate is only known so well)."""
+        dt = n / self.fs
+        self.state.phase += dt * self.state.line_rate
         self.state.phase -= self.v_total * np.floor(self.state.phase / self.v_total)
+        self._predict(dt)
 
     def row_profile(self) -> np.ndarray | None:
-        if self.cnt.sum() == 0:
+        ref, rvar = self._ref()
+        if not np.any(rvar < _UNSEEN / 10):
             return None
-        img = self.image()
-        return img.mean(axis=1)
+        return ref.mean(axis=1)
 
     # ---- accumulate -------------------------------------------------------------------------
     def push(self, env: np.ndarray) -> None:
@@ -338,20 +452,29 @@ class LiveFolder:
         if n == 0:
             return
         dt = n / self.fs
-        s, c = self._bin(env)
+        # the noise level drifts slowly: measure it on the first chunks, then ~once a second
+        want_sq = self.noise_var is None or self.seconds >= self._noise_t
+        if want_sq:
+            s, c, sq = self._bin(env, squares=True)
+            self._update_noise(s, c, sq)
+            self._noise_t = self.seconds + 1.0
+        else:
+            s, c = self._bin(env)
+        self._predict(dt)
         self._lock_s += s
         self._lock_c += c
         self._lock_dt += dt
         if self._lock_dt >= self.lock_s * 0.999:
             before = self.state.phase
-            self._pll(self._lock_s, self._lock_c, self._lock_dt)
-            if self.seconds >= self.memory_s:  # need a settled running image to compare with
+            self._lock(self._lock_s, self._lock_c)
+            if self.seconds >= self.settle_s:          # needs a settled running image
                 self._fix_row_slip(self._lock_s, self._lock_c)
             # the lock moved the phase: every sample moves by the same number of bins, so a
             # (near) whole-bin move is just a roll of this chunk's bins; otherwise bin again
             shift = (self.state.phase - before) * self.cols
             m = int(round(shift))
-            if abs(shift - m) <= 0.25:
+            # off by under a quarter sample either way (always, with sub-sample bins)
+            if abs(shift - m) <= 0.25 * self.ets:
                 if m:
                     s, c = np.roll(s, m), np.roll(c, m)
             else:
@@ -359,85 +482,153 @@ class LiveFolder:
             self._lock_s[:] = 0.0
             self._lock_c[:] = 0.0
             self._lock_dt = 0.0
-        decay = np.exp(-dt / self.memory_s)
-        self.sum *= decay
-        self.cnt *= decay
-        self.sum += s
-        self.cnt += c
-        slow = np.exp(-dt / self.ref_memory_s)
-        self.ref_sum *= slow
-        self.ref_cnt *= slow
-        self.ref_sum += s
-        self.ref_cnt += c
+        self._average(s, c)
         self.state.phase += n * self.state.line_rate / self.fs
         self.seconds += dt
         # keep the float exact: drop whole frames
         self.state.phase -= self.v_total * np.floor(self.state.phase / self.v_total)
 
+    def _average(self, s: np.ndarray, c: np.ndarray) -> None:
+        """Per-pixel recursive average: gain = (P + D) / (P + D + noise/count), where P is the
+        variance of the current mean and D the change power seen around the pixel."""
+        nv = self.noise_var
+        if nv is None:
+            return
+        # innovation; where a bin got no samples it is junk, but every use multiplies it by c
+        nu = np.divide(s, c, out=np.zeros_like(s), where=c > 0)
+        nu -= self.mean
+        p = self.var
+        if self.adaptive:
+            pd = p.reshape(self.v_total, self.base_cols, self.ets) + \
+                self._change_power(nu, c, p, nv)[..., None]
+            pd = pd.reshape(-1)
+            floor = nv / (self._rate_per_bin * self.max_memory_s)
+        else:
+            pd = p.copy()
+            floor = nv / (self._rate_per_bin * self.memory_s)
+        np.minimum(pd, _UNSEEN, out=pd)
+        cp = c * pd
+        den = cp + nv
+        cp /= den
+        cp *= nu
+        self.mean += cp                                     # mean += gain * innovation
+        pd *= nv
+        pd /= den
+        np.maximum(pd, floor, out=self.var)                 # (1 - gain) * P, without cancelling
+        self._ref_cache = self._img_cache = None
+
+    @property
+    def _rate_per_bin(self) -> float:
+        return self.fs / self.mean.size
+
+    def _change_power(self, nu: np.ndarray, c: np.ndarray, p: np.ndarray,
+                      nv: float) -> np.ndarray:
+        """Change power (envelope units^2) per sample-wide bin, (v_total, base_cols): how much
+        more the samples disagree with the mean than noise + the mean's own uncertainty
+        explain, pooled over a small blob (a real change is a blob; noise is not)."""
+        r, w = self._blob
+        # only bins that had a mean to compare with (a first visit says nothing about change,
+        # and its huge variance would swamp the running sums)
+        cv = np.where(p < _UNSEEN / 10, c, 0.0).astype(np.float32)
+        a = _wsum2c(self._coarse(cv * nu * nu), r, w)       # E[a] = c P + noise if unchanged
+        n = _wsum2c(self._coarse((cv > 0).astype(np.float32)), r, w)
+        b = _wsum2c(self._coarse(cv * p), r, w) + nv * n
+        cnt = _wsum2c(self._coarse(cv), r, w)
+        # under no change a/b ~ chi2(n)/n: only the excess beyond its 1-in-10^4 point counts
+        # (Wilson-Hilferty; a fixed "3 sigma" fires far too often when n is small)
+        q = 2.0 / (9.0 * np.maximum(n, 1.0))
+        b *= (1.0 - q + 3.7 * np.sqrt(q)) ** 3
+        a -= b
+        np.maximum(a, 0.0, out=a)
+        a /= np.maximum(cnt, 1e-9)
+        return a
+
+    # ---- views ------------------------------------------------------------------------------
     def image(self) -> np.ndarray:
-        return (self.sum / np.maximum(self.cnt, 1e-9)).reshape(self.v_total, self.cols)
+        """Current estimate per bin.
+
+        With sub-sample bins, each bin is split into its sample-wide mean plus its own
+        deviation from it, and the deviation is kept only as far as it beats its noise
+        (Wiener shrinkage, pooled over a few lines): edges keep their sub-sample detail, flat
+        areas get the full sample-wide average, and bins with few samples lean on it."""
+        if self._img_cache is None:
+            v, cols, k = self.v_total, self.cols, self.ets
+            if k == 1:
+                self._img_cache = self.mean.reshape(v, cols).copy()
+            else:
+                ref, _ = self._ref()
+                m = self.mean.reshape(v, self.base_cols, k)
+                # a bin with no samples only needs to read as far noisier than the rest
+                var = np.minimum(self.var.reshape(v, self.base_cols, k),
+                                 1e3 * (self.noise_var or 1.0))
+                dev = m - ref[..., None]
+                rows = self._blob[0]
+                power = _box((dev * dev).mean(axis=2), rows, 1)
+                noise = _box(var.mean(axis=2), rows, 1)
+                keep = np.clip(1.0 - noise / np.maximum(power, 1e-30), 0.0, 1.0)
+                self._img_cache = (ref[..., None] + keep[..., None] * dev).reshape(v, cols)
+        return self._img_cache.copy()
 
     def slow_image(self) -> np.ndarray:
-        return (self.ref_sum / np.maximum(self.ref_cnt, 1e-9)).reshape(self.v_total, self.cols)
+        return self.image()
 
-    def _restart_slow(self, w: np.ndarray) -> None:
-        """Blend the slow average toward the fast one by w (0..1) per bin."""
-        if not np.any(w):
-            return
-        self.ref_sum += w * (self.sum - self.ref_sum)
-        self.ref_cnt += w * (self.cnt - self.ref_cnt)
-
-    def view(self, adaptive: bool = True, smooth_rows: int = 1) -> np.ndarray:
+    def view(self, smooth_rows: int = 1) -> np.ndarray:
         """The picture to show.
 
-        adaptive: per pixel, use the slow (~8 s) average where the screen is still and the
-        fast one only where it changed. Still areas get the long average's low noise (and
-        interference that drifts across the frame averages out); moving areas stay live.
         smooth_rows: average this many neighbouring lines. A bin is many pixels wide (the pixel
         clock over the sample rate) but only one line tall, so a few lines of vertical blur
         cost almost no visible detail and cut the noise by sqrt(smooth_rows).
         """
         img = self.image()
-        if adaptive and self._ref_ready:
-            slow = self.slow_image()
-            d = img - slow
-            # noise of one bin of d, from line-to-line steps: noise is independent from line to
-            # line while a changed area is a blob, so its steps are few (even when the whole
-            # screen changed at once, which a spread-of-d estimate would mistake for noise)
-            step = np.diff(d, axis=0).ravel()
-            step = step[:: max(1, step.size // 20000)]
-            noise = 1.4826 * float(np.median(np.abs(step))) / np.sqrt(2) + 1e-12
-            # motion is a blob, noise is not: ~1 % of the frame tall, ~5 % of a line wide
-            r, c = max(3, round(self.v_total / 120)) | 1, max(1, round(self.cols / 22)) | 1
-            ds = _box(d, r, c)
-            thr = 3.0 * noise / np.sqrt(r * c)
-            moving = np.clip((np.abs(ds) - thr) / thr, 0.0, 1.0)
-            img = slow + moving * d
-            # where it changed, the slow average starts over from the new picture, so the old
-            # one doesn't linger as a ghost for ~8 s (and a whole new scene is clean at once)
-            self._restart_slow(moving.ravel())
         if smooth_rows > 1:
             img = _box(img, smooth_rows, 1)
         return img
 
 
+_UNSEEN = 1e30     # variance of a bin with no samples yet
+
+
+def _fourier_peak(x: np.ndarray, n: int) -> float:
+    """Lag (in samples, within +-n/2) of the peak of a periodic cross-correlation given by its
+    one-sided spectrum x (rfft of length n), found to a fraction of a sample by Newton steps on
+    the band-limited (Fourier-series) correlation itself. A parabola through three samples of
+    a correlation only a few dozen bins long is biased by up to ~0.1 bin."""
+    k = np.arange(len(x), dtype=np.float64)
+    w = np.full(len(x), 2.0)
+    w[0] = 1.0
+    if n % 2 == 0:
+        w[-1] = 1.0
+    xc = np.fft.irfft(x, n=n)
+    t = float(int(np.argmax(xc)))
+    a = w * np.abs(x)
+    ph = np.angle(x)
+    om = 2 * np.pi * k / n
+    for _ in range(4):
+        arg = om * t + ph
+        d1 = -float(np.sum(a * om * np.sin(arg)))
+        d2 = -float(np.sum(a * om * om * np.cos(arg)))
+        if d2 >= 0:
+            break
+        step = -d1 / d2
+        t += float(np.clip(step, -0.5, 0.5))
+        if abs(step) < 1e-4:
+            break
+    return (t + n / 2) % n - n / 2
+
+
+def _wsum2c(z: np.ndarray, h: int, w: int) -> np.ndarray:
+    """Sum of the wrapped h x w window centred on each element."""
+    return np.roll(_wsum2(z, h, w), (h // 2, w // 2), axis=(0, 1))
+
+
 def _box(a: np.ndarray, rows: int, cols: int) -> np.ndarray:
-    """Mean over a rows x cols window, wrapping around (the raster is periodic both ways)."""
-    v, c = a.shape
-    out = a.astype(np.float64)
-    if rows > 1:
-        lo = rows // 2
-        p = np.concatenate([out[v - lo:], out, out[: rows - lo - 1]], axis=0)
-        out = p[0:v].copy()
-        for d in range(1, rows):
-            out += p[d:d + v]
-    if cols > 1:
-        lo = cols // 2
-        p = np.concatenate([out[:, c - lo:], out, out[:, : cols - lo - 1]], axis=1)
-        out = p[:, 0:c].copy()
-        for d in range(1, cols):
-            out += p[:, d:d + c]
-    return out / (rows * cols)
+    """Mean over a centred rows x cols window, wrapping around (the raster is periodic both
+    ways). Running sums: the cost doesn't grow with the window."""
+    out = a if a.dtype in (np.float32, np.float64) else a.astype(np.float64)
+    if rows > 1 or cols > 1:
+        out = np.roll(_wsum2(out, rows, cols), (rows // 2, cols // 2), axis=(0, 1))
+        out /= rows * cols
+    return out
 
 
 def _wsum(v: np.ndarray, w: int) -> np.ndarray:
@@ -449,9 +640,13 @@ def _wsum(v: np.ndarray, w: int) -> np.ndarray:
 def _wsum2(z: np.ndarray, h: int, w: int) -> np.ndarray:
     """Sum of every wrapped h x w window of a 2-D array (top-left corner at each element)."""
     v, c = z.shape
-    cs = np.cumsum(np.concatenate([z, z[:h]], axis=0), axis=0)
-    r = cs[h - 1:h - 1 + v].copy()
-    r[1:] -= cs[:v - 1]
+    r = z
+    if h > 1:
+        cs = np.cumsum(np.concatenate([z, z[:h]], axis=0), axis=0)
+        r = cs[h - 1:h - 1 + v].copy()
+        r[1:] -= cs[:v - 1]
+    if w <= 1:
+        return r if h > 1 else r.copy()
     cs = np.cumsum(np.concatenate([r, r[:, :w]], axis=1), axis=1)
     out = cs[:, w - 1:w - 1 + c].copy()
     out[:, 1:] -= cs[:, :c - 1]

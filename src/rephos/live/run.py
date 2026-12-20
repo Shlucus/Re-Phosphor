@@ -13,6 +13,7 @@ from rephos.live.folder import (
     LiveFolder,
     active_view,
     cu8_envelope,
+    ets_factor,
     find_blanking,
     refine_line_rate,
     search_line_rate,
@@ -28,15 +29,17 @@ class LiveConfig:
     height: int = 600
     h_total: int = 1056
     v_total: int = 628
-    memory_s: float = 0.5
+    memory_s: float = 0.5           # averaging memory with adaptive off
+    max_memory_s: float = 20.0      # adaptive: longest average where the screen stays still
     refresh_s: float = 0.25
     chunk_s: float = 0.25          # never longer than refresh_s (see run_live)
     crop_every_s: float = 1.0
     acquire_s: float = 3.0
-    pll_bw_hz: float = 0.3
+    rate_walk_ppm: float = 0.02     # lock: how fast the target's clock may wander (ppm/sqrt(s))
+    ets: int | None = None          # sub-sample bins per sample; None: as many as fill (<= 4)
     crop: bool = True
     min_snr_db: float = 15.0
-    adaptive: bool = True          # slow average where still, fast where moving
+    adaptive: bool = True          # long average where still, follow at once where it changes
     smooth_rows: int | None = None  # None: from how many pixels one sample spans
     max_load: float = 0.75          # stretch the view interval if the host is busier than this
 
@@ -88,8 +91,15 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
         log(f"WARNING: weak line-rate signal (<{cfg.min_snr_db:.0f} dB): no lock likely. "
             "Check frequency, antenna on the cable, screen mode.")
 
+    ets = cfg.ets if cfg.ets is not None else ets_factor(cfg.rate_sps, fl, cfg.v_total,
+                                                         cfg.px_per_sample)
+    if cfg.ets is None and ets == 1 and cfg.px_per_sample >= 2:
+        log("note: the sample rate is (near) a whole number of samples per frame, so the fold "
+            "can't get finer than one sample; a rate a little off (e.g. +0.3 %) lets it")
     folder = LiveFolder(cfg.rate_sps, fl, cfg.v_total, cols=view_cols(cfg), memory_s=cfg.memory_s,
-                        pll_bw_hz=cfg.pll_bw_hz)
+                        ets=ets, adaptive=cfg.adaptive, max_memory_s=cfg.max_memory_s,
+                        rate_walk_ppm=cfg.rate_walk_ppm)
+    log(f"fold: {folder.cols} bins per line ({ets} per sample)")
     folder.state.snr_db = snr
     for e in acq:
         folder.push(e)
@@ -118,7 +128,7 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
                 max_seconds = 0.0  # window closed
         now = time.monotonic()
         if now >= t_next - 0.5 * chunk_s:   # chunks arrive on a fixed beat: don't miss one
-            img = folder.view(cfg.adaptive, rows)
+            img = folder.view(rows)
             if cfg.crop:
                 # the raster only moves on a slip, so the (costly) search runs about once a
                 # second; CropLock still wants a few agreeing looks before it moves the crop
@@ -156,13 +166,13 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
 
 
 def view_cols(cfg: LiveConfig) -> int:
-    """Raster columns: about one bin per sample."""
+    """Raster columns at one bin per sample (the fold may split each into sub-sample bins)."""
     return max(8, round(cfg.rate_sps / cfg.nominal_line_rate))
 
 
-def view_shape(cfg: LiveConfig) -> tuple[int, int]:
-    """(height, width) of the frames run_live hands to the sinks."""
-    cols = view_cols(cfg)
+def view_shape(cfg: LiveConfig, ets: int = 1) -> tuple[int, int]:
+    """(height, width) of the frames run_live hands to the sinks, for `ets` bins per sample."""
+    cols = view_cols(cfg) * ets
     if not cfg.crop:
         return cfg.v_total, cols
     return cfg.height, max(1, int(round(cols * cfg.width / cfg.h_total)))

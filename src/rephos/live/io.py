@@ -160,21 +160,33 @@ class TkSink:
 
 
 class FfplaySink:
-    def __init__(self, width: int, height: int, scale_w: int, scale_h: int,
-                 title: str = "rephos live") -> None:
-        exe = shutil.which("ffplay")
-        if exe is None:
+    """Window via ffplay. It starts on the first frame, so the frame size (which depends on how
+    finely the fold can bin, known only once the line rate is measured) needn't be known."""
+
+    def __init__(self, scale_w: int, scale_h: int, title: str = "rephos live") -> None:
+        self.exe = shutil.which("ffplay")
+        if self.exe is None:
             raise FileNotFoundError("ffplay not found (apt install ffmpeg)")
+        self.scale = (scale_w, scale_h)
+        self.title = title
+        self.size: tuple[int, int] | None = None
+        self.proc: subprocess.Popen | None = None
+
+    def _start(self, width: int, height: int) -> None:
         self.size = (width, height)
+        sw, sh = self.scale
         self.proc = subprocess.Popen(
-            [exe, "-loglevel", "error", "-window_title", title,
+            [self.exe, "-loglevel", "error", "-window_title", self.title,
              "-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo",
              "-pixel_format", "gray", "-video_size", f"{width}x{height}", "-framerate", "25",
              "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop",
-             "-vf", f"scale={scale_w}:{scale_h}:flags=neighbor,setsar=1", "-i", "-"],
+             "-vf", f"scale={sw}:{sh}:flags=neighbor,setsar=1", "-i", "-"],
             stdin=subprocess.PIPE)
 
     def show(self, frame: np.ndarray) -> bool:
+        if self.proc is None:
+            self._start(frame.shape[1], frame.shape[0])
+        assert self.proc is not None
         if frame.shape[::-1] != self.size or self.proc.poll() is not None:
             return self.proc.poll() is None
         try:
@@ -186,6 +198,8 @@ class FfplaySink:
         return True
 
     def close(self) -> None:
+        if self.proc is None:
+            return
         if self.proc.stdin:
             try:
                 self.proc.stdin.close()

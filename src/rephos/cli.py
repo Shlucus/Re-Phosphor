@@ -180,7 +180,7 @@ def cmd_hash(args) -> int:
 
 
 def cmd_live(args) -> int:
-    from rephos.live import LiveConfig, run_live, view_shape
+    from rephos.live import LiveConfig, run_live
     from rephos.live.io import FfplaySink, FileSource, PngSink, RtlSdrSource, TkSink
     from rephos.live.mode import lookup
 
@@ -198,26 +198,26 @@ def cmd_live(args) -> int:
     px = args.pixel_clock or t["h_total"] * t["v_total"] * refresh
     cfg = LiveConfig(rate_sps=args.rate, pixel_clock_hz=px, width=t["width"],
                      height=t["height"], h_total=t["h_total"], v_total=t["v_total"],
-                     memory_s=args.memory, refresh_s=args.every, crop=not args.no_crop,
-                     adaptive=not args.no_adaptive, smooth_rows=args.smooth)
+                     memory_s=args.memory, max_memory_s=args.max_memory,
+                     refresh_s=args.every, crop=not args.no_crop,
+                     adaptive=not args.no_adaptive, smooth_rows=args.smooth, ets=args.ets)
     if args.file:
         source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
     else:
         if args.freq is None:
             raise ValueError("give --freq (Hz) for a live radio, or --file to replay a .cu8")
         source = RtlSdrSource(args.freq, args.rate, args.gain, device=args.device, ppm=args.ppm)
-    h, w = view_shape(cfg)
     # square screen pixels: the window keeps the screen's (or the whole raster's) shape
     vh = round(args.view_width * (cfg.height / cfg.width if cfg.crop else cfg.v_total / cfg.h_total))
     sinks = []
     if not args.no_window:
         sinks.append(TkSink(args.view_width, vh) if args.viewer == "tk"
-                     else FfplaySink(w, h, args.view_width, vh))
+                     else FfplaySink(args.view_width, vh))
     if args.png:
         sinks.append(PngSink(args.png, scale_w=args.view_width, scale_h=vh))
     print(f"live: {cfg.width}x{cfg.height} ({cfg.h_total}x{cfg.v_total}) "
-          f"px clock {px / 1e6:.4f} MHz, {args.rate / 1e6:.3f} MS/s, view {w}x{h} "
-          f"every {cfg.refresh_s:g} s, memory {cfg.memory_s:g} s. Ctrl+C to stop.")
+          f"px clock {px / 1e6:.4f} MHz, {args.rate / 1e6:.3f} MS/s, "
+          f"view every {cfg.refresh_s:g} s. Ctrl+C to stop.")
     try:
         run_live(cfg, source, sinks, max_seconds=args.seconds)
     except KeyboardInterrupt:
@@ -326,10 +326,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--refresh", type=float, help="target refresh (Hz)")
     sp.add_argument("--pixel-clock", type=float, help="Hz; default h_total*v_total*refresh")
     sp.add_argument("--memory", type=float, default=0.5,
-                    help="averaging memory (s) where the screen changes")
+                    help="averaging memory (s) with --no-adaptive")
+    sp.add_argument("--max-memory", type=float, default=20.0,
+                    help="longest average (s) where the screen stays still")
     sp.add_argument("--every", type=float, default=0.25, help="view refresh (s)")
     sp.add_argument("--no-adaptive", action="store_true",
-                    help="one average everywhere (default: ~8 s where the screen is still)")
+                    help="one --memory average everywhere (default: average still areas for as "
+                         "long as they stay still, follow changed areas at once)")
+    sp.add_argument("--ets", type=int,
+                    help="bins per sample (sub-sample detail on still content); default: as "
+                         "many as the sample rate allows, up to 4. 1 = off")
     sp.add_argument("--smooth", type=int,
                     help="average N neighbouring lines (default: from pixels per sample)")
     sp.add_argument("--seconds", type=float, help="stop after this long")
