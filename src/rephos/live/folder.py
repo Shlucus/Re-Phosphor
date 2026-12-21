@@ -257,6 +257,7 @@ class LiveFolder:
         self._lock_dt = 0.0
         # change-detection blob: ~1 % of the frame tall, ~5 % of a line wide
         self._blob = (max(3, round(self.v_total / 120)) | 1, max(1, round(self.base_cols / 22)) | 1)
+        self._noise_infl = 1.0     # chunk-to-chunk noise over what the in-bin spread predicts
 
     # ---- binning ----------------------------------------------------------------------------
     def _bin(self, env: np.ndarray, squares: bool = False):
@@ -491,8 +492,7 @@ class LiveFolder:
         nu -= self.mean
         p = self.var
         if self.adaptive:
-            change = self._change_power(nu, c, p, nv)
-            self._changed = change > 0
+            change, self._changed = self._change_power(nu, c, p, nv)
             pd = p.reshape(self.v_total, self.base_cols, self.ets) + change[..., None]
             pd = pd.reshape(-1)
             floor = nv / (self._rate_per_bin * self.max_memory_s)
@@ -515,10 +515,13 @@ class LiveFolder:
         return self.fs / self.mean.size
 
     def _change_power(self, nu: np.ndarray, c: np.ndarray, p: np.ndarray,
-                      nv: float) -> np.ndarray:
+                      nv: float) -> tuple[np.ndarray, np.ndarray]:
         """Change power (envelope units^2) per sample-wide bin, (v_total, base_cols): how much
         more the samples disagree with the mean than noise + the mean's own uncertainty
-        explain, pooled over a small blob (a real change is a blob; noise is not)."""
+        explain, pooled over a small blob (a real change is a blob; noise is not).
+
+        Also returns the bins that changed beyond the chunk-to-chunk noise actually seen
+        (see below): those restart the lock's slow reference."""
         r, w = self._blob
         # only bins that had a mean to compare with (a first visit says nothing about change,
         # and its huge variance would swamp the running sums)
@@ -530,11 +533,29 @@ class LiveFolder:
         # under no change a/b ~ chi2(n)/n: only the excess beyond its 1-in-1000 point counts
         # (Wilson-Hilferty; a fixed "3 sigma" fires far too often when n is small)
         q = 2.0 / (9.0 * np.maximum(n, 1.0))
+        # Real interference (frame-locked stripes, slow spurs) moves a whole chunk's mean more
+        # than the spread inside a bin predicts, and flags a quarter of a still real screen as
+        # changed. Restarting the lock's reference there makes the lock follow itself, and
+        # the line rate walks off (+60 ppm on real RTL captures). Most of the screen is still
+        # in any chunk, so the median blob's ratio says how much louder the chunk-to-chunk
+        # noise really is; the reference restarts only beyond that. (The average keeps the
+        # plain null: following a false change there costs a little noise, not the lock.)
+        # A scene change moves most of the screen at once and would look like loud noise, so
+        # the factor only learns from chunks within a few x of it (a slow, capped climb).
+        seen = n > 0
+        if seen.any():
+            med = float(np.median(a[seen] / np.maximum(b[seen], 1e-30)))
+            expect = float(np.median((1.0 - q[seen]) ** 3))     # median of chi2(n)/n
+            ratio = med / max(expect, 1e-9)
+            if ratio < 4.0 * self._noise_infl:
+                infl = min(16.0, max(1.0, ratio))
+                self._noise_infl += 0.3 * (infl - self._noise_infl)
         b *= (1.0 - q + 3.1 * np.sqrt(q)) ** 3
+        changed = a > b * self._noise_infl
         a -= b
         np.maximum(a, 0.0, out=a)
         a /= np.maximum(cnt, 1e-9)
-        return a
+        return a, changed
 
     # ---- views ------------------------------------------------------------------------------
     def image(self) -> np.ndarray:
@@ -684,6 +705,31 @@ class CropLock:
         if self._seen >= self.confirm:
             self.origin, self._cand, self._seen = found, None, 0
         return self.origin
+
+
+def deinterfere(fold_img: np.ndarray, peak: float = 8.0) -> np.ndarray:
+    """Take frame-locked interference out of a fold image (rows, bins).
+
+    An interferer near a multiple of the line rate folds into straight stripes or bands that
+    cross the whole frame, so each is a narrow peak in the 2-D spectrum, while screen content
+    spreads its energy. Use it on the WHOLE raster (v_total rows, blanking included), before
+    the crop: the raster is exactly periodic both ways, so a stripe is one spectral line there,
+    while a crop smears it over many. Spectral bins more than `peak` x the median of their 5x5
+    neighbourhood are zeroed, except where content lives in a line-wide or column-wide shape
+    (|fx| <= 2, or fy = 0: vertical bars). Two FFTs, ~5 ms for 628 x 264."""
+    x = fold_img.astype(np.float64)
+    m = float(x.mean())
+    spec = np.fft.fft2(x - m)
+    logp = np.log(np.abs(spec) ** 2 + 1e-12)
+    import cv2
+
+    med = np.fft.ifftshift(cv2.medianBlur(np.fft.fftshift(logp).astype(np.float32), 5))
+    mask = (logp - med) > np.log(peak)
+    fx = np.abs(np.fft.fftfreq(x.shape[1]) * x.shape[1])
+    mask[:, fx <= 2] = False
+    mask[0, :] = False
+    spec[mask] = 0
+    return (np.real(np.fft.ifft2(spec)) + m).astype(np.float32)
 
 
 def to_gray8(img: np.ndarray, lo_pct: float = 1.0, hi_pct: float = 99.0) -> np.ndarray:

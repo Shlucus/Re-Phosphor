@@ -19,7 +19,8 @@ def truth_screen() -> np.ndarray:
 
 
 def synth_cu8(seconds: float, ppm: float = 35.0, snr_db: float = 0.0, seed: int = 0,
-              drop_at: float | None = None, box_speed: float = 0.0) -> bytes:
+              drop_at: float | None = None, box_speed: float = 0.0,
+              interferer: float = 0.0) -> bytes:
     rng = np.random.default_rng(seed)
     fl = NOMINAL * (1 + ppm * 1e-6)
     n = int(FS * seconds)
@@ -35,6 +36,9 @@ def synth_cu8(seconds: float, ppm: float = 35.0, snr_db: float = 0.0, seed: int 
         bx = box_x(np.arange(n) / FS, box_speed)
         inbox = act & (y >= 400) & (y < 560) & (x >= bx) & (x < bx + 160)
         amp[inbox] = 0.8
+    if interferer:   # not line-locked: folds into stripes that crawl from chunk to chunk
+        t = np.arange(n) / FS
+        amp = amp + interferer * np.sin(2 * np.pi * (2000 * fl / V_TOTAL + 0.4) * t)
     sig = amp * 30.0
     noise = 30.0 * 10 ** (-snr_db / 20) / np.sqrt(2)
     iq = sig * np.exp(1j * rng.uniform(0, 2 * np.pi)) + noise * (
@@ -224,8 +228,10 @@ def test_sub_sample_bins_resolve_bars_narrower_than_a_sample():
         for i in range(0, len(env) - step + 1, step):
             f.push(env[i:i + step])
         got[ets] = _bar_contrast(f.view(1), 32)
-    # ideal (noise-free, infinitely many bins): 0.86; one bin per sample at best 0.59
-    assert got[4] > 0.7 and got[4] > got[1] + 0.2, got
+    # ideal (noise-free, infinitely many bins): 0.86. One bin per sample used to land near
+    # 0.49 here only because its lock crept off; with a steady lock it reaches ~0.68 (the
+    # bars alias into a coarse beat), so the margin asked of the finer bins is smaller.
+    assert got[4] > 0.75 and got[4] > got[1] + 0.08, got
 
 
 def test_noise_estimate_matches_the_samples():
@@ -261,3 +267,20 @@ def test_auto_bins_fit_the_cpu_budget():
                           log=lambda *_: None)
         picks[budget] = folder.ets
     assert picks[1e-6] == 1 and picks[100.0] == 4, picks
+
+
+def test_drifting_interference_does_not_drag_the_lock():
+    """Real captures carry near frame-locked interference that moves the chunk mean more than
+    the spread inside a bin predicts. Counted as screen changes, it reset the lock's reference
+    to the current chunk and the line rate walked away (+60 ppm on real RTL recordings)."""
+    fl = NOMINAL * (1 + 35e-6)
+    env = envelope(cu8_to_complex(synth_cu8(12.0, snr_db=10.0, interferer=0.12)))
+    f = LiveFolder(FS, fl, V_TOTAL, max_memory_s=3.0)
+    step = int(0.25 * FS)
+    changed = []
+    for i in range(0, len(env) - step + 1, step):
+        f.push(env[i:i + step])
+        if f._changed is not None and f.seconds > 3:
+            changed.append(float(f._changed.mean()))
+    assert abs(f.state.line_rate / fl - 1) < 0.5e-6, (f.state.line_rate / fl - 1) * 1e6
+    assert np.mean(changed) < 0.03, np.mean(changed)
