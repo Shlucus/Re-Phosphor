@@ -6,6 +6,7 @@
     rephos validate --config configs/default.yaml
     rephos make-sample [--out data/samples/tiny.cf32]
     rephos hash     <file>
+    rephos colour-screens --resolution 800x600 --out colour_screens   # real colour test set
 """
 
 from __future__ import annotations
@@ -145,6 +146,29 @@ def cmd_colour_sim(args) -> int:
     return 0
 
 
+def cmd_colour_screens(args) -> int:
+    from PIL import Image
+
+    from rephos.colorize.screens import THEMES, calibration_patches, patch_card, ui_screen
+
+    w, h = (int(v) for v in args.resolution.lower().split("x"))
+    out = Path(args.out)
+    (out / "screens").mkdir(parents=True, exist_ok=True)
+    man = {"W": w, "H": h, "screens": []}
+    for i in range(args.cards):
+        c = calibration_patches(seed=10 + i, n=72)
+        Image.fromarray(patch_card(c, w, h)).save(out / "screens" / f"card_{i}.png")
+        man["screens"].append({"name": f"card_{i}", "kind": "card", "cols": 8, "rows": 10,
+                               "patches": c.tolist()})
+    for i, t in enumerate(THEMES):
+        Image.fromarray(ui_screen(t, w, h, seed=i)).save(out / "screens" / f"ui_{i:02d}.png")
+        man["screens"].append({"name": f"ui_{i:02d}", "kind": "ui", "theme": t.name,
+                               "colours": t.colours.tolist()})
+    (out / "manifest.json").write_text(json.dumps(man))
+    print(f"wrote {len(man['screens'])} screens + manifest.json to {out}")
+    return 0
+
+
 def cmd_train_hint(args) -> int:
     from rephos.restore.colour_hint import HintSimSpec
     from rephos.restore.train import TrainSpec, train
@@ -237,6 +261,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out", help="write all results as JSON")
     sp.add_argument("--image-dir", help="write a side-by-side picture per screen here")
     sp.set_defaults(fn=cmd_colour_sim)
+
+    sp = sub.add_parser("colour-screens",
+                        help="write calibration cards + themed app screens for a real colour test")
+    sp.add_argument("--resolution", default="800x600", help="the target's mode, WxH")
+    sp.add_argument("--cards", type=int, default=3)
+    sp.add_argument("--out", default="colour_screens")
+    sp.set_defaults(fn=cmd_colour_screens)
 
     sp = sub.add_parser("train-hint", help="fine-tune restore with/without the colour map")
     sp.add_argument("--arm", choices=["both", "map", "no-map"], default="both")
