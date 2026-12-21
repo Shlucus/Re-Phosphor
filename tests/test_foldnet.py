@@ -5,7 +5,14 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from rephos.restore.foldsim import FoldSimSpec, add_noise, fold_view, leak, make_pair, normalise
+from rephos.restore.foldsim import (
+    OUT_UP,
+    FoldSimSpec,
+    fold_view,
+    leak,
+    make_frame,
+    noisy_slices,
+)
 
 torch = pytest.importorskip("torch")
 
@@ -13,22 +20,32 @@ from rephos.restore.foldnet import (  # noqa: E402
     FoldNet,
     FoldTrainSpec,
     load_foldnet,
-    restore_view,
-    to_pixel_grid,
+    restore_slices,
     train_foldnet,
 )
 
 
-def test_make_pair_shapes_and_ranges():
+def test_frame_and_slices_shapes():
     rng = np.random.default_rng(0)
-    for _ in range(5):
-        view, target, bin_px = make_pair(rng, 48, 96)
-        assert view.shape == target.shape == (48, 96)
-        assert view.dtype == target.dtype == np.float32
-        assert 0.0 <= target.min() and target.max() <= 1.0
-        assert 1.5 / 4 - 1e-6 <= bin_px <= 24.0
-        noisy = add_noise(rng, view, bin_px)
-        assert noisy.shape == view.shape and np.isfinite(noisy).all()
+    fr = make_frame(rng)
+    h, nb = fr.clean.shape
+    assert 128 <= nb <= 320 and fr.target.shape == (h, OUT_UP * nb)
+    assert 0.0 <= fr.target.min() and fr.target.max() <= 1.0
+    assert 1.4 <= fr.bin_px <= 10.1
+    sl = noisy_slices(rng, fr.clean, 4)
+    assert sl.shape == (4, h, nb) and np.isfinite(sl).all()
+
+
+def test_slices_average_down_their_noise():
+    rng = np.random.default_rng(1)
+    clean = np.zeros((64, 64), np.float32)
+    clean[:, 32:] = 1.0
+    spec = FoldSimSpec(snr=(4.0, 4.0), stripes=(0.0, 0.0), interference=(0.0, 0.0),
+                       sparkle=0.0)
+    sl = noisy_slices(rng, clean, 4, spec)
+    one = float(np.std(sl[0] - clean))
+    mean = float(np.std(sl.mean(axis=0) - clean))
+    assert 1.6 < one / mean < 2.4                     # sqrt(4) = 2
 
 
 def test_flat_screen_leaks_a_flat_line():
@@ -46,38 +63,20 @@ def test_flat_screen_leaks_a_flat_line():
         bar[:, 20:40] - flat[:, 20:40]).mean()
 
 
-def test_bins_are_held_across_their_pixels():
-    z = (np.random.default_rng(1).standard_normal((3, 64))
-         + 1j * np.random.default_rng(2).standard_normal((3, 64))).astype(np.complex64)
-    v = fold_view(z, 16.0, 2, 0.5)            # 8 px bins
-    assert len(np.unique(v[0, 8:16])) == 1
-
-
-def test_normalise_survives_a_flat_view():
-    assert np.abs(normalise(np.full((10, 10), 7.0, np.float32))).max() == 0.0
-    v = normalise(np.random.default_rng(0).normal(5, 2, (64, 64)).astype(np.float32))
-    assert abs(float(np.median(v))) < 0.05 and np.abs(v).max() <= 8.0
-
-
-def test_pixel_grid_reports_bin_width():
-    grid, bin_px = to_pixel_grid(np.arange(12, dtype=np.float32).reshape(2, 6), 24)
-    assert grid.shape == (2, 24) and bin_px == 4.0
-    assert (grid[0, :4] == 0).all() and (grid[0, 4:8] == 1).all()
-
-
-def test_restore_keeps_odd_sizes():
-    m = FoldNet(width=4).eval()
-    out = restore_view(m, np.random.default_rng(0).random((37, 51)).astype(np.float32), 4.0)
-    assert out.shape == (37, 51) and 0.0 <= out.min() and out.max() <= 1.0
+def test_restore_keeps_odd_sizes_and_any_slice_count():
+    m = FoldNet(slices=4, width=4).eval()
+    rng = np.random.default_rng(0)
+    for k in (1, 3, 4, 6):
+        out = restore_slices(m, rng.random((k, 37, 51)).astype(np.float32), 4.0, width=203)
+        assert out.shape == (37, 203) and 0.0 <= out.min() and out.max() <= 1.0
 
 
 def test_train_save_load_roundtrip(tmp_path):
-    spec = FoldTrainSpec(steps=2, batch=2, patch=(32, 48), pool=4, refresh=1, width=4)
-    sim = FoldSimSpec(px_per_sample=(2.0, 8.0))
-    model = train_foldnet(spec, tmp_path / "f.pt", sim, log=lambda m: None)
+    spec = FoldTrainSpec(steps=2, batch=2, crop=(32, 128), pool=2, refresh=1, width=4)
+    model = train_foldnet(spec, tmp_path / "f.pt", log=lambda m: None)
     again = load_foldnet(tmp_path / "f.pt")
-    x = np.random.default_rng(3).random((40, 56)).astype(np.float32)
-    assert np.allclose(restore_view(model, x, 4.0), restore_view(again, x, 4.0), atol=1e-6)
+    x = np.random.default_rng(3).random((4, 40, 56)).astype(np.float32)
+    assert np.allclose(restore_slices(model, x, 4.0), restore_slices(again, x, 4.0), atol=1e-6)
 
 
 def test_deinterfere_removes_stripes_keeps_bars():

@@ -240,28 +240,27 @@ def cmd_live(args) -> int:
 
 
 def _fold_restorer(checkpoint: str, width: int, device: str):
-    """Callable: cropped live view (rows, bins), interference already out -> restored content
-    map (rows, width)."""
+    """Callable: K short averages of the cropped live view (K, rows, bins), interference
+    already out -> restored content map (rows, width)."""
     import torch
 
-    from rephos.restore.foldnet import load_foldnet, restore_view, to_pixel_grid
+    from rephos.restore.foldnet import load_foldnet, restore_slices
 
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
     model = load_foldnet(checkpoint, device)
 
-    def run(view):
-        grid, bin_px = to_pixel_grid(view, width)
-        return restore_view(model, grid, bin_px)
+    def run(slices):
+        return restore_slices(model, slices, width / slices.shape[2], width)
     return run
 
 
 def cmd_train_fold(args) -> int:
     from rephos.restore.foldnet import FoldTrainSpec, train_foldnet
 
-    spec = FoldTrainSpec(steps=args.steps, batch=args.batch, patch=(args.patch_h, args.patch_w),
-                         width=args.width, lr=args.lr, seed=args.seed, threads=args.threads,
-                         init=args.init)
+    spec = FoldTrainSpec(steps=args.steps, batch=args.batch, crop=(args.crop_rows, args.crop_bins),
+                         slices=args.slices, width=args.width, lr=args.lr, seed=args.seed,
+                         threads=args.threads, init=args.init)
     train_foldnet(spec, args.out)
     print(f"wrote {args.out}")
     return 0
@@ -401,10 +400,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("train-fold", help="train the live-view restore model (FoldNet) "
                                            "on simulated folds")
     sp.add_argument("--out", default="checkpoints/foldnet.pt")
-    sp.add_argument("--steps", type=int, default=5000)
-    sp.add_argument("--batch", type=int, default=12)
-    sp.add_argument("--patch-h", type=int, default=96)
-    sp.add_argument("--patch-w", type=int, default=192)
+    sp.add_argument("--steps", type=int, default=8000)
+    sp.add_argument("--batch", type=int, default=8)
+    sp.add_argument("--crop-rows", type=int, default=160)
+    sp.add_argument("--crop-bins", type=int, default=128)
+    sp.add_argument("--slices", type=int, default=4, help="short averages the model sees")
     sp.add_argument("--width", type=int, default=16, help="channels of the first level")
     sp.add_argument("--lr", type=float, default=1e-3)
     sp.add_argument("--seed", type=int, default=0)

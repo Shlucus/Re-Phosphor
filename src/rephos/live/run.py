@@ -43,6 +43,7 @@ class LiveConfig:
                                     # the radio reader, crop and the window)
     crop: bool = True
     deinterfere: bool = False       # notch frame-locked interference stripes out of the view
+    slices: int = 4                 # short averages kept for a multi-frame restore model
     min_snr_db: float = 15.0
     adaptive: bool = True          # long average where still, follow at once where it changes
     smooth_rows: int | None = None  # None: from how many pixels one sample spans
@@ -67,8 +68,8 @@ class LiveConfig:
 
 def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = None,
              log=None, restore=None) -> LiveFolder | None:
-    """restore: optional callable (cropped view, float) -> content map in [0, 1]; each view is
-    then shown as [live | restored] side by side."""
+    """restore: optional callable (K short averages of the cropped view, (K, rows, bins)) ->
+    content map in [0, 1]; each view is then shown as [live | restored] side by side."""
     log = log or (lambda m: print(m, flush=True))
     # a view can't come faster than a chunk (refresh_s 0 = a view per chunk)
     chunk_s = min(cfg.chunk_s, cfg.refresh_s) if cfg.refresh_s > 0 else cfg.chunk_s
@@ -109,7 +110,9 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
     for ets in range(top, 0, -1):
         folder = LiveFolder(cfg.rate_sps, fl, cfg.v_total, cols=view_cols(cfg),
                             memory_s=cfg.memory_s, ets=ets, adaptive=cfg.adaptive,
-                            max_memory_s=cfg.max_memory_s, pll_bw_hz=cfg.pll_bw_hz)
+                            max_memory_s=cfg.max_memory_s, pll_bw_hz=cfg.pll_bw_hz,
+                            slices=cfg.slices if restore is not None else 0,
+                            slice_s=cfg.max_memory_s / max(1, cfg.slices))
         load = _fold_load(folder, acq, chunk_s, rows,
                           give_up=None if ets == 1 or cfg.ets is not None else 1.5 * cfg.fold_budget)
         if cfg.ets is not None or ets == 1 or load <= cfg.fold_budget:
@@ -166,13 +169,16 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
                                   origin=crop.origin)
             g = to_gray8(img)
             if restore is not None:
-                # the model wants the plain fold (it learnt its own vertical smoothing), with
+                # the model wants the plain fold slices (it learnt its own smoothing), with
                 # frame-locked interference taken out on the whole periodic raster
-                raw = deinterfere(folder.view(1))
+                sl = folder.slice_images()
+                if len(sl) == 0:
+                    sl = folder.view(1)[None]
+                sl = [deinterfere(x) for x in sl]
                 if cfg.crop:
-                    raw = active_view(raw, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                                      origin=crop.origin)
-                r = (np.clip(restore(raw), 0.0, 1.0) * 255).astype(np.uint8)
+                    sl = [active_view(x, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
+                                      origin=crop.origin) for x in sl]
+                r = (np.clip(restore(np.stack(sl)), 0.0, 1.0) * 255).astype(np.uint8)
                 g = np.hstack([_stretch(g, r.shape), r])
             alive = all(s.show(g) for s in sinks)
             frames += 1

@@ -275,7 +275,7 @@ def test_drifting_interference_does_not_drag_the_lock():
     to the current chunk and the line rate walked away (+60 ppm on real RTL recordings)."""
     fl = NOMINAL * (1 + 35e-6)
     env = envelope(cu8_to_complex(synth_cu8(12.0, snr_db=10.0, interferer=0.12)))
-    f = LiveFolder(FS, fl, V_TOTAL, max_memory_s=3.0)
+    f = LiveFolder(FS, fl, V_TOTAL, max_memory_s=3.0, slices=4, slice_s=0.75)
     step = int(0.25 * FS)
     changed = []
     for i in range(0, len(env) - step + 1, step):
@@ -284,3 +284,20 @@ def test_drifting_interference_does_not_drag_the_lock():
             changed.append(float(f._changed.mean()))
     assert abs(f.state.line_rate / fl - 1) < 0.5e-6, (f.state.line_rate / fl - 1) * 1e6
     assert np.mean(changed) < 0.03, np.mean(changed)
+    # a still screen keeps its short averages (they feed the restore model)
+    assert len(f.slice_images()) == 4
+
+
+def test_slices_keep_the_last_few_short_averages():
+    env = envelope(cu8_to_complex(synth_cu8(4.0, snr_db=10.0)))
+    fl = NOMINAL * (1 + 35e-6)
+    f = LiveFolder(FS, fl, V_TOTAL, slices=4, slice_s=0.5)
+    step = int(0.25 * FS)
+    for i in range(0, len(env) - step + 1, step):
+        f.push(env[i:i + step])
+    sl = f.slice_images()
+    assert sl.shape == (4, V_TOTAL, f.cols)
+    # each slice is the same still screen: it matches the running image
+    img = f.image()
+    for s in sl:
+        assert np.corrcoef(s.ravel(), img.ravel())[0, 1] > 0.8

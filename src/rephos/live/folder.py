@@ -21,6 +21,7 @@ Average: per-pixel recursive (Kalman) average with change detection, see LiveFol
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -218,7 +219,8 @@ class LiveFolder:
 
     def __init__(self, fs: float, line_rate: float, v_total: int, cols: int | None = None,
                  memory_s: float = 2.0, ets: int = 1, adaptive: bool = True,
-                 max_memory_s: float = 3.0, pll_bw_hz: float = 0.3) -> None:
+                 max_memory_s: float = 3.0, pll_bw_hz: float = 0.3, slices: int = 0,
+                 slice_s: float = 0.75) -> None:
         self.fs = float(fs)
         self.v_total = int(v_total)
         self.ets = max(1, int(ets))
@@ -258,6 +260,14 @@ class LiveFolder:
         # change-detection blob: ~1 % of the frame tall, ~5 % of a line wide
         self._blob = (max(3, round(self.v_total / 120)) | 1, max(1, round(self.base_cols / 22)) | 1)
         self._noise_infl = 1.0     # chunk-to-chunk noise over what the in-bin spread predicts
+        # short averages ("slices") of the last few seconds for a multi-frame restore model;
+        # they live in the same frame as the running image, so they need no re-alignment
+        self.slice_s = float(slice_s)
+        self._slices: deque = deque(maxlen=max(0, int(slices)))
+        self._change_frac: deque = deque(maxlen=8)   # recent changed-area fractions
+        self._slice_s = np.zeros(size, np.float32) if slices else None
+        self._slice_c = np.zeros(size, np.float32) if slices else None
+        self._slice_dt = 0.0
 
     # ---- binning ----------------------------------------------------------------------------
     def _bin(self, env: np.ndarray, squares: bool = False):
@@ -465,6 +475,8 @@ class LiveFolder:
             self._lock_dt = 0.0
         self._changed = None
         self._average(s, c)
+        if self._slice_s is not None:
+            self._add_slice(s, c, dt)
         # slow image for the lock: where the picture just changed it starts over from this
         # chunk, so the old content can't hold the lock back and a moving window can't drag it
         cs, cc = self._coarse(s), self._coarse(c)
@@ -582,6 +594,41 @@ class LiveFolder:
                 keep = np.clip(1.0 - noise / np.maximum(power, 1e-30), 0.0, 1.0)
                 self._img_cache = (ref[..., None] + keep[..., None] * dev).reshape(v, cols)
         return self._img_cache.copy()
+
+    def _add_slice(self, s: np.ndarray, c: np.ndarray, dt: float) -> None:
+        # the scene switched: older slices show the old picture, drop them. Real interference
+        # flags a steady few % of a still screen as changed in every chunk, so a switch is a
+        # jump well above that recent level (a switch itself only flags 10-20 %: the blob
+        # test is strict)
+        if self._changed is not None:
+            f = float(self._changed.mean())
+            base = float(np.median(self._change_frac)) if self._change_frac else 0.0
+            if f > max(0.08, 3.0 * base):
+                self._slices.clear()
+                self._slice_s[:] = 0.0
+                self._slice_c[:] = 0.0
+                self._slice_dt = 0.0
+            self._change_frac.append(f)
+        self._slice_s += s
+        self._slice_c += c
+        self._slice_dt += dt
+        if self._slice_dt >= self.slice_s * 0.999:
+            self._slices.append((self._slice_s.copy(), self._slice_c.copy()))
+            self._slice_s[:] = 0.0
+            self._slice_c[:] = 0.0
+            self._slice_dt = 0.0
+
+    def slice_images(self) -> np.ndarray:
+        """(n, v_total, cols) the last n completed short averages (n <= slices; 0 before the
+        first one). Bins a slice never visited take the running image's value."""
+        if not self._slices:
+            return np.empty((0, self.v_total, self.cols), np.float32)
+        img = self.image().ravel()
+        out = []
+        for ss, cc in self._slices:
+            m = np.where(cc > 0, ss / np.maximum(cc, 1e-9), img)
+            out.append(m.reshape(self.v_total, self.cols))
+        return np.stack(out).astype(np.float32)
 
     def slow_image(self) -> np.ndarray:
         return self.image()
