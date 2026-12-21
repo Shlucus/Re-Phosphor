@@ -7,6 +7,8 @@
     rephos make-sample [--out data/samples/tiny.cf32]
     rephos hash     <file>
     rephos live     --freq 320.2e6 --mode 1920x1080@60   # live view of the target
+    rephos live     --file rec.cu8 --mode 800x600@60 --fast --restore foldnet.pt --mp4 out.mp4
+    rephos train-fold --out checkpoints/foldnet.pt       # train the live-view restore model
 """
 
 from __future__ import annotations
@@ -181,7 +183,7 @@ def cmd_hash(args) -> int:
 
 def cmd_live(args) -> int:
     from rephos.live import LiveConfig, run_live
-    from rephos.live.io import FfplaySink, FileSource, PngSink, RtlSdrSource, TkSink
+    from rephos.live.io import FfplaySink, FileSource, Mp4Sink, PngSink, RtlSdrSource, TkSink
     from rephos.live.mode import lookup
 
     # the target's timing: a named mode, with any explicit value overriding it
@@ -201,7 +203,7 @@ def cmd_live(args) -> int:
                      memory_s=args.memory, max_memory_s=args.max_memory,
                      refresh_s=args.every, crop=not args.no_crop,
                      adaptive=not args.no_adaptive, smooth_rows=args.smooth, ets=args.ets,
-                     fold_budget=args.fold_budget)
+                     fold_budget=args.fold_budget, deinterfere=args.deinterfere)
     if args.file:
         source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
     else:
@@ -210,23 +212,58 @@ def cmd_live(args) -> int:
         source = RtlSdrSource(args.freq, args.rate, args.gain, device=args.device, ppm=args.ppm)
     # square screen pixels: the window keeps the screen's (or the whole raster's) shape
     vh = round(args.view_width * (cfg.height / cfg.width if cfg.crop else cfg.v_total / cfg.h_total))
+    restore = None
+    vw = args.view_width
+    if args.restore:
+        restore = _fold_restorer(args.restore, cfg.width if cfg.crop else cfg.h_total,
+                                 args.restore_device)
+        vw *= 2                                   # [live | restored]
     sinks = []
     if not args.no_window:
-        sinks.append(TkSink(args.view_width, vh) if args.viewer == "tk"
-                     else FfplaySink(args.view_width, vh))
+        sinks.append(TkSink(vw, vh) if args.viewer == "tk" else FfplaySink(vw, vh))
     if args.png:
-        sinks.append(PngSink(args.png, scale_w=args.view_width, scale_h=vh))
+        sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
+    if args.mp4:
+        sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
     print(f"live: {cfg.width}x{cfg.height} ({cfg.h_total}x{cfg.v_total}) "
           f"px clock {px / 1e6:.4f} MHz, {args.rate / 1e6:.3f} MS/s, "
           f"view every {cfg.refresh_s:g} s. Ctrl+C to stop.")
     try:
-        run_live(cfg, source, sinks, max_seconds=args.seconds)
+        run_live(cfg, source, sinks, max_seconds=args.seconds, restore=restore)
     except KeyboardInterrupt:
         pass
     finally:
         source.close()
         for s in sinks:
             s.close()
+    return 0
+
+
+def _fold_restorer(checkpoint: str, width: int, device: str):
+    """Callable: cropped live view (rows, bins), interference already out -> restored content
+    map (rows, width)."""
+    import torch
+
+    from rephos.restore.foldnet import load_foldnet, restore_view, to_pixel_grid
+
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = load_foldnet(checkpoint, device)
+
+    def run(view):
+        grid, bin_px = to_pixel_grid(view, width)
+        return restore_view(model, grid, bin_px)
+    return run
+
+
+def cmd_train_fold(args) -> int:
+    from rephos.restore.foldnet import FoldTrainSpec, train_foldnet
+
+    spec = FoldTrainSpec(steps=args.steps, batch=args.batch, patch=(args.patch_h, args.patch_w),
+                         width=args.width, lr=args.lr, seed=args.seed, threads=args.threads,
+                         init=args.init)
+    train_foldnet(spec, args.out)
+    print(f"wrote {args.out}")
     return 0
 
 
@@ -349,9 +386,31 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--viewer", choices=["tk", "ffplay"], default="tk", help="window backend")
     sp.add_argument("--png", help="also rewrite this PNG every refresh")
     sp.add_argument("--view-width", type=int, default=800, help="window width (px)")
-    sp.add_argument("--fast", action="store_true", help="--file: don't pace to real time")
+    sp.add_argument("--deinterfere", action="store_true",
+                    help="notch frame-locked interference stripes out of the view (always on "
+                         "for --restore)")
+    sp.add_argument("--mp4", help="also record the views to this .mp4 (needs ffmpeg)")
+    sp.add_argument("--restore", metavar="CKPT",
+                    help="FoldNet checkpoint (rephos train-fold): show [live | restored]")
+    sp.add_argument("--restore-device", default="auto", help="cpu, cuda or auto")
+    sp.add_argument("--fast", action="store_true",
+                    help="--file: read as fast as the host can (views stay on recording time)")
     sp.add_argument("--loop", action="store_true", help="--file: loop forever")
     sp.set_defaults(fn=cmd_live)
+
+    sp = sub.add_parser("train-fold", help="train the live-view restore model (FoldNet) "
+                                           "on simulated folds")
+    sp.add_argument("--out", default="checkpoints/foldnet.pt")
+    sp.add_argument("--steps", type=int, default=5000)
+    sp.add_argument("--batch", type=int, default=12)
+    sp.add_argument("--patch-h", type=int, default=96)
+    sp.add_argument("--patch-w", type=int, default=192)
+    sp.add_argument("--width", type=int, default=16, help="channels of the first level")
+    sp.add_argument("--lr", type=float, default=1e-3)
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--threads", type=int, default=0, help="CPU threads (0 = torch default)")
+    sp.add_argument("--init", help="fine-tune from this checkpoint instead of starting fresh")
+    sp.set_defaults(fn=cmd_train_fold)
 
     sp = sub.add_parser("hash", help="SHA-256 a file (chain of custody)")
     sp.add_argument("file")

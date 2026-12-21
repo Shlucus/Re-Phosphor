@@ -13,6 +13,7 @@ from rephos.live.folder import (
     LiveFolder,
     active_view,
     cu8_envelope,
+    deinterfere,
     ets_factor,
     find_blanking,
     refine_line_rate,
@@ -41,6 +42,7 @@ class LiveConfig:
     fold_budget: float = 0.35       # auto ets: max CPU share for fold + view (leave room for
                                     # the radio reader, crop and the window)
     crop: bool = True
+    deinterfere: bool = False       # notch frame-locked interference stripes out of the view
     min_snr_db: float = 15.0
     adaptive: bool = True          # long average where still, follow at once where it changes
     smooth_rows: int | None = None  # None: from how many pixels one sample spans
@@ -64,7 +66,9 @@ class LiveConfig:
 
 
 def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = None,
-             log=None) -> LiveFolder | None:
+             log=None, restore=None) -> LiveFolder | None:
+    """restore: optional callable (cropped view, float) -> content map in [0, 1]; each view is
+    then shown as [live | restored] side by side."""
     log = log or (lambda m: print(m, flush=True))
     # a view can't come faster than a chunk (refresh_s 0 = a view per chunk)
     chunk_s = min(cfg.chunk_s, cfg.refresh_s) if cfg.refresh_s > 0 else cfg.chunk_s
@@ -118,14 +122,22 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
 
     # 2) live loop
     crop = CropLock()
-    t_start = time.monotonic()
+    paced = getattr(source, "realtime", False)   # a live radio, or a file replayed in real time
+    # a file read flat out keeps the view on signal time, so every refresh_s of the recording
+    # gets its view however fast the host is (a radio or paced replay runs on the wall clock)
+    signal_t = 0.0
+
+    def clock() -> float:
+        return time.monotonic() if paced else signal_t
+
+    t_start = clock()
+    t_wall = time.monotonic()
     t_next = t_start
     t_crop = t_start
     busy = 0.0
     frames = 0
     refresh = cfg.refresh_s
     load = 0.0                         # recent share of wall time spent working
-    paced = getattr(source, "realtime", False)   # a live radio, or a file replayed in real time
     h_blank = 1 - cfg.width / cfg.h_total
     col_tol = max(1, round(0.02 * folder.cols))
     for b in chunks:
@@ -134,12 +146,15 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
         if gap:
             folder.skip(gap // 2)
         folder.push(cu8_envelope(b))
+        signal_t += len(b) / (2 * cfg.rate_sps)
         for s in sinks:
             if hasattr(s, "poll") and not s.poll():
                 max_seconds = 0.0  # window closed
-        now = time.monotonic()
+        now = clock()
         if now >= t_next - 0.5 * chunk_s:   # chunks arrive on a fixed beat: don't miss one
             img = folder.view(rows)
+            if cfg.deinterfere:
+                img = deinterfere(img)
             if cfg.crop:
                 # the raster only moves on a slip, so the (costly) search runs about once a
                 # second; CropLock still wants a few agreeing looks before it moves the crop
@@ -150,12 +165,22 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
                 img = active_view(img, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
                                   origin=crop.origin)
             g = to_gray8(img)
+            if restore is not None:
+                # the model wants the plain fold (it learnt its own vertical smoothing), with
+                # frame-locked interference taken out on the whole periodic raster
+                raw = deinterfere(folder.view(1))
+                if cfg.crop:
+                    raw = active_view(raw, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
+                                      origin=crop.origin)
+                r = (np.clip(restore(raw), 0.0, 1.0) * 255).astype(np.uint8)
+                g = np.hstack([_stretch(g, r.shape), r])
             alive = all(s.show(g) for s in sinks)
             frames += 1
             elapsed = max(now - t_start, 1e-9)
+            wall = max(time.monotonic() - t_wall, 1e-9)
             sys.stderr.write(f"\r[{elapsed:6.1f}s] line {folder.state.line_rate:.3f} Hz  "
                              f"slips {folder.slips}  dropped {getattr(source, 'dropped_s', 0.0):.1f}s  "
-                             f"cpu {100 * busy / elapsed:4.0f}%  "
+                             f"cpu {100 * busy / wall:4.0f}%  "
                              f"views {frames} ({1 / max(refresh, chunk_s):.0f}/s)   ")
             sys.stderr.flush()
             t_next = max(t_next + refresh, now - 0.5 * chunk_s)
@@ -174,6 +199,16 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
             break
     sys.stderr.write("\n")
     return folder
+
+
+def _stretch(g: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Nearest-neighbour stretch of the live view to the restored picture's (h, w)."""
+    h, w = shape
+    if g.shape == (h, w):
+        return g
+    ys = np.minimum((np.arange(h) * g.shape[0] / h).astype(np.int64), g.shape[0] - 1)
+    xs = np.minimum((np.arange(w) * g.shape[1] / w).astype(np.int64), g.shape[1] - 1)
+    return g[ys][:, xs]
 
 
 def _fold_load(folder: LiveFolder, acq: list, chunk_s: float, rows: int,

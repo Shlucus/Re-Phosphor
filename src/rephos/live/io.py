@@ -232,3 +232,46 @@ class PngSink:
 
     def close(self) -> None:
         pass
+
+
+class Mp4Sink:
+    """Writes every view to an H.264 .mp4 through ffmpeg, one view per 1/fps seconds of
+    video (fps = 1 / the view refresh, so replays play back at the recording's speed)."""
+
+    def __init__(self, path: str | Path, fps: float, scale_w: int | None = None,
+                 scale_h: int | None = None) -> None:
+        self.exe = shutil.which("ffmpeg")
+        if self.exe is None:
+            raise FileNotFoundError("ffmpeg not found (apt install ffmpeg)")
+        self.path = Path(path)
+        self.fps = fps
+        self.scale = (scale_w, scale_h)
+        self.size: tuple[int, int] | None = None
+        self.proc: subprocess.Popen | None = None
+
+    def show(self, frame: np.ndarray) -> bool:
+        h, w = frame.shape
+        if self.proc is None:
+            self.size = (w, h)
+            sw, sh = self.scale
+            # even sizes for yuv420p; nearest keeps the fold's bins honest
+            vf = (f"scale={(sw or w) // 2 * 2}:{(sh or h) // 2 * 2}:flags=neighbor,"
+                  "setsar=1,format=yuv420p")
+            self.proc = subprocess.Popen(
+                [self.exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "gray",
+                 "-video_size", f"{w}x{h}", "-framerate", f"{self.fps:g}", "-i", "-",
+                 "-vf", vf, "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
+                 "-r", "30", str(self.path)], stdin=subprocess.PIPE)
+        if (w, h) != self.size:
+            return True                  # a size change mid-stream (rare): skip the view
+        try:
+            assert self.proc.stdin is not None
+            self.proc.stdin.write(np.ascontiguousarray(frame, np.uint8).tobytes())
+        except BrokenPipeError:
+            return False
+        return True
+
+    def close(self) -> None:
+        if self.proc is not None and self.proc.stdin:
+            self.proc.stdin.close()
+            self.proc.wait()
