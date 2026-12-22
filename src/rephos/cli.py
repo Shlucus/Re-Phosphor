@@ -7,7 +7,9 @@
     rephos make-sample [--out data/samples/tiny.cf32]
     rephos hash     <file>
     rephos colour-screens --resolution 800x600 --out colour_screens   # real colour test set
-    rephos live     --freq 320.2e6 --mode 1920x1080@60   # live view of the target
+    rephos live                                          # find a screen, show it, follow it
+    rephos scan                                          # list the screens within reach
+    rephos live     --freq 320.2e6 --mode 1920x1080@60   # live view on a given frequency
     rephos live     --file rec.cu8 --mode 800x600@60 --fast --restore foldnet.pt --mp4 out.mp4
     rephos train-fold --out checkpoints/foldnet.pt       # train the live-view restore model
 """
@@ -205,11 +207,95 @@ def cmd_hash(args) -> int:
     return 0
 
 
+def _finder(args):
+    from rephos.live.mode import lookup
+    from rephos.live.radio import Recordings, open_radio
+    from rephos.live.scan import Finder
+
+    if args.recordings:
+        files = dict(_at_freq(p) for p in args.recordings)
+        radio = Recordings(args.rate or 2.5e6, files, realtime=not args.fast)
+    else:
+        radio = open_radio(args.radio, args.rate, device=args.device, ppm=args.ppm)
+    return Finder(radio, {args.mode: lookup(args.mode)} if args.mode else None, gain_db=args.gain,
+                  low_hz=args.low, high_hz=args.high)
+
+
+def _at_freq(text: str) -> tuple[float, str]:
+    freq, _, path = text.partition("=")
+    if not path:
+        raise ValueError(f"--recordings expects FREQ_HZ=FILE.cu8, got {text!r}")
+    return float(freq), path
+
+
+def cmd_scan(args) -> int:
+    from rephos.live.auto import describe, previews
+
+    print(LEGAL_NOTICE)
+    finder = _finder(args)
+    try:
+        finder.log = lambda m: (sys.stderr.write(f"\r{m:70s}"), sys.stderr.flush())
+        screens = finder.sweep(everything=args.all)
+        for s in screens:
+            finder.survey(s)
+        sys.stderr.write("\n")
+        for i, s in enumerate(screens, 1):
+            print(f"{i}  {describe(s)}")
+        if not screens:
+            print("no screen found")
+        if args.pictures and screens:
+            from PIL import Image
+
+            out = Path(args.pictures)
+            out.mkdir(parents=True, exist_ok=True)
+            for i, (s, g) in enumerate(zip(screens, previews(finder, screens), strict=True), 1):
+                size = (640, round(640 * s.timing.height / s.timing.width))
+                Image.fromarray(g).resize(size, Image.BOX).save(out / f"screen_{i}.png")
+            print(f"pictures in {out}")
+    finally:
+        finder.radio.close()
+    return 0
+
+
+def _live_auto(args) -> int:
+    from rephos.live import LiveConfig
+    from rephos.live.auto import run_auto
+    from rephos.live.io import FfplaySink, Mp4Sink, PngSink, TkSink
+
+    print(LEGAL_NOTICE)
+    finder = _finder(args)
+    sinks = []
+    try:
+        vw, vh = args.view_width, round(args.view_width * 9 / 16)
+        if not args.no_window:
+            sinks.append(TkSink(vw, vh) if args.viewer == "tk" else FfplaySink(vw, vh))
+        if args.png:
+            sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
+        if args.mp4:
+            sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
+        base = LiveConfig(refresh_s=args.every, crop=not args.no_crop)
+        run_auto(finder, sinks, base, max_s=args.max_memory or 30.0, max_seconds=args.seconds,
+                 pick=args.screen, everything=args.all)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        finder.radio.close()
+        for s in sinks:
+            s.close()
+    return 0
+
+
 def cmd_live(args) -> int:
     from rephos.live import LiveConfig, run_clear, run_live
     from rephos.live.io import FfplaySink, FileSource, Mp4Sink, PngSink, RtlSdrSource, TkSink
     from rephos.live.mode import lookup
 
+    if args.freq is None and not args.file:
+        if args.restore or args.envelope:
+            raise ValueError("--restore and --envelope need --freq (Hz) and --mode")
+        return _live_auto(args)
+    args.rate = args.rate or 2.5e6
+    args.gain = 40.0 if args.gain is None else args.gain
     # the target's timing: a named mode, with any explicit value overriding it
     base = lookup(args.mode) if args.mode else None
     t = {k: getattr(args, k) if getattr(args, k) is not None else
@@ -235,8 +321,6 @@ def cmd_live(args) -> int:
     if args.file:
         source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
     else:
-        if args.freq is None:
-            raise ValueError("give --freq (Hz) for a live radio, or --file to replay a .cu8")
         source = RtlSdrSource(args.freq, args.rate, args.gain, device=args.device, ppm=args.ppm)
     # square screen pixels: the window keeps the screen's (or the whole raster's) shape
     vh = round(args.view_width * (cfg.height / cfg.width if cfg.crop else cfg.v_total / cfg.h_total))
@@ -391,17 +475,40 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--device", default="auto")
     sp.set_defaults(fn=cmd_eval_hint)
 
-    sp = sub.add_parser("live", help="live view: lock to the line rate, show a rolling average")
-    sp.add_argument("--freq", type=float, help="tune frequency in Hz (rtl_sdr), e.g. 320.2e6. "
-                                               "With --file: what the recording was tuned to")
+    def with_radio(sp):
+        sp.add_argument("--radio", default="auto",
+                        help="auto, rtl, rtl_tcp://HOST:PORT, hackrf or soapy:driver=...")
+        sp.add_argument("--recordings", nargs="+", metavar="FREQ_HZ=FILE.cu8",
+                        help="recordings at several frequencies in place of a radio")
+        sp.add_argument("--rate", type=float,
+                        help="sample rate (S/s); default 2.5e6, HackRF 4e6")
+        sp.add_argument("--gain", type=float,
+                        help="gain in dB; default: as high as the signal lets it, 40 with --freq")
+        sp.add_argument("--low", type=float, default=100e6, help="search from here (Hz)")
+        sp.add_argument("--high", type=float, default=1000e6, help="search up to here (Hz)")
+        sp.add_argument("--all", action="store_true",
+                        help="search the rarer video modes too, even when a common one is found")
+        sp.add_argument("--device", type=int, default=0, help="RTL-SDR device index")
+        sp.add_argument("--ppm", type=int, default=0)
+
+    sp = sub.add_parser("scan", help="list the screens that leak within reach")
+    with_radio(sp)
+    sp.add_argument("--mode", help="only look for this video mode, e.g. 1920x1080@60")
+    sp.add_argument("--pictures", metavar="DIR", help="save a small picture of each screen here")
+    sp.add_argument("--fast", action="store_true", help="--recordings: as fast as the host can")
+    sp.set_defaults(fn=cmd_scan)
+
+    sp = sub.add_parser("live", help="live view. With nothing else: finds the screen, its mode and "
+                                     "the best frequency by itself, and follows it")
+    with_radio(sp)
+    sp.add_argument("--screen", type=int, metavar="N",
+                    help="which screen of the list to show (default: ask, or the strongest)")
+    sp.add_argument("--freq", type=float, help="stay on this frequency (Hz), e.g. 320.2e6; needs "
+                                               "--mode. With --file: what it was tuned to")
     sp.add_argument("--file", help="replay a .cu8 recording instead of the radio")
     sp.add_argument("--envelope", action="store_true",
                     help="average the strength of the signal instead of the waves in step: needs "
                          "a strong leak, always used with --restore")
-    sp.add_argument("--rate", type=float, default=2.5e6, help="sample rate (S/s)")
-    sp.add_argument("--gain", type=float, default=40.0)
-    sp.add_argument("--device", type=int, default=0, help="rtl_sdr device index")
-    sp.add_argument("--ppm", type=int, default=0)
     sp.add_argument("--mode", help="target video mode, e.g. 1920x1080@60 or 800x600@60 "
                                    "(VESA/CEA timings); the flags below override it")
     sp.add_argument("--width", type=int)
@@ -492,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.fn(args)
-    except (FileNotFoundError, NotImplementedError, ValueError) as e:
+    except (FileNotFoundError, NotImplementedError, ValueError, ConnectionError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 

@@ -218,8 +218,8 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
 def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float = 30.0,
               max_seconds: float | None = None, log=None, stop=None) -> ClearFolder | None:
     """The live view for close and far, still and moving: see rephos.live.clear. It needs to know
-    where the radio is tuned. stop: optional callable (folder) -> bool, asked after every view; the
-    source is left open, so another run can carry on with it."""
+    where the radio is tuned. stop: optional callable (folder) -> bool, asked after every
+    chunk, picture or not; the source is left open, so another run can carry on with it."""
     log = log or (lambda m: print(m, flush=True))
     finder = CarrierFinder(cfg.rate_sps, freq_hz, cfg.pixel_clock_hz, cfg.h_total, cfg.v_total)
     chunk_s = min(cfg.chunk_s, cfg.refresh_s) if cfg.refresh_s > 0 else cfg.chunk_s
@@ -286,8 +286,6 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             alive = all([s.show(g) for s in sinks]) and alive
             frames += 1
             due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
-            if stop is not None and stop(folder):
-                break
         busy += time.monotonic() - t0
         sys.stderr.write(f"\r[{signal_t:6.1f}s] {'locked   ' if folder.locked else 'searching'}  "
                          f"sure {100 * folder.quality:3.0f}%  averaging {folder.seconds:4.1f} s  "
@@ -296,6 +294,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                          f"views {frames}   ")
         sys.stderr.flush()
         if not alive or (max_seconds is not None and signal_t >= max_seconds):
+            break
+        if stop is not None and stop(folder):
             break
     sys.stderr.write("\n")
     return folder

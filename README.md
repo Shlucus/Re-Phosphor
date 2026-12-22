@@ -46,6 +46,32 @@ rephos run -c configs/poc_rtlsdr_480p.yaml --set capture.backend=file_replay \
 cat runs/poc_rtlsdr_480p/01_raster/sync_meta.json   # measured refresh rate, carrier offset, lock
 ```
 
+## Live view
+
+```bash
+rephos live                    # find the screens in reach, pick one, show it and follow it
+rephos scan --pictures found/  # just list them, with a small picture of each
+```
+
+Nothing has to be typed in. The finder knows about 180 video modes. It listens near the multiples of
+their pixel clocks for the steady tone every HDMI link leaks, which is much easier to hear than the
+picture. Screens of the same kind are told apart by the few ppm their clocks differ. The chosen one
+is then shown at the frequency where its picture (not just its tone) stands out most, with as much
+gain as the radio takes. When the antenna moves and the signal fades, frequency and gain are picked
+again for the same screen. With several screens, type a number and Enter to change.
+
+| Radio | `--radio` | Needs |
+|---|---|---|
+| RTL-SDR | `rtl` | `rtl_tcp` (package `rtl-sdr`) |
+| RTL-SDR on another machine | `rtl_tcp://HOST:PORT` | a tunnel: `rtl_tcp` has no password |
+| HackRF (not tried on the device yet) | `hackrf` | `hackrf_transfer` |
+| Airspy, SDRplay, LimeSDR, USRP, ... (not tried yet) | `soapy:driver=...` | SoapySDR's Python module |
+
+`--mode 1920x1080@60` looks for one mode only, which is faster. `--low` and `--high` set the search
+range. `--freq 320.2e6 --mode 800x600@60` skips the search. Modes faster than 340 MHz (4K at 60 Hz)
+are scrambled on the cable and can't be shown. If two screens share one clock, as two outputs of one
+graphics card may, they can't be told apart.
+
 ## Restore with the pretrained Deep-TEMPEST model
 
 ```bash

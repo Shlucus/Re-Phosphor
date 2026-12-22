@@ -1,0 +1,259 @@
+"""rephos live / scan with nothing typed in: a simulated room of leaking screens."""
+
+from __future__ import annotations
+
+import socket
+import threading
+
+import numpy as np
+import pytest
+
+from rephos.live import auto
+from rephos.live.mode import cvt_reduced, known_timings, lookup
+from rephos.live.radio import HackRfRadio, Radio, Recordings, RtlTcpRadio, open_radio
+from rephos.live.scan import Finder, multiples, plan, reach
+
+FS = 2.5e6
+T = known_timings()
+
+
+def picture(w: int, h: int, seed: int) -> np.ndarray:
+    rng, s = np.random.default_rng(seed), np.full((h, w), 0.15, np.float32)
+    for _ in range(14):
+        y, x = rng.integers(0, h * 3 // 4), rng.integers(0, w * 3 // 4)
+        s[y:y + rng.integers(h // 20, h // 4), x:x + rng.integers(w // 12, w // 3)] = rng.random()
+    return s
+
+
+class Room(Radio):
+    """screens: [(mode, clock error in ppm, {multiple: (strength, contrast)})], noise has power 1.
+    comb: a row of tones from something that is not a screen."""
+
+    realtime = False
+
+    def __init__(self, screens, comb_hz: float = 0.0, high_hz: float = 500e6) -> None:
+        super().__init__(FS)
+        self.high_hz, self.comb = high_hz, comb_hz
+        self.rng, self.t = np.random.default_rng(0), 0
+        self.screens = [(T[m], T[m].pixel_clock_hz * (1 + ppm * 1e-6), at,
+                         picture(T[m].width, T[m].height, i)) for i, (m, ppm, at) in enumerate(screens)]
+        self.tuned: list[float] = []
+
+    def tune(self, freq_hz: float, gain_db: float) -> None:
+        self.freq_hz, self.gain_db = float(freq_hz), float(gain_db)
+        self.tuned.append(self.freq_hz)
+
+    def chunks(self, nbytes: int):
+        n = nbytes // 2
+        while True:
+            t = (np.arange(n) + self.t) / FS
+            self.t += n
+            x = (self.rng.standard_normal(n) + 1j * self.rng.standard_normal(n)) / np.sqrt(2)
+            for m, clock, at, img in self.screens:
+                h = max(1, round(self.freq_hz / clock))
+                if abs(h * clock - self.freq_hz) > FS / 2 or h not in at:
+                    continue
+                a, c = at[h]
+                y, col = np.divmod(((t * clock + 12345.6) % (m.h_total * m.v_total)).astype(int),
+                                   m.h_total)
+                amp = np.full(n, a * (-0.25 + 0.4j))
+                on = (col < m.width) & (y < m.height)
+                amp[on] = a * (0.6 + 0.1j) + a * c * (img[y[on], col[on]] - 0.4) * (1 - 0.4j)
+                x += amp * np.exp(2j * np.pi * (((h * clock - self.freq_hz) * t) % 1))
+            if self.comb:
+                k = round(self.freq_hz / self.comb)
+                u = np.sin(np.pi * ((t * self.comb) % 1)) + 1e-9
+                x += 0.06 * np.sin(np.pi * 75 * ((t * self.comb) % 1)) / u \
+                    * np.exp(2j * np.pi * (((k * self.comb - self.freq_hz) * t) % 1))
+            v = np.empty(2 * n, np.float32)
+            v[0::2], v[1::2] = x.real, x.imag
+            yield np.clip(np.round(v * 14 + 127.5), 0, 255).astype(np.uint8).tobytes()
+
+
+SOME = {n: T[n] for n in ("800x600@60", "1280x720@60", "1920x1080@60", "1920x1080@50", "1920x1080@30",
+                          "3840x2160@30", "1280x960@60", "1600x900@60", "1024x768@60",
+                          "1920x1080@59.94")}
+
+
+def test_reduced_blanking_matches_the_standard() -> None:
+    t = cvt_reduced(1920, 1080, 60)
+    assert (t.h_total, t.v_total, round(t.pixel_clock_hz / 1e4)) == (2080, 1111, 13850)
+    t = cvt_reduced(2560, 1440, 60)
+    assert (t.h_total, t.v_total, round(t.pixel_clock_hz / 1e4)) == (2720, 1481, 24150)
+
+
+def test_plan_shows_every_mode_and_skips_every_tenth() -> None:
+    hops = plan(T, FS, 100e6, 1000e6, each=2)
+    seen: dict[str, set[int]] = {}
+    for hop in hops:
+        for name, h in hop.targets:
+            assert abs(h * T[name].pixel_clock_hz - hop.freq_hz) < reach(T[name], FS)
+            seen.setdefault(name, set()).add(h)
+    for name, t in T.items():
+        assert len(seen[name]) >= min(2, len(multiples(t, 100e6, 1000e6)))
+    assert 400e6 not in [h * 40e6 for h in multiples(lookup("800x600@60"), 100e6, 1000e6)]
+
+
+def test_nothing_there_gives_nothing() -> None:
+    assert Finder(Room([], comb_hz=32990.742), SOME).sweep() == []
+
+
+def test_two_screens_of_the_same_kind_are_told_apart_and_measured() -> None:
+    room = Room([("1920x1080@60", 17.0, {1: (0.4, 0.1), 2: (0.3, 1.0), 3: (0.3, 0.2)}),
+                 ("1920x1080@60", 12.4, {1: (0.12, 1.0), 2: (0.12, 0.2), 3: (0.12, 0.2)})])
+    finder = Finder(room, SOME)
+    found = finder.sweep()
+    assert [s.name for s in found] == ["1920x1080@60"] * 2
+    assert sorted(round(s.ppm) for s in found) == [12, 17]
+    for s in found:
+        ppm = s.ppm
+        assert finder.survey(s)
+        assert abs(s.ppm - ppm) < 0.3
+        # the multiple with the most picture, not the one with the strongest tone
+        assert s.best.harmonic == (2 if round(ppm) == 17 else 1)
+
+
+@pytest.mark.parametrize("mode", ["1920x1080@30", "3840x2160@30", "1280x960@60"])
+def test_modes_that_share_tones(mode: str) -> None:
+    room = Room([(mode, -20.0, {h: (0.2, 1.0) for h in range(1, 8)})])
+    finder = Finder(room, SOME)
+    found = finder.sweep()
+    assert len(found) == 1
+    finder.survey(found[0])
+    assert found[0].name == mode
+    assert abs(found[0].ppm + 20) < 0.3
+
+
+class Window:
+    def __init__(self) -> None:
+        self.frames = 0
+
+    def show(self, g: np.ndarray) -> bool:
+        self.frames += 1
+        return True
+
+
+def test_live_picks_again_when_the_signal_fades(monkeypatch) -> None:
+    at = {3: (0.2, 1.0), 4: (0.12, 1.0)}
+    room = Room([("800x600@60", -12.0, at)], high_hz=250e6)
+    now = [0.0]
+    monkeypatch.setattr(auto.time, "monotonic", lambda: room.t / FS)
+    window, said = Window(), []
+    finder = Finder(room, {"800x600@60": T["800x600@60"]})
+
+    real = auto.run_clear
+
+    def run(cfg, radio, sinks, freq_hz, **kw):
+        now[0] += 1
+        if now[0] == 1:                  # the antenna moves some seconds into the first picture
+            start, stop = room.t, kw["stop"]
+
+            def moved(folder) -> bool:
+                if room.t - start > 7 * FS:
+                    at[3], at[4] = (0.01, 1.0), (0.2, 1.0)
+                return stop(folder)
+            kw["stop"] = moved
+        else:
+            kw["max_seconds"] = 3.0
+        return real(cfg, radio, sinks, freq_hz, **kw)
+
+    monkeypatch.setattr(auto, "run_clear", run)
+    auto.run_auto(finder, [window], max_seconds=60, log=said.append)
+    shown = [m for m in said if m.startswith("showing")]
+    assert len(shown) == 2 and "120.2" in shown[0] and "160.2" in shown[1]
+    assert any("faded" in m for m in said)
+    assert window.frames > 10
+
+
+# ---- radios
+
+
+def rtl_tcp(rate: float, seen: list) -> int:
+    """A stand-in rtl_tcp: every byte pair says which command came last."""
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def serve() -> None:
+        c, _ = server.accept()
+        c.sendall(b"RTL0" + bytes(8))
+        c.setblocking(False)
+        level, got = 1, b""
+        while True:
+            try:
+                got += c.recv(4096)
+            except BlockingIOError:
+                pass
+            except OSError:
+                return
+            while len(got) >= 5:
+                code, value = got[0], int.from_bytes(got[1:5], "big")
+                got = got[5:]
+                seen.append((code, value))
+                if code == 1:
+                    level = value // 1_000_000
+            c.setblocking(True)
+            try:
+                c.sendall(bytes([level]) * 5000)
+            except OSError:
+                return
+            c.setblocking(False)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1]
+
+
+def test_rtl_tcp_gives_only_samples_from_after_the_change() -> None:
+    seen: list = []
+    radio = RtlTcpRadio(1e6, address=f"127.0.0.1:{rtl_tcp(1e6, seen)}")
+    # the stand-in is not paced and the system buffers a lot of it: skip well past that
+    radio.settle_s = 8.0
+    try:
+        radio.tune(100e6, 40.0)
+        assert set(radio.read(0.2)) == {100}
+        radio.tune(120e6, 20.5)
+        assert set(radio.read(0.2)) == {120}
+        assert (4, 205) in seen and (2, 1_000_000) in seen
+    finally:
+        radio.close()
+
+
+def test_a_slow_reader_is_told_what_it_missed() -> None:
+    radio = Radio(1e6, backlog_s=0.2)
+    count, full, room = [0], threading.Event(), threading.Event()
+
+    def read(n: int) -> bytes:
+        count[0] += 1
+        if count[0] == 11:               # ten came while nobody listened, into room for four
+            full.set()
+            room.wait(5)
+        return bytes([min(count[0], 255)]) * n
+
+    threading.Thread(target=radio._pump, args=(read, 0), daemon=True).start()
+    assert full.wait(5)
+    chunks = radio.chunks(radio.block)
+    assert [set(next(chunks)) for _ in range(4)] == [{1}, {2}, {3}, {4}]
+    assert radio.last_gap_bytes == 0
+    room.set()
+    assert set(next(chunks)) == {11}
+    assert radio.last_gap_bytes == 6 * radio.block
+    radio.close()
+
+
+def test_recordings_stand_in_for_a_radio(tmp_path) -> None:
+    f = tmp_path / "a.cu8"
+    f.write_bytes(bytes(range(100)) * 1000)
+    radio = Recordings(1e6, {200e6: f})
+    radio.tune(200.1e6, 0)
+    assert radio.freq_hz == 200e6 and radio.read(0.01)[:3] == b"\x00\x01\x02"
+    radio.tune(300e6, 0)
+    assert len(radio.read(0.01)) == 20000
+
+
+def test_hackrf_gain_goes_to_the_first_stage_first() -> None:
+    assert HackRfRadio.gains(0) == (0, 0)
+    first, last = HackRfRadio.gains(60)
+    assert first == 32 and last == 28
+
+
+def test_unknown_radio_is_named() -> None:
+    with pytest.raises(ValueError, match="unknown radio"):
+        open_radio("toaster")
