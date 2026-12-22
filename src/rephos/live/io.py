@@ -114,7 +114,8 @@ class FileSource:
 class TkSink:
     """Window via Tk (ships with Python). Call poll() often so the window stays responsive."""
 
-    def __init__(self, scale_w: int, scale_h: int, title: str = "rephos live") -> None:
+    def __init__(self, scale_w: int, scale_h: int, title: str = "rephos live",
+                 sidebar: bool = False) -> None:
         import tkinter as tk
 
         self._tk = tk
@@ -122,12 +123,21 @@ class TkSink:
         self.root.title(title)
         self.root.configure(background="black")
         self.size = (scale_w, scale_h)
-        self.label = tk.Label(self.root, background="black")
-        self.label.pack()
+        self.sidebar = None
+        if sidebar:
+            from rephos.live.sidebar import Sidebar
+
+            self.sidebar = Sidebar(tk, self.root, self.save)
+        self.label = tk.Label(self.root, background="black", borderwidth=0)
+        self.label.pack(side="left", expand=True)
         self.alive = True
         self.root.protocol("WM_DELETE_WINDOW", self._closed)
         self.root.bind("<Escape>", lambda _e: self._closed())
-        self._photo = None
+        self._photo = self._picture = None
+        if sidebar:
+            # a black picture, so the window doesn't jump when the first real one comes
+            self.show(np.zeros((1, 1), np.uint8))
+            self._picture = None
         self.poll()
 
     def _closed(self) -> None:
@@ -148,9 +158,21 @@ class TkSink:
 
         im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
         im = im.resize(self.size, Image.BOX)   # BOX: shrinking 1080 lines keeps them all
+        self._picture = im
         self._photo = ImageTk.PhotoImage(im)
         self.label.configure(image=self._photo)
         return self.poll()
+
+    def save(self) -> str:
+        """The picture on show as a .png in the current folder; returns what to tell the user."""
+        if self._picture is None:
+            return "no picture yet"
+        path = Path(time.strftime("rephos_%Y%m%d_%H%M%S.png"))
+        try:
+            self._picture.save(path)
+        except OSError as e:
+            return f"not saved: {e.strerror}"
+        return f"saved {path}"
 
     def close(self) -> None:
         try:

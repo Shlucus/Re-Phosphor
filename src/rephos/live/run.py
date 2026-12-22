@@ -24,6 +24,7 @@ from rephos.live.folder import (
     search_line_rate,
     to_gray8,
 )
+from rephos.live.sidebar import BINS, PIECES, Status
 from rephos.live.still import CarrierFinder, Notch, find_steady_blanking
 
 
@@ -224,6 +225,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     finder = CarrierFinder(cfg.rate_sps, freq_hz, cfg.pixel_clock_hz, cfg.h_total, cfg.v_total)
     chunk_s = min(cfg.chunk_s, cfg.refresh_s) if cfg.refresh_s > 0 else cfg.chunk_s
     chunks = source.chunks(2 * int(round(cfg.rate_sps * chunk_s)))
+    sidebar = sidebar_of(sinks)
+    newest = np.zeros(0, np.complex64)      # samples for the sidebar's live graph
     block, heard = [], []
     need = max(1, round(1.0 / chunk_s))
     tone = score = 0.0
@@ -231,6 +234,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         if getattr(source, "last_gap_bytes", 0):
             block, heard = [], []     # a look at the spectrum needs unbroken samples
         block.append(cu8_to_complex(b))
+        if not all([not hasattr(s, "poll") or s.poll() for s in sinks]):
+            return None                   # window closed
         if len(block) >= need:
             heard += block
             finder.push(np.concatenate(block))
@@ -261,11 +266,15 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
 
     def ridden():
         """Everything up to the picture: read, decode, take out other devices, follow the tone."""
+        nonlocal newest
         for b in chunks:
             gap = getattr(source, "last_gap_bytes", 0)
             if gap:
                 folder.skip(gap // 2)
-            yield folder.ride(notch.clean(cu8_to_complex(b))), (len(b) + gap) / (2 * cfg.rate_sps)
+            x = cu8_to_complex(b)
+            if sidebar is not None:
+                newest = x[:PIECES * BINS].copy()
+            yield folder.ride(notch.clean(x)), (len(b) + gap) / (2 * cfg.rate_sps)
 
     for pieces, took in _ahead(ridden(), lambda: folder.locked):
         t0 = time.monotonic()
@@ -283,6 +292,9 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                 img = active_view(img, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
                                   origin=crop.origin or found)
             g = to_gray8(np.abs(img))
+            if sidebar is not None:
+                sidebar.status(Status(folder.locked, folder.quality, folder.seconds,
+                                      getattr(source, "dropped_s", 0.0), cfg.rate_sps, tone, newest))
             alive = all([s.show(g) for s in sinks]) and alive
             frames += 1
             due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
@@ -299,6 +311,11 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             break
     sys.stderr.write("\n")
     return folder
+
+
+def sidebar_of(sinks: list):
+    """The sidebar of the first window that has one."""
+    return next((s.sidebar for s in sinks if getattr(s, "sidebar", None) is not None), None)
 
 
 def _ahead(items, ready, depth: int = 2):

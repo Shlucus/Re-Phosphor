@@ -1,0 +1,185 @@
+"""The strip beside the live picture: what it shows, and that the radio does what it asks for."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from test_scan import FS, Room, T
+
+from rephos.live.auto import run_auto, run_fixed
+from rephos.live.run import LiveConfig
+from rephos.live.scan import Finder
+from rephos.live.sidebar import (
+    BINS,
+    PIECES,
+    Mark,
+    Request,
+    Status,
+    Tuning,
+    beside,
+    spectrum,
+    step_average,
+)
+
+ROOM = {3: (0.2, 0.3), 4: (0.12, 1.0), 6: (0.2, 0.1)}
+ONE = {"800x600@60": T["800x600@60"]}
+
+
+class Strip:
+    """Stands in for the window's sidebar: asks for the next wish after a few pictures."""
+
+    def __init__(self, wishes: list[Request], pictures: int = 3) -> None:
+        self.wishes, self.pictures = wishes, pictures
+        self.told: list[Tuning] = []
+        self.seen: list[Status] = []
+        self.count, self.done = 0, False
+
+    def tuned(self, t: Tuning) -> None:
+        self.told.append(t)
+        self.count = 0
+
+    def status(self, s: Status) -> None:
+        self.seen.append(s)
+        self.count += 1
+
+    def looking(self, text: str, freq_hz: float) -> None:
+        pass
+
+    def take(self) -> Request | None:
+        if self.count < self.pictures:
+            return None
+        self.count = 0
+        if self.wishes:
+            return self.wishes.pop(0)
+        self.done = True
+        return None
+
+
+class Window:
+    def __init__(self, strip: Strip) -> None:
+        self.sidebar = strip
+
+    def poll(self) -> bool:
+        return not self.sidebar.done
+
+    def show(self, g: np.ndarray) -> bool:
+        return self.poll()
+
+
+def test_live_graph_shows_a_tone_where_it_is() -> None:
+    t = np.arange(BINS * PIECES) / FS
+    level = spectrum(np.exp(2j * np.pi * 0.3e6 * t).astype(np.complex64))
+    assert abs(level.argmax() - (0.3e6 / FS + 0.5) * BINS) <= 1
+    assert spectrum(np.zeros(0, np.complex64)).shape == (BINS,)
+
+
+def test_steps_stay_inside_what_there_is() -> None:
+    assert (step_average(30, True), step_average(30, False)) == (60, 20)
+    assert (step_average(120, True), step_average(1, False), step_average(7, True)) == (120, 1, 10)
+    marks = [Mark(h, h * 40e6) for h in (3, 9, 11)]
+    assert (beside(marks, 9, True).harmonic, beside(marks, 9, False).harmonic) == (11, 3)
+    assert beside(marks, 11, True) is None
+
+
+def test_the_radio_follows_the_sidebar() -> None:
+    room = Room([("800x600@60", -12.0, ROOM)], high_hz=290e6)
+    strip = Strip([Request("measure"), Request("harmonic", 3), Request("average", 5.0),
+                   Request("gain", 20.0), Request("automatic")])
+    run_auto(Finder(room, ONE), [Window(strip)], LiveConfig())
+    assert not strip.wishes
+    first, all_heard, band, average, gain, back = strip.told
+    assert (first.harmonic, first.automatic) == (4, True)
+    heard = {m.harmonic: m.signal for m in all_heard.marks}
+    assert set(heard) == {3, 4, 5, 6, 7}
+    assert all(heard[h] > 0 for h in ROOM) and heard[5] == heard[7] == 0
+    assert (band.harmonic, band.automatic) == (3, False)
+    assert abs(band.freq_hz - 120e6) < 0.5e6
+    assert (average.longest_s, average.harmonic) == (5.0, 3)
+    assert (gain.gain_db, gain.harmonic, gain.longest_s, gain.automatic) == (20.0, 3, 5.0, False)
+    assert (back.harmonic, back.automatic, back.longest_s) == (4, True, 5.0)
+    assert all(len(s.samples) == BINS * PIECES for s in strip.seen)
+
+
+def test_a_band_never_heard_can_be_tried() -> None:
+    room = Room([("800x600@60", -12.0, ROOM)], high_hz=290e6)
+    strip = Strip([Request("harmonic", 7), Request("harmonic", 4)])
+    run_auto(Finder(room, ONE), [Window(strip)], LiveConfig())
+    assert [t.harmonic for t in strip.told] == [4, 7, 4]
+
+
+def test_a_given_frequency_can_be_left_too() -> None:
+    opened = []
+
+    def open_source(freq_hz: float, gain_db: float) -> Room:
+        opened.append((round(freq_hz / 1e6, 1), gain_db))
+        room = Room([("800x600@60", 0.0, ROOM)])
+        room.tune(freq_hz, gain_db)
+        return room
+
+    t, strip = T["800x600@60"], Strip([Request("harmonic", 4), Request("gain", 30.0)])
+    run_fixed(LiveConfig(pixel_clock_hz=t.pixel_clock_hz), open_source, [Window(strip)], 120.2e6, 40.0)
+    assert opened == [(120.2, 40.0), (160.2, 40.0), (160.2, 30.0)]
+    assert strip.told[0].automatic is None
+
+
+@pytest.fixture
+def window():
+    tk = pytest.importorskip("tkinter")
+    pytest.importorskip("PIL.ImageTk")
+    from rephos.live.io import TkSink
+
+    try:
+        w = TkSink(400, 300, sidebar=True)
+    except tk.TclError as e:
+        pytest.skip(f"no display: {e}")
+    yield w
+    w.close()
+
+
+def tuning(**kw) -> Tuning:
+    marks = [Mark(3, 120e6, 30.0, 0.5), Mark(4, 160e6, 0.0), Mark(6, 240e6)]
+    return Tuning(**{"freq_hz": 120.2e6, "harmonic": 3, "gain_db": 40.0, "marks": marks,
+                     "automatic": True, "screens": ["a", "b"], **kw})
+
+
+def test_clicks_become_wishes(window) -> None:
+    bar = window.sidebar
+    bar.tuned(tuning())
+    window.poll()
+    bar._click(bar._y(240e6))
+    assert bar.take() == Request("harmonic", 6)
+    assert bar.take() is None
+    bar._click(bar._y(120e6))                        # already there
+    bar._click(bar._y(700e6))                        # nothing near
+    assert bar.take() is None
+    for name, up, wish in (("Gain", True, Request("gain", 44.0)),
+                           ("Average", False, Request("average", 20)),
+                           ("Screen", False, Request("screen", 1)),
+                           ("Band", True, Request("harmonic", 4))):
+        bar.step(name, up)
+        assert bar.take() == wish
+
+
+def test_a_recording_only_has_its_averaging(window) -> None:
+    bar = window.sidebar
+    bar.tuned(tuning(gain_db=None, automatic=None, screens=["a"]))
+    for name in ("Gain", "Band", "Screen"):
+        bar.step(name, True)
+    for what in ("automatic", "search", "measure"):
+        bar.ask(what)
+    assert bar.take() is None
+    bar.step("Average", True)
+    assert bar.take() == Request("average", 60)
+
+
+def test_window_shows_and_saves(window, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert window.save() == "no picture yet"
+    window.sidebar.tuned(tuning())
+    x = np.random.default_rng(0).standard_normal((PIECES * BINS, 2)).astype(np.float32)
+    window.sidebar.status(Status(True, 0.9, 3.0, 0.0, FS, -0.2e6, x.view(np.complex64).ravel()))
+    assert window.show(np.zeros((600, 50), np.uint8))
+    assert window.save().startswith("saved") and len(list(tmp_path.glob("rephos_*.png"))) == 1
+    window.sidebar.toggle()
+    window.sidebar.toggle()
+    assert window.poll()

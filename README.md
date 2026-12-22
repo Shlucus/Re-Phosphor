@@ -60,6 +60,23 @@ is then shown at the frequency where its picture (not just its tone) stands out 
 gain as the radio takes. When the antenna moves and the signal fades, frequency and gain are picked
 again for the same screen. With several screens, type a number and Enter to change.
 
+The strip beside the picture shows what the radio hears. On top is the band it is tuned to, live,
+with the tone the picture is locked on in green. Below is every multiple of the screen's pixel clock:
+the longer the bar, the stronger its signal when it was last measured, and light bars gave a clear
+picture. A strong signal alone does not make one. Click a bar to go there.
+
+| Control | Keys | |
+|---|---|---|
+| Band | Up, Down | next multiple of the pixel clock |
+| Gain | `+`, `-` | of the radio |
+| Average | `[`, `]` | longest averaging: longer is cleaner, shorter follows faint changes sooner |
+| Automatic | `a` | back to picking band and gain by itself, after you set one by hand |
+| Measure all | | listen at every multiple once, which takes some seconds |
+| Find screens, Save picture | | search again; a `.png` in the current folder |
+
+Tab hides the strip, `--no-sidebar` leaves it out. With `--freq` there is no search, so only the band
+in use is measured, and a recording (`--file`) can only change its averaging.
+
 | Radio | `--radio` | Needs |
 |---|---|---|
 | RTL-SDR | `rtl` | `rtl_tcp` (package `rtl-sdr`) |

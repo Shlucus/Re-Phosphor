@@ -394,6 +394,12 @@ class Finder:
                       / screen.timing.pixel_clock_hz - 1) * 1e6
         return True
 
+    def hear_all(self, screen: Screen) -> None:
+        """Listens at the multiples survey() had no need for."""
+        for h in multiples(screen.timing, self.low, self.high):
+            if h not in screen.sightings:
+                self._hear(h, screen, screen.sightings)
+
     def _hear(self, h: int, screen: Screen, into: dict[int, Sighting]) -> None:
         fs, f = self.radio.rate_sps, h * screen.pixel_clock_hz
         self.log(f"measuring {screen.name} near {f / 1e6:.0f} MHz")

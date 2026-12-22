@@ -7,16 +7,20 @@ same screen, recognised by its clock."""
 
 from __future__ import annotations
 
+import math
 import queue
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 
 import numpy as np
 
-from rephos.live.run import LiveConfig, run_clear
-from rephos.live.scan import Finder, Screen
+from rephos.live.mode import Timing
+from rephos.live.run import LiveConfig, run_clear, sidebar_of
+from rephos.live.scan import BESIDE, CLEAR, Finder, Screen, Sighting, multiples
+from rephos.live.sidebar import Mark, Request, Tuning
 
 
 def describe(s: Screen) -> str:
@@ -36,6 +40,7 @@ class Watch:
 
     FADE = 0.4          # of its usual strength
     PATIENCE_S = 4.0    # noise bursts pass by themselves
+    FADED = "the signal faded"
     LOCK_S = 20.0       # long enough for a lock on anything that can be shown
 
     def __init__(self, clock=time.monotonic) -> None:
@@ -67,7 +72,7 @@ class Watch:
         if self.faint_since is None:
             self.faint_since = now
         if now - self.faint_since > self.PATIENCE_S and now - self.began > self.hold:
-            return "the signal faded"
+            return self.FADED
         return ""
 
     def picked(self, better: bool) -> None:
@@ -126,12 +131,68 @@ def fit(sinks: list, s: Screen) -> None:
             sink.size = (sink.size[0], round(sink.size[0] * shape))
 
 
+class Shown:
+    """The screen on show: where the radio listens to it, and how it was heard elsewhere."""
+
+    def __init__(self, finder: Finder, screen: Screen) -> None:
+        self.finder, self.screen = finder, screen
+        self.by_hand: Sighting | None = None     # harmonic and gain set by the user: no picking then
+        self.heard: dict[int, Sighting] = {}     # at each multiple, when it was last measured
+        self.silent: set[int] = set()            # listened there, nothing
+
+    @property
+    def at(self) -> Sighting:
+        return self.by_hand or self.screen.best
+
+    def survey(self, moved: bool = False) -> bool:
+        """Picks the best frequency. moved: what was heard before no longer counts."""
+        s = self.screen
+        timing, before = s.timing, {} if moved else {**s.sightings, **self.heard}
+        ok = self.finder.survey(s)
+        if s.timing != timing:                   # another mode after all: its multiples differ
+            before, self.silent = {}, set()
+        self.heard = {**before, **s.sightings} if ok else before
+        self.silent = set() if moved else self.silent - set(self.heard)
+        return ok
+
+    def measure(self) -> None:
+        """Listens at every multiple."""
+        s = self.screen
+        s.sightings = {h: x for h, x in self.heard.items() if h not in self.silent}
+        self.finder.hear_all(s)
+        self.heard = dict(s.sightings)
+        self.silent = set(self.multiples()) - set(self.heard)
+
+    def go(self, harmonic: int, gain_db: float | None = None) -> None:
+        known = self.heard.get(harmonic)
+        if known is None:
+            fs = self.finder.radio.rate_sps
+            known = Sighting(harmonic, harmonic * self.screen.pixel_clock_hz + BESIDE * fs, -BESIDE * fs,
+                             0.0, gain_db=self.finder.gain)
+        self.by_hand = known if gain_db is None else replace(known, gain_db=gain_db)
+
+    def multiples(self) -> list[int]:
+        return multiples(self.screen.timing, self.finder.low, self.finder.high)
+
+    def marks(self) -> list[Mark]:
+        out = []
+        for h in sorted({*self.multiples(), self.at.harmonic}):
+            s, freq = self.heard.get(h), h * self.screen.pixel_clock_hz
+            if s is None:
+                out.append(Mark(h, freq, 0.0 if h in self.silent else None))
+            else:
+                clear = None if s.detail is None else CLEAR / max(s.detail, 1e-6)
+                out.append(Mark(h, freq, max(0.0, 10 / math.log(10) * s.power), clear))
+        return out
+
+
 def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s: float = 30.0,
              max_seconds: float | None = None, pick: int | None = None, log=None,
              everything: bool = False) -> Screen | None:
     """pick: number of the screen in the list, from 1 (default: ask, or take the strongest)."""
     log = log or (lambda m: print(m, flush=True))
     radio, base, keys = finder.radio, base or LiveConfig(), Keys()
+    sidebar = sidebar_of(sinks)
 
     def alive() -> bool:
         return all([not hasattr(s, "poll") or s.poll() for s in sinks])
@@ -139,48 +200,102 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
     def progress(m: str) -> None:
         sys.stderr.write(f"\r{m:70s}")
         sys.stderr.flush()
+        if sidebar is not None:
+            sidebar.looking(m, radio.freq_hz)
         if not alive():
             raise KeyboardInterrupt          # window closed while looking around
 
+    def search() -> list[Screen]:
+        log("looking for screens...")
+        finder.screens = []
+        found = finder.sweep(everything=everything,
+                             found=lambda s: log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)"))
+        sys.stderr.write("\n")
+        return found
+
     finder.log = progress
-    log("looking for screens...")
-    screens = finder.sweep(everything=everything,
-                           found=lambda s: log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)"))
-    sys.stderr.write("\n")
+    screens = search()
     if not screens:
         log("no screen found. Move the antenna closer to the screen's cable, or say what it is "
             "with --mode and where it leaks with --freq.")
         return None
     at = min(pick, len(screens)) - 1 if pick else choose(screens, keys, log)
+    shown = Shown(finder, screens[at])
 
     end = None if max_seconds is None else time.monotonic() + max_seconds
     watch = Watch()
     before: tuple[int, float] | None = None
+    moved = known = False                    # known: every multiple was just measured
+
+    def tell() -> None:
+        if sidebar is not None:
+            sidebar.tuned(Tuning(
+                radio.freq_hz, shown.at.harmonic, shown.at.gain_db, shown.marks(), finder.low,
+                finder.high, radio.max_gain_db, max_s, [s.name for s in screens], at,
+                automatic=shown.by_hand is None))
+
+    def act(asked: Request) -> None:
+        """Does what the user wants, up to showing the picture again."""
+        nonlocal screens, at, shown, watch, before, known
+        known = asked.what == "measure"
+        if asked.what == "harmonic":
+            shown.go(int(asked.value))
+        elif asked.what == "gain":
+            shown.go(shown.at.harmonic, asked.value)
+        elif asked.what == "automatic":
+            shown.by_hand = None
+        elif asked.what == "measure":
+            shown.measure()
+        elif asked.what in ("screen", "search"):
+            if asked.what == "search":
+                screens = search() or screens
+            at = min(int(asked.value), len(screens) - 1)
+            shown = Shown(finder, screens[at])
+        watch, before = Watch(), None
+
+    def wish() -> Request | None:
+        """What the user typed or clicked, but for what needs no new start."""
+        nonlocal max_s
+        n = keys.number()
+        if n and n <= len(screens) and n - 1 != at:
+            return Request("screen", n - 1)
+        asked = sidebar.take() if sidebar is not None else None
+        if asked and asked.what == "average":
+            max_s = asked.value
+            tell()
+            return None
+        return asked
+
     while True:
-        s = screens[at]
-        heard = finder.survey(s)
-        sys.stderr.write("\n")
-        if not heard:
+        s = shown.screen
+        if shown.by_hand is None and not known and not shown.survey(moved):
+            sys.stderr.write("\n")
             log(f"can't hear {s.name} any more, looking again")
             if end is not None and time.monotonic() > end:
                 return s
+            asked = wish()
+            if asked:
+                act(asked)
             continue
-        now = (s.best.harmonic, s.best.gain_db)
+        sys.stderr.write("\n")
+        moved = known = False
+        best = shown.at
+        now = (best.harmonic, best.gain_db)
         watch.picked(better=now != before)
         before = now
-        log(f"showing {describe(s)}, gain {s.best.gain_db:.0f}")
+        log(f"showing {describe(s)}, gain {best.gain_db:.0f}" if shown.by_hand is None else
+            f"showing {s.name} at {best.freq_hz / 1e6:.1f} MHz, gain {best.gain_db:.0f} (set by hand)")
         fit(sinks, s)
-        radio.tune(s.best.freq_hz, s.best.gain_db)
-        why: list[str] = []
+        radio.tune(best.freq_hz, best.gain_db)
+        tell()
+        why: list[Request | str] = []
 
-        def stop(folder, why=why, at=at, watch=watch) -> bool:
-            n = keys.number()
-            if n and n <= len(screens) and n - 1 != at:
-                why[:] = ["other", str(n)]
-            else:
-                reason = watch.again(folder)
-                if reason:
-                    why[:] = [reason]
+        def stop(folder, why=why, watch=watch, by_hand=shown.by_hand is not None) -> bool:
+            asked = wish()
+            folder.max_n = max_s / folder.beat_s
+            reason = asked or ("" if by_hand else watch.again(folder))
+            if reason:
+                why[:] = [reason]
             return bool(why)
 
         left = None if end is None else max(0.0, end - time.monotonic())
@@ -188,11 +303,59 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
                   max_seconds=left, log=log, stop=stop)
         if not why:
             return s                         # window closed, time is up, or the radio stopped
-        if why[0] == "other":
-            at, before = int(why[1]) - 1, None
-            watch = Watch()
+        if isinstance(why[0], Request):
+            act(why[0])
         else:
             log(f"{why[0]}: picking the frequency again")
+            moved = why[0] == Watch.FADED
+
+
+def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: float,
+              gain_db: float | None, max_s: float = 30.0, max_seconds: float | None = None,
+              log=None) -> None:
+    """One frequency, said by the user, who can go to other multiples and gains in the sidebar.
+    open_source: (freq_hz, gain_db) -> source. gain_db None: a recording, which stays where it is."""
+    sidebar, clock = sidebar_of(sinks), cfg.pixel_clock_hz
+    timing = Timing(cfg.width, cfg.height, cfg.h_total, cfg.v_total, clock / cfg.h_total / cfg.v_total)
+    low, high = min(100e6, freq_hz), max(1000e6, freq_hz)
+    end = None if max_seconds is None else time.monotonic() + max_seconds
+    while True:
+        harmonic = max(1, round(freq_hz / clock))
+
+        def tell(harmonic=harmonic, freq_hz=freq_hz, gain_db=gain_db) -> None:
+            if sidebar is not None:
+                every = sorted({*multiples(timing, low, high), harmonic})
+                sidebar.tuned(Tuning(freq_hz, harmonic, gain_db, [Mark(h, h * clock) for h in every],
+                                     low, high, longest_s=max_s,
+                                     screens=[f"{cfg.width}x{cfg.height}@{timing.refresh_hz:.0f}"]))
+
+        asked: list[Request] = []
+
+        def stop(folder, asked=asked, tell=tell) -> bool:
+            nonlocal max_s
+            wish = sidebar.take() if sidebar is not None else None
+            if wish and wish.what == "average":
+                max_s = wish.value
+                folder.max_n = max_s / folder.beat_s
+                tell()
+            elif wish:
+                asked[:] = [wish]
+            return bool(asked)
+
+        tell()
+        source = open_source(freq_hz, gain_db)
+        try:
+            # a recording read flat out counts its own seconds, not ours
+            left = max_seconds if gain_db is None or end is None else max(0.0, end - time.monotonic())
+            run_clear(cfg, source, sinks, freq_hz, max_s=max_s, max_seconds=left, log=log, stop=stop)
+        finally:
+            source.close()
+        if not asked:
+            return
+        if asked[0].what == "harmonic":
+            freq_hz = asked[0].value * clock + BESIDE * cfg.rate_sps
+        elif asked[0].what == "gain":
+            gain_db = asked[0].value
 
 
 def previews(finder: Finder, screens: list[Screen], seconds: float = 4.0) -> list[np.ndarray]:

@@ -274,7 +274,8 @@ def _live_auto(args) -> int:
     try:
         vw, vh = args.view_width, round(args.view_width * 9 / 16)
         if not args.no_window:
-            sinks.append(TkSink(vw, vh) if args.viewer == "tk" else FfplaySink(vw, vh))
+            sinks.append(TkSink(vw, vh, sidebar=not args.no_sidebar) if args.viewer == "tk"
+                         else FfplaySink(vw, vh))
         if args.png:
             sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
         if args.mp4:
@@ -292,7 +293,8 @@ def _live_auto(args) -> int:
 
 
 def cmd_live(args) -> int:
-    from rephos.live import LiveConfig, run_clear, run_live
+    from rephos.live import LiveConfig, run_live
+    from rephos.live.auto import run_fixed
     from rephos.live.io import FfplaySink, FileSource, Mp4Sink, PngSink, RtlSdrSource, TkSink
     from rephos.live.mode import lookup
 
@@ -324,10 +326,12 @@ def cmd_live(args) -> int:
     envelope = args.envelope or bool(args.restore) or args.freq is None
     if args.file and args.freq is None and not (args.envelope or args.restore):
         print("note: say with --freq what the recording was tuned to, and weak leaks show too")
-    if args.file:
-        source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
-    else:
-        source = RtlSdrSource(args.freq, args.rate, args.gain, device=args.device, ppm=args.ppm)
+
+    def open_source(freq_hz, gain_db):
+        if args.file:
+            return FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
+        return RtlSdrSource(freq_hz, args.rate, gain_db, device=args.device, ppm=args.ppm)
+
     # square screen pixels: the window keeps the screen's (or the whole raster's) shape
     vh = round(args.view_width * (cfg.height / cfg.width if cfg.crop else cfg.v_total / cfg.h_total))
     restore = None
@@ -338,7 +342,8 @@ def cmd_live(args) -> int:
         vw *= 2                                   # [live | restored]
     sinks = []
     if not args.no_window:
-        sinks.append(TkSink(vw, vh) if args.viewer == "tk" else FfplaySink(vw, vh))
+        sinks.append(TkSink(vw, vh, sidebar=not (envelope or args.no_sidebar))
+                     if args.viewer == "tk" else FfplaySink(vw, vh))
     if args.png:
         sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
     if args.mp4:
@@ -348,14 +353,17 @@ def cmd_live(args) -> int:
           f"view every {cfg.refresh_s:g} s. Ctrl+C to stop.")
     try:
         if envelope:
-            run_live(cfg, source, sinks, max_seconds=args.seconds, restore=restore)
+            source = open_source(args.freq, args.gain)
+            try:
+                run_live(cfg, source, sinks, max_seconds=args.seconds, restore=restore)
+            finally:
+                source.close()
         else:
-            run_clear(cfg, source, sinks, args.freq, max_s=args.max_memory or 30.0,
-                      max_seconds=args.seconds)
+            run_fixed(cfg, open_source, sinks, args.freq, None if args.file else args.gain,
+                      max_s=args.max_memory or 30.0, max_seconds=args.seconds)
     except KeyboardInterrupt:
         pass
     finally:
-        source.close()
         for s in sinks:
             s.close()
     return 0
@@ -544,6 +552,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--seconds", type=float, help="stop after this long")
     sp.add_argument("--no-crop", action="store_true", help="show the whole raster + blanking")
     sp.add_argument("--no-window", action="store_true", help="no window (e.g. --png only)")
+    sp.add_argument("--no-sidebar", action="store_true",
+                    help="only the picture, without the radio graph and the controls beside it "
+                         "(Tab hides and shows them)")
     sp.add_argument("--viewer", choices=["tk", "ffplay"], default="tk", help="window backend")
     sp.add_argument("--png", help="also rewrite this PNG every refresh")
     sp.add_argument("--view-width", type=int, default=800, help="window width (px)")
