@@ -41,28 +41,33 @@ def _columns(a: np.ndarray, n: int, width: float, start: float) -> np.ndarray:
 
 
 class RecordingLibrary:
-    """Every .npz under `folder`, kept in memory (about 1.5 MB a screen)."""
+    """Every .npz under `folder`. Read from disk at each draw (a few ms): kept in memory they
+    would cost close to 1 GB in every worker process."""
 
     def __init__(self, folder: str | Path, min_fit: float = 0.05) -> None:
-        self.items = []
+        self.items: list[Path] = []
         for f in sorted(Path(folder).rglob("*.npz")):
             with np.load(f) as d:
                 if "fit" not in d or float(d["fit"]) >= min_fit:
-                    self.items.append((d["z"].astype(np.complex64), d["img"]))
+                    self.items.append(f)
         if not self.items:
             raise ValueError(f"no usable recordings in {folder}")
 
     def __len__(self) -> int:
         return len(self.items)
 
-    def frame(self, i: int, slices: int = 4, up: int = 4, rng: np.random.Generator | None = None
-              ) -> Frame:
+    def frame(self, i: int, slices: int = 4, up: int = 4, rng: np.random.Generator | None = None,
+              h_total: int = 1056) -> Frame:
         """Recording i as the network sees it. With rng: a random start between the bins, some
-        of the averaging left out, extra noise."""
-        z, img = self.items[i]
+        of the averaging left out, extra noise, half of them upside down (every line is sent
+        by itself, so a flipped screen leaks the flipped signal)."""
+        with np.load(self.items[i]) as d:
+            z, img = d["z"].astype(np.complex64), d["img"]
         h, w = img.shape[:2]
         z = z[:, :h]
-        bin_px = self.bin_px(i)
+        bin_px = h_total / z.shape[-1]
+        if rng is not None and rng.random() < 0.5:
+            z, img = z[:, ::-1], img[::-1]
         used = int(w / bin_px)                       # whole bins of picture
         shift, order = 0.0, np.arange(slices) * len(z) // slices
         if rng is not None:
@@ -81,9 +86,6 @@ class RecordingLibrary:
         target = _columns(content(img), OUT_UP * env.shape[-1], fine / OUT_UP, shift * bin_px)
         return Frame(env.mean(0), target, fine, np.ones_like(target), np.zeros((0, 6), np.float32),
                      env)
-
-    def bin_px(self, i: int, h_total: int = 1056) -> float:
-        return h_total / self.items[i][0].shape[-1]
 
     def draw(self, rng: np.random.Generator, slices: int = 4) -> Frame:
         return self.frame(int(rng.integers(len(self.items))), slices, rng=rng)
