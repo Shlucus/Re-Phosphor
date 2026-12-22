@@ -11,9 +11,11 @@ from rephos.colorize.powermap import (
     blanking_lock,
     blanking_mask,
     box_mean,
+    fit_gain,
     grey_distance,
     is_neutral,
     layout_tree,
+    level_by_blanking,
     region_map,
     segment_boxes,
     theme_map,
@@ -175,3 +177,28 @@ def test_layout_tree_changes_greys_only():
     assert np.array_equal(a.labels, b.labels) and np.array_equal(a.confidence, b.confidence)
     assert b.panels and not a.panels
     assert is_neutral(b.layout_rgb()[b.confidence == 0]).all()
+
+
+def test_blanking_beside_each_row_takes_out_drift_and_measures_noise():
+    rng = np.random.default_rng(0)
+    tpl = np.full((2, 120, 40), 100.0)
+    clean = tpl.copy()
+    clean[:, 20:60, 5:15] = 140.0
+    slow = 30 * np.sin(np.arange(120) / 25)[:, None] + np.array([50.0, -20.0])[:, None, None]
+    noisy = clean + slow + rng.normal(0, 2.0, clean.shape)
+    active, base, noise = level_by_blanking(noisy, tpl, 100, 28, noise_factor=1.0)
+    np.testing.assert_allclose(base, 100)
+    assert np.abs(active - clean[:, :100, :28]).mean() < 2.2
+    np.testing.assert_allclose(noise, 0.02 * 100 / active.mean((1, 2)), rtol=0.15)
+
+
+def test_gain_is_found_from_the_page_itself():
+    cal = _truth()
+    theme = THEMES[0].colours
+    areas = np.repeat(np.arange(len(theme)), 200).reshape(-1, 20)
+    true, base = np.array([1.3, 0.88]), np.array([60.0, 90.0])
+    page = np.stack([cal.predict(theme)[areas][..., i] for i in range(2)])
+    page = base[:, None, None] + (page - base[:, None, None]) * true[:, None, None]
+    got = fit_gain(page, areas, cal, theme, base)
+    np.testing.assert_allclose(got, true, rtol=0.04)
+    np.testing.assert_allclose(fit_gain(page, areas, cal, theme, base, start=got), got)

@@ -17,9 +17,11 @@ an app theme, and to tell those accents from the theme's neutrals.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.ndimage import uniform_filter1d
 
 from rephos.colorize.forward import lane_basis
 
@@ -346,6 +348,76 @@ def segment_boxes(rasters: np.ndarray, noise: np.ndarray, merge: float = 80.0, t
     return np.concatenate([lab, np.repeat(lab[-1:], h - len(lab), 0)]) if len(lab) < h else lab
 
 
+def level_by_blanking(rasters: np.ndarray, template: np.ndarray, height: int, width: int,
+                      smooth: int = 15, noise_factor: float = 1.5
+                      ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(K, v_total, bins) rasters with the frame corner at (0, 0) -> active area, base, noise.
+
+    The blanking beside every row should read the same as in the calibration `template`. Where it
+    does not, interference or the receiver moved the level, so each row is put back by what its
+    own blanking shows (averaged over `smooth` rows). `base` is the blanking level per harmonic
+    and `noise` the relative noise of one bin, measured in the blanking of this very capture
+    (`noise_factor` allows for the picture area being a little rougher)."""
+    side = np.s_[:, :height, width + 2:rasters.shape[2] - 2]
+    x, ref = rasters[side], template[side]
+    base = ref.mean((1, 2))
+    off = uniform_filter1d(x.mean(2) - base[:, None], smooth, axis=1, mode="nearest")
+    active = rasters[:, :height, :width] - off[:, :, None]
+    x = x - off[:, :, None]
+    step = np.abs(x[:, 4:] - x[:, :-4])  # rows this close carry the same blanking
+    noise = 1.4826 * np.median(step, axis=(1, 2)) / np.sqrt(2) / active.mean((1, 2))
+    return active, base, np.maximum(noise * noise_factor, 1e-3)
+
+
+def fit_gain(rasters: np.ndarray, labels: np.ndarray, cal: PowerCalibration, theme: np.ndarray,
+             base: np.ndarray, start: np.ndarray | None = None, low: float = 0.7,
+             high: float = 1.6, width: float = 0.2, model_error: float = 0.02,
+             cap: float = 16.0, min_area: int = 40) -> np.ndarray:
+    """(K,) receiver gain since calibration, from the page itself.
+
+    Every flat area of `labels` (from `segment_boxes`) has to be some theme colour, so the right
+    gains are the ones that land all areas on the theme at once. Text and mixed areas match
+    nothing: `cap` limits what one of them can cost. `base` is the blanking level the gain turns
+    around; divide it out with base + (rasters - base) / gain. A `start` from the last frame
+    saves the wide search."""
+    lab = labels.ravel()
+    n = np.bincount(lab)
+    keep = n >= min_area
+    k_ = len(rasters)
+    if not keep.any():
+        return np.ones(k_)
+    mean = np.stack([np.bincount(lab, x.ravel()) / np.maximum(n, 1) for x in rasters], 1)[keep]
+    w = np.sqrt(n[keep].astype(np.float64))
+    mu = cal.predict(np.asarray(theme, np.uint8))
+    s2 = cal.sigma ** 2 + (model_error * mu) ** 2
+    grid = np.exp(np.linspace(np.log(low), np.log(high), 41))
+    prior = 0.1 * w.sum() * (np.log(grid) / width) ** 2
+    # (K, gain, area, colour): what each harmonic adds to the misfit
+    part = np.stack([(mean[:, i, None] - base[i] - grid[:, None, None] * (mu[:, i] - base[i])) ** 2
+                     / s2[:, i] for i in range(k_)])
+    if start is None:
+        first = [grid.searchsorted(g) for g in (0.85, 1.0, 1.25)]
+        starts = [list(g) + [first[1]] * (k_ - min(k_, 2))
+                  for g in itertools.product(first, repeat=min(k_, 2))]
+    else:
+        starts = [[int(np.abs(grid - g).argmin()) for g in start]]
+    best = (np.inf, starts[0])
+    for at in starts:
+        cost = np.inf
+        for _ in range(8):
+            for i in range(k_):
+                rest = sum(part[j, at[j]] for j in range(k_) if j != i)
+                c = (w * np.minimum((part[i] + rest).min(2), cap)).sum(1) + prior
+                at[i] = int(c.argmin())
+            total = float(c.min() + sum(prior[at[j]] for j in range(k_ - 1)))
+            if total >= cost:
+                break
+            cost = total
+        if cost < best[0]:
+            best = (cost, at)
+    return grid[best[1]]
+
+
 @dataclass
 class Layout:
     """Page structure from `layout_tree`, no colour claimed."""
@@ -452,7 +524,7 @@ def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray, no
                box_margin: float = -5.0, model_error: float = 0.02, max_misfit: float = 16.0,
                max_spread: float = 2.5, min_rows: int = 10, min_bins: int = 2,
                max_area: float = 0.3, min_fill: float = 0.5, tree: Layout | None = None,
-               grey_margin: float = 4.0) -> RegionMap:
+               grey_margin: float = 4.0, areas: np.ndarray | None = None) -> RegionMap:
     """(K, H, W) folded power rasters (one per harmonic, active area) -> RegionMap.
 
     1. `segment_boxes` cuts the frame into flat areas, without looking at colour.
@@ -469,13 +541,14 @@ def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray, no
     `noise` is the relative noise of one bin per harmonic (std / mean inside a calibration
     patch); `drift` the per-harmonic level shift from `blanking_lock`. With a `tree` from
     `layout_tree`, an area keeps its own grey in `layout` only when that grey beats the one its
-    panel is mostly made of by `grey_margin`; accents are not touched by it."""
+    panel is mostly made of by `grey_margin`; accents are not touched by it. `areas` takes the
+    ids of an earlier `segment_boxes` call instead of cutting the frame again."""
     theme = np.unique(np.asarray(theme, np.uint8).reshape(-1, 3), axis=0)
     neu = is_neutral(theme)
     ni, ai = np.where(neu)[0], np.where(~neu)[0]
     noise = np.asarray(noise, np.float64)
     r = np.asarray(rasters, np.float64)
-    lab = segment_boxes(r, noise, merge)
+    lab = segment_boxes(r, noise, merge) if areas is None else areas
     if drift is not None:
         r = r - np.asarray(drift)[:, None, None]
     h, w = lab.shape
