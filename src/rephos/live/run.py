@@ -125,6 +125,7 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
 
     # 2) live loop
     crop = CropLock()
+    restored_from = None               # what the last restored picture `r` was made from
     paced = getattr(source, "realtime", False)   # a live radio, or a file replayed in real time
     # a file read flat out keeps the view on signal time, so every refresh_s of the recording
     # gets its view however fast the host is (a radio or paced replay runs on the wall clock)
@@ -171,14 +172,16 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
             if restore is not None:
                 # the model wants the plain fold slices (it learnt its own smoothing), with
                 # frame-locked interference taken out on the whole periodic raster
-                sl = folder.slice_images()
-                if len(sl) == 0:
-                    sl = folder.view(1)[None]
-                sl = [deinterfere(x) for x in sl]
-                if cfg.crop:
-                    sl = [active_view(x, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                                      origin=crop.origin) for x in sl]
-                r = (np.clip(restore(np.stack(sl)), 0.0, 1.0) * 255).astype(np.uint8)
+                key = folder.slice_key(), crop.origin
+                if key[0] is None or key != restored_from:   # views come faster than slices
+                    sl = folder.slice_images(deinterfere)
+                    if len(sl) == 0:
+                        sl = deinterfere(folder.view(1))[None]
+                    if cfg.crop:
+                        sl = np.stack([active_view(x, cfg.width, cfg.height, cfg.h_total,
+                                                   cfg.v_total, origin=crop.origin) for x in sl])
+                    r = (np.clip(restore(sl), 0.0, 1.0) * 255).astype(np.uint8)
+                    restored_from = key
                 g = np.hstack([_stretch(g, r.shape), r])
             alive = all(s.show(g) for s in sinks)
             frames += 1

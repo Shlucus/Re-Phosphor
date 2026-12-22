@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
+from rephos.colorize import powermap
 from rephos.colorize.palette import delta_e
 from rephos.colorize.powermap import (
     PowerCalibration,
@@ -202,3 +204,30 @@ def test_gain_is_found_from_the_page_itself():
     got = fit_gain(page, areas, cal, theme, base)
     np.testing.assert_allclose(got, true, rtol=0.04)
     np.testing.assert_allclose(fit_gain(page, areas, cal, theme, base, start=got), got)
+
+
+def test_compiled_and_python_merging_agree(monkeypatch):
+    if powermap.merge_tiles is None:
+        pytest.skip("installed without the C file")
+    rng = np.random.default_rng(5)
+    for k in (1, 2, 3):
+        r = np.full((k, 122, 30), 100.0)
+        r[:, 20:60, 5:20] = 130
+        r = r * (1 + rng.normal(0, 0.05, r.shape))
+        for x in (r, np.round(r / 20) * 20):  # the second one is full of ties
+            a = powermap.segment_boxes(x, np.full(k, 0.05))
+            with monkeypatch.context() as m:
+                m.setattr(powermap, "merge_tiles", None)
+                assert np.array_equal(a, powermap.segment_boxes(x, np.full(k, 0.05)))
+
+
+def test_wide_rasters_get_a_layout_too():
+    r = np.full((2, 540, 200), 100.0)
+    r[:, :60] = 150  # title bar
+    r[:, 60:, :50] = 70  # sidebar
+    r *= 1 + np.random.default_rng(0).normal(0, 0.05, r.shape)
+    out = powermap.layout_tree(r, np.full(2, 0.05))
+    assert out.labels.shape == r.shape[1:]
+    top, side, page = out.labels[30, 100], out.labels[300, 20], out.labels[300, 150]
+    assert len({top, side, page}) == 3
+    assert (out.labels[72:, :48] == side).mean() > 0.95

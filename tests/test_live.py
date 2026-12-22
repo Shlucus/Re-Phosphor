@@ -301,3 +301,17 @@ def test_slices_keep_the_last_few_short_averages():
     img = f.image()
     for s in sl:
         assert np.corrcoef(s.ravel(), img.ravel())[0, 1] > 0.8
+    # finished slices don't change, so each is cleaned once and the key says when one is new
+    calls = []
+
+    def clean(x):
+        calls.append(1)
+        return x + 1
+
+    key = f.slice_key()
+    assert np.allclose(f.slice_images(clean), sl + 1) and np.allclose(f.slice_images(clean), sl + 1)
+    assert len(calls) == 4 and f.slice_key() == key
+    for i in range(2):
+        f.push(env[i * step:(i + 1) * step])
+    f.slice_images(clean)
+    assert len(calls) == 5 and f.slice_key() != key

@@ -15,7 +15,10 @@ a while about a hundred. Both are measured and put back, so all bands stay on to
 from __future__ import annotations
 
 import numpy as np
+from scipy.fft import irfft, rfft
 from scipy.ndimage import median_filter
+
+from rephos.raster.fold import fold
 
 
 def remove_spurs(raster: np.ndarray, factor: float = 5.0, guard: int = 12, window: int = 101
@@ -24,14 +27,65 @@ def remove_spurs(raster: np.ndarray, factor: float = 5.0, guard: int = 12, windo
 
     A tone is one sharp line in the spectrum of the raster read as one long signal. Pictures put
     their sharp lines at multiples of the line rate, so `guard` frequencies around those stay."""
-    z = np.fft.rfft(raster.ravel())
+    z = rfft(raster.ravel())
     a, k, vt = np.abs(z), np.arange(len(z)), raster.shape[0]
     usual = median_filter(a, window)
     free = (np.abs((k + vt // 2) % vt - vt // 2) > guard) & (k > guard)
     bad = a > factor * usual
     bad = (bad | np.roll(bad, 1) | np.roll(bad, -1)) & free
     z[bad] *= np.minimum(1, usual[bad] / np.maximum(a[bad], 1e-30))
-    return np.fft.irfft(z, raster.size).reshape(raster.shape)
+    return irfft(z, raster.size).reshape(raster.shape)
+
+
+class _Turner:
+    """Sums of the piece spectra `z` (pieces, len(k)) per group after turning every piece by its own
+    number of steps, for an evenly spaced `k`.
+
+    With k = k0 + s * (WIDTH * a + b), a turn is one factor per (piece, a) times one per (piece, b):
+    a few table reads per piece instead of one per element, and the sum over the pieces of a group
+    is a matrix product."""
+
+    WIDTH = 32
+
+    def __init__(self, z: np.ndarray, k: np.ndarray, group: np.ndarray, table: np.ndarray,
+                 fine: int) -> None:
+        self.order = np.argsort(group, kind="stable")
+        group = group[self.order]
+        self.first = np.flatnonzero(np.r_[True, group[1:] != group[:-1]])
+        self.end = np.r_[self.first[1:], len(z)]
+        self.groups, self.size = group[self.first], len(k)
+        self.table, self.fine = table, fine
+        rows = -(-len(k) // self.WIDTH)
+        full = np.zeros((len(z), rows * self.WIDTH), np.complex64)
+        full[:, :len(k)] = z[self.order]
+        self.z = np.ascontiguousarray(full.reshape(len(z), rows, self.WIDTH).transpose(1, 0, 2))
+        s = int(k[1] - k[0]) if len(k) > 1 else 1
+        self.outer = (int(k[0]) + s * self.WIDTH * np.arange(rows))[:, None]
+        self.inner = s * np.arange(self.WIDTH)
+        energy = np.add.reduceat((full.real ** 2 + full.imag ** 2).sum(1, dtype=np.float64), self.first)
+        self.weight = 1 / (energy + 1e-30)
+        self.work = np.empty_like(self.z)
+        self.known: dict[bytes, float] = {}
+
+    def sums(self, steps: np.ndarray) -> list[np.ndarray]:
+        """One spectrum per entry of `groups`; `steps` has one whole number per piece."""
+        steps, m = steps[self.order], len(self.table)
+        x = np.multiply(self.z, self.table[(steps[:, None] * self.inner) % m], out=self.work)
+        left = self.table[(self.outer * steps) % m][:, None]
+        return [np.matmul(left[..., a:b], x[:, a:b]).ravel()[:self.size]
+                for a, b in zip(self.first, self.end, strict=True)]
+
+    def sharpness(self, turns: np.ndarray) -> np.ndarray:
+        """Power of the sums over each group, for every row of `turns` (bins per piece). The hill
+        climb comes back to the same places, so scores are remembered."""
+        out = np.empty(len(turns))
+        for i, steps in enumerate(np.rint(self.fine * turns).astype(np.int64)):
+            key = steps.tobytes()
+            if key not in self.known:
+                self.known[key] = sum(float(np.vdot(x, x).real) * w for x, w in
+                                      zip(self.sums(steps), self.weight, strict=True))
+            out[i] = self.known[key]
+        return out
 
 
 class EpochFolder:
@@ -68,20 +122,28 @@ class EpochFolder:
         self.min_jump = 3.0
         self.fed = 0  # pieces since the last solve
         self.settle = min(2.5, window_s / 2)  # seconds of signal before the clock is trusted
+        self._views: dict[tuple, tuple] = {}  # pieces as `_split_scene` sees them, for one solve
 
     def push(self, power: np.ndarray, start: int, band: int = 0) -> None:
-        idx = ((start * self.step) % self.n + self.step * np.arange(len(power))).astype(np.int64)
-        idx %= self.n
-        s = np.bincount(idx, power, self.n)
-        c = np.bincount(idx, minlength=self.n).astype(np.float64)
+        self.push_folded(*self.fold(power, start), start, len(power), band)
+
+    def fold(self, power: np.ndarray, start: int) -> tuple[np.ndarray, np.ndarray]:
+        """(power sum, sample count) per bin. Another process can do this part and hand over two
+        small arrays instead of every sample."""
+        s, c = fold((start * self.step) % self.n, self.step, self.n, power)
+        return s, c
+
+    def push_folded(self, s: np.ndarray, c: np.ndarray, start: int, count: int, band: int = 0
+                    ) -> None:
+        """push() for `count` samples from `start` that went through fold() already."""
         m = np.where(c > 0, s / np.maximum(c, 1) - s.sum() / c.sum(), 0.0)
-        t = (start + len(power) / 2) / self.fs
+        t = (start + count / 2) / self.fs
         if self.t0 is None:
             self.t0 = t
-        z = np.fft.rfft(m)[self.k].astype(np.complex64)
+        z = rfft(m)[self.k].astype(np.complex64)
         if self.end is not None and (start != self.end or band != self.pieces[-1][1]):
             self.visit += 1
-        self.end = start + len(power)
+        self.end = start + count
         self.pieces.append((t - self.t0, band, self.scene[band], s.astype(np.float32),
                             c.astype(np.float32), z, self.visit))
         self.fed += 1
@@ -98,17 +160,8 @@ class EpochFolder:
         self.t0 += d
         self.pieces = [(p[0] - d, *p[1:]) for p in self.pieces]
 
-    def _sharpness(self, turns: np.ndarray, z: np.ndarray, k: np.ndarray, group: np.ndarray
-                   ) -> np.ndarray:
-        """Power of the sums over each group, for every row of `turns` (bins per piece)."""
-        masks = [(group == g, float((np.abs(z[group == g]) ** 2).sum()) + 1e-30)
-                 for g in np.unique(group)]
-        out = np.empty(len(turns))
-        for i, turn in enumerate(turns):
-            steps = np.rint(self.fine * turn).astype(np.int64)
-            p = z * self.turn[np.outer(steps, k) % len(self.turn)]
-            out[i] = sum(float((np.abs(p[m].sum(0)) ** 2).sum()) / e for m, e in masks)
-        return out
+    def _turner(self, z: np.ndarray, k: np.ndarray, group: np.ndarray) -> _Turner:
+        return _Turner(z, k, group, self.turn, self.fine)
 
     def solve(self) -> tuple[float, float]:
         """Best (rate, curve). Full search at the start, then only around the last answer.
@@ -139,26 +192,29 @@ class EpochFolder:
                 curves = np.concatenate([-half[::-1], [0.0], half])
             grid = [(r, q) for r in rates for q in curves]
             turns = np.array([r * t + q * t * t for r, q in grid])
-            x[:2] = grid[int(self._sharpness(turns, z[:, :m:6] * w, k, v).argmax())]
+            x[:2] = grid[int(self._turner(z[:, :m:6] * w, k, v).sharpness(turns).argmax())]
             self.searches -= span > self.settle
         s = max(1, len(self.k) // 800)
         zf, kf = z[:, ::s], self.k[::s]
+        by_scene = self._turner(zf, kf, scene)
         if len(ids) < 2:
-            x = self._climb(x, zf, kf, t, v, scene, lost, (dr / 2, dq / 2, 0))[0]
+            x = self._climb(x, by_scene, t, v, lost, (dr / 2, dq / 2, 0))[0]
         else:
             # from the clock as read inside the visits, and from the last answer: keep the better
-            y = self._climb(x, zf, kf, t, v, v, lost, (dr / 2, 0, 0))[0]
+            y = self._climb(x, self._turner(zf, kf, v), t, v, lost, (dr / 2, 0, 0))[0]
             if self.known is not None:
                 y[1:] = 0.0, self.known
             else:  # the loss that lines the visits up with no jumps at all
                 hops = np.arange(-self.max_hop, self.max_hop + 1e-9, 0.25)
                 turns = np.array([y[0] * t + y[1] * t * t + h * v for h in hops])
-                y[2] = hops[int(self._sharpness(turns, zf, kf, scene).argmax())]
+                y[2] = hops[int(by_scene.sharpness(turns).argmax())]
             each = span / (len(ids) - 1)
+            visits = self._turner(z, self.k, np.searchsorted(ids, v) * len(np.unique(scene))
+                                  + np.unique(scene, return_inverse=True)[1])
             best = -np.inf
             for a in (y, x):
-                lost = self._find_jumps(z, a[0] * t + a[1] * t * t + a[2] * v, v, scene)
-                a, score = self._climb(a, zf, kf, t, v, scene, lost,
+                lost = self._find_jumps(visits, a[0] * t + a[1] * t * t + a[2] * v, v, scene)
+                a, score = self._climb(a, by_scene, t, v, lost,
                                        (dr / 2, dq / 2, 1.0 / len(ids)), each)
                 score *= 1 - 0.02 * len(self.jumps)  # a jump is rare, so it has to earn its place
                 if score > best:
@@ -170,9 +226,8 @@ class EpochFolder:
         self.fed = 0
         return self.rate, self.curve
 
-    def _climb(self, x: np.ndarray, z: np.ndarray, k: np.ndarray, t: np.ndarray, v: np.ndarray,
-               group: np.ndarray, lost: np.ndarray, steps: tuple, each: float = 0.0
-               ) -> tuple[np.ndarray, float]:
+    def _climb(self, x: np.ndarray, turner: _Turner, t: np.ndarray, v: np.ndarray,
+               lost: np.ndarray, steps: tuple, each: float = 0.0) -> tuple[np.ndarray, float]:
         """Walk (rate, curve, hop) uphill with shrinking steps. `each` is the time per visit: the
         rate step turns the visits in place, the hop step moves them apart."""
         a, b, c = steps
@@ -187,7 +242,7 @@ class EpochFolder:
             ok[0] = True
             tries = tries[ok]
             turns = tries[:, :1] * t + tries[:, 1:2] * t * t + tries[:, 2:] * v + lost
-            score = self._sharpness(turns, z, k, group)
+            score = turner.sharpness(turns)
             i = int(score.argmax())
             x = tries[i]
             if i == 0:
@@ -198,7 +253,7 @@ class EpochFolder:
 
     def _gain(self, cross: np.ndarray) -> tuple[float, int]:
         """How much better two sums match after a move than in place, and that move in bins."""
-        c = np.fft.irfft(cross, self.n)
+        c = irfft(cross, self.n)
         s = int(c.argmax())
         gain = float((c[s] - max(c[:3].max(), c[-2:].max())) / (c.std() + 1e-30))
         return gain, (s + self.n // 2) % self.n - self.n // 2
@@ -206,23 +261,26 @@ class EpochFolder:
     def _jumped(self, v: np.ndarray) -> np.ndarray:
         return sum((s * (v >= j) for j, s in self.jumps.items()), np.zeros(len(v)))
 
-    def _find_jumps(self, z: np.ndarray, turn: np.ndarray, v: np.ndarray, scene: np.ndarray,
+    def _find_jumps(self, visits: _Turner, turn: np.ndarray, v: np.ndarray, scene: np.ndarray,
                     most: int = 4) -> np.ndarray:
         """Hops that lost far more than the usual few samples. Every band votes on where it was
-        and how far everything after it moved."""
-        phase = self.turn[np.outer(np.rint(self.fine * turn).astype(np.int64), self.k)
-                          % len(self.turn)]
-        ids, groups = np.unique(v), np.unique(scene)
-        zs = np.zeros((len(ids), len(groups), len(self.k)), np.complex64)
-        np.add.at(zs, (np.searchsorted(ids, v), np.searchsorted(groups, scene)), z * phase)
-        power = (np.abs(zs) ** 2).sum((0, 2)) + 1e-30
+        and how far everything after it moved. `visits` groups the pieces by (visit, scene)."""
+        ids, scenes = np.unique(v), len(np.unique(scene))
+        zs = np.zeros((len(ids) * scenes, len(self.k)), np.complex64)
+        zs[visits.groups] = visits.sums(np.rint(self.fine * turn).astype(np.int64))
+        zs = zs.reshape(len(ids), scenes, -1)
+        weight = 1 / ((zs.real ** 2 + zs.imag ** 2).sum((0, 2), dtype=np.float64) + 1e-30)
+        weight = weight.astype(np.float32)[:, None]
         full = np.zeros(self.n // 2 + 1, np.complex64)
+        span = slice(int(self.k[0]), int(self.k[-1]) + 1)
         self.jumps = {}
         for _ in range(most):
-            after = np.cumsum(zs[::-1], 0)[::-1]
+            total = zs.sum(0)
+            after = total.copy()
             best = (self.min_jump, 0, 0)
             for i in range(1, len(ids)):
-                full[self.k] = ((after[0] - after[i]) * np.conj(after[i]) / power[:, None]).sum(0)
+                after -= zs[i - 1]
+                full[span] = ((total - after) * np.conj(after) * weight).sum(0)
                 gain, s = self._gain(full)
                 if gain > best[0]:
                     best = (gain, i, s)
@@ -241,6 +299,7 @@ class EpochFolder:
         """Look at the pieces since the last solve in the order they came."""
         for end in range(len(self.pieces) - min(self.fed, len(self.pieces)), len(self.pieces)):
             self._split_scene(self.pieces[end][1], end + 1)
+        self._views = {}
 
     def _split_scene(self, band: int, end: int, recent: int = 3, rows: int = 8,
                      min_past: int = 5) -> None:
@@ -250,14 +309,7 @@ class EpochFolder:
         mine = mine[-10:]
         if len(mine) < recent + min_past:
             return
-        h = self.vt // rows
-        x, whole = [], []
-        for i in mine:
-            t, _, _, s, c, _, v = self.pieces[i]
-            m = np.roll(s / np.maximum(c, 1), self._shift(t, v))
-            whole.append(m - m.mean())
-            m = m.reshape(self.vt, self.nc)[:h * rows].reshape(h, rows, self.nc).mean(1)
-            x.append(m / np.median(m))
+        x, whole = zip(*(self._view(self.pieces[i], rows) for i in mine), strict=True)
         # the middle one of the last pieces: a new picture stays, a receiver still settling doesn't
         a, b = np.stack(x[:-recent]), np.median(x[-recent:], 0)
         sd = a.std(0, ddof=1)
@@ -265,22 +317,34 @@ class EpochFolder:
         # an edge that moved by one bin is the clock's rounding, not a new picture
         off = np.min([np.abs(b - np.roll(a.mean(0), d, 1)) for d in (-1, 0, 1)], 0)
         if np.sum(off > 4 * sd) > max(self.change * off.size, 5):
-            if self._gain(np.fft.rfft(sum(whole[:-recent])) * np.conj(
-                    np.fft.rfft(sum(whole[-recent:]))))[0] > self.min_jump:
+            if self._gain(rfft(sum(whole[:-recent])) * np.conj(
+                    rfft(sum(whole[-recent:]))))[0] > self.min_jump:
                 return  # the same picture, moved: a jump that the clock has yet to place
             self.scene[band] += 1
             for i in mine[-recent + 1:]:
                 p = self.pieces[i]
                 self.pieces[i] = (*p[:2], self.scene[band], *p[3:])
 
+    def _view(self, piece: tuple, rows: int) -> tuple[np.ndarray, np.ndarray]:
+        """(coarse picture over its median, whole raster less its mean) of a piece, in place."""
+        t, band, _, s, c, _, v = piece
+        key = (t, band)
+        if key not in self._views:
+            h = self.vt // rows
+            m = np.roll(s / np.maximum(c, 1), self._shift(t, v))
+            x = m.reshape(self.vt, self.nc)[:h * rows].reshape(h, rows, self.nc).mean(1)
+            self._views[key] = x / np.median(x), m - m.mean()
+        return self._views[key]
+
     def rasters(self) -> np.ndarray:
         """(bands, v_total, bins) mean power of the current scene, all pieces on one clock."""
         s, c = np.zeros((self.bands, self.n)), np.zeros((self.bands, self.n))
         for t, band, scene, a, b, _, v in self.pieces:
             if scene == self.scene[band]:
-                shift = self._shift(t, v)
-                s[band] += np.roll(a, shift)
-                c[band] += np.roll(b, shift)
+                h = self._shift(t, v) % self.n  # np.roll without the copy
+                for total, x in ((s[band], a), (c[band], b)):
+                    total[h:] += x[:self.n - h]
+                    total[:h] += x[self.n - h:]
         self.count = c
         return (s / np.maximum(c, 1)).reshape(self.bands, self.vt, self.nc)
 

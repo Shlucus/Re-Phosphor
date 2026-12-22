@@ -21,10 +21,16 @@ Average: per-pixel recursive (Kalman) average with change detection, see LiveFol
 
 from __future__ import annotations
 
+import itertools
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
+from scipy.fft import fft2, irfft2
+
+from rephos.raster.fold import fold
 
 
 def cu8_to_complex(buf: bytes | np.ndarray) -> np.ndarray:
@@ -252,7 +258,6 @@ class LiveFolder:
         self._pending_lag: int | None = None
         self.seconds = 0.0
         self.settle_s = 1.5
-        self._k: np.ndarray | None = None
         self.lock_s = 0.25
         self._lock_s = np.zeros(size, np.float32)
         self._lock_c = np.zeros(size, np.float32)
@@ -273,31 +278,12 @@ class LiveFolder:
     def _bin(self, env: np.ndarray, squares: bool = False):
         """(sum, count[, sum of squares]) of this chunk per (row, column) bin, flattened.
 
-        Bin index = floor(line position * cols) mod (v_total * cols): one multiply-add, one
-        cast and one remainder per sample."""
-        n = len(env)
+        Bin index = floor(line position * cols) mod (v_total * cols)."""
         size = self.mean.size
-        if self._k is None or len(self._k) < n:
-            self._k = np.arange(n, dtype=np.float64)
-            self._x = np.empty(n, np.float64)
-            self._idx = np.empty(n, np.int64)
-        x, idx = self._x[:n], self._idx[:n]
-        # float64 on purpose: x reaches ~1e6 bins, float32 would smear by ~0.1 bin
-        np.multiply(self._k[:n], self.state.line_rate * self.cols / self.fs, out=x)
-        x += (self.state.phase * self.cols) % size                 # start in [0, size)
-        np.copyto(idx, x, casting="unsafe")
-        # idx only grows: wrap each whole-raster segment with one subtraction
-        top = int(idx[-1]) if n else 0
-        if top >= size:
-            ks = np.searchsorted(idx, np.arange(1, top // size + 1) * size)
-            for w, a in enumerate(ks, start=1):
-                b = ks[w] if w < len(ks) else n
-                idx[a:b] -= w * size
-        s = np.bincount(idx, weights=env, minlength=size).astype(np.float32)
-        c = np.bincount(idx, minlength=size).astype(np.float32)
-        if squares:
-            return s, c, np.bincount(idx, weights=env * env, minlength=size)
-        return s, c
+        s, *sq, c = fold((self.state.phase * self.cols) % size,
+                         self.state.line_rate * self.cols / self.fs, size,
+                         *((env, env * env) if squares else (env,)))
+        return s.astype(np.float32), c.astype(np.float32), *sq
 
     def _coarse(self, a: np.ndarray) -> np.ndarray:
         """Sum the ets sub-bins of every sample-wide bin: (v_total, base_cols)."""
@@ -613,22 +599,37 @@ class LiveFolder:
         self._slice_c += c
         self._slice_dt += dt
         if self._slice_dt >= self.slice_s * 0.999:
-            self._slices.append((self._slice_s.copy(), self._slice_c.copy()))
+            self._slices.append(_Slice(self._slice_s.copy(), self._slice_c.copy()))
             self._slice_s[:] = 0.0
             self._slice_c[:] = 0.0
             self._slice_dt = 0.0
 
-    def slice_images(self) -> np.ndarray:
+    def slice_images(self, clean: Callable[[np.ndarray], np.ndarray] | None = None) -> np.ndarray:
         """(n, v_total, cols) the last n completed short averages (n <= slices; 0 before the
-        first one). Bins a slice never visited take the running image's value."""
+        first one), each passed through `clean`. Bins a slice never visited take the running
+        image's value; a slice that has them all never changes, so its picture is made once."""
         if not self._slices:
             return np.empty((0, self.v_total, self.cols), np.float32)
-        img = self.image().ravel()
         out = []
-        for ss, cc in self._slices:
-            m = np.where(cc > 0, ss / np.maximum(cc, 1e-9), img)
-            out.append(m.reshape(self.v_total, self.cols))
+        for x in self._slices:
+            if x.picture is None or x.clean is not clean:
+                m = x.sum / np.maximum(x.count, 1e-9)
+                if not x.full:
+                    m = np.where(x.count > 0, m, self.image().ravel())
+                m = m.reshape(self.v_total, self.cols).astype(np.float32)
+                m = clean(m) if clean is not None else m
+                if not x.full:
+                    out.append(m)
+                    continue
+                x.picture, x.clean = m, clean
+            out.append(x.picture)
         return np.stack(out).astype(np.float32)
+
+    def slice_key(self) -> tuple | None:
+        """Equal keys = equal slice_images(); None when they follow the running image."""
+        if not self._slices or not all(x.full for x in self._slices):
+            return None
+        return tuple(x.serial for x in self._slices)
 
     def slow_image(self) -> np.ndarray:
         return self.image()
@@ -647,11 +648,27 @@ class LiveFolder:
 
 
 _UNSEEN = 1e30     # variance of a bin with no samples yet
+_serials = itertools.count()
+
+
+class _Slice:
+    """A finished short average: sums and counts per bin, and its picture once asked for."""
+
+    def __init__(self, total: np.ndarray, count: np.ndarray) -> None:
+        self.sum, self.count = total, count
+        self.full = bool(count.min() > 0)
+        self.serial = next(_serials)
+        self.picture: np.ndarray | None = None
+        self.clean: Callable | None = None
 
 
 def _wsum2c(z: np.ndarray, h: int, w: int) -> np.ndarray:
     """Sum of the wrapped h x w window centred on each element."""
-    return np.roll(_wsum2(z, h, w), (h // 2, w // 2), axis=(0, 1))
+    up, left = h // 2, w // 2
+    around = cv2.copyMakeBorder(z, up, h - 1 - up, left, w - 1 - left, cv2.BORDER_WRAP)
+    out = cv2.boxFilter(around, -1, (w, h), normalize=False, anchor=(0, 0),
+                        borderType=cv2.BORDER_CONSTANT)
+    return out[:z.shape[0], :z.shape[1]].copy()
 
 
 def _box(a: np.ndarray, rows: int, cols: int) -> np.ndarray:
@@ -659,7 +676,7 @@ def _box(a: np.ndarray, rows: int, cols: int) -> np.ndarray:
     ways). Running sums: the cost doesn't grow with the window."""
     out = a if a.dtype in (np.float32, np.float64) else a.astype(np.float64)
     if rows > 1 or cols > 1:
-        out = np.roll(_wsum2(out, rows, cols), (rows // 2, cols // 2), axis=(0, 1))
+        out = _wsum2c(out, rows, cols)
         out /= rows * cols
     return out
 
@@ -763,20 +780,22 @@ def deinterfere(fold_img: np.ndarray, peak: float = 8.0) -> np.ndarray:
     the crop: the raster is exactly periodic both ways, so a stripe is one spectral line there,
     while a crop smears it over many. Spectral bins more than `peak` x the median of their 5x5
     neighbourhood are zeroed, except where content lives in a line-wide or column-wide shape
-    (|fx| <= 2, or fy = 0: vertical bars). Two FFTs, ~5 ms for 628 x 264."""
+    (|fx| <= 2, or fy = 0: vertical bars). Two FFTs, ~7 ms for 628 x 264."""
     x = fold_img.astype(np.float64)
     m = float(x.mean())
-    spec = np.fft.fft2(x - m)
-    logp = np.log(np.abs(spec) ** 2 + 1e-12)
-    import cv2
-
+    spec = fft2(x - m)
+    logp = np.log(spec.real ** 2 + spec.imag ** 2 + 1e-12)
     med = np.fft.ifftshift(cv2.medianBlur(np.fft.fftshift(logp).astype(np.float32), 5))
     mask = (logp - med) > np.log(peak)
     fx = np.abs(np.fft.fftfreq(x.shape[1]) * x.shape[1])
     mask[:, fx <= 2] = False
     mask[0, :] = False
-    spec[mask] = 0
-    return (np.real(np.fft.ifft2(spec)) + m).astype(np.float32)
+    # real part of the inverse = inverse of the Hermitian part, which needs half the columns
+    rows, cols = x.shape
+    half = cols // 2 + 1
+    mirror = mask[np.ix_(-np.arange(rows) % rows, -np.arange(half) % cols)]
+    kept = spec[:, :half] * (1.0 - 0.5 * mask[:, :half] - 0.5 * mirror)
+    return (irfft2(kept, x.shape) + m).astype(np.float32)
 
 
 def to_gray8(img: np.ndarray, lo_pct: float = 1.0, hi_pct: float = 99.0) -> np.ndarray:

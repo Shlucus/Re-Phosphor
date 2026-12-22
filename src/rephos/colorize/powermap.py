@@ -17,13 +17,20 @@ an app theme, and to tell those accents from the theme's neutrals.
 
 from __future__ import annotations
 
+import heapq
 import itertools
 from dataclasses import dataclass, field
 
 import numpy as np
+from numpy.lib.stride_tricks import as_strided
 from scipy.ndimage import uniform_filter1d
 
 from rephos.colorize.forward import lane_basis
+
+try:  # optional, see setup.py
+    from rephos.colorize._merge import merge_tiles
+except ImportError:
+    merge_tiles = None
 
 
 def _fit_lanes(B: np.ndarray, P: np.ndarray, restarts: int, iters: int, seed: int
@@ -298,54 +305,73 @@ def segment_boxes(rasters: np.ndarray, noise: np.ndarray, merge: float = 80.0, t
     `noise` is the relative noise of one bin per harmonic. Two areas stay apart when their
     difference is worth more than `merge` in chi-square units, using every harmonic at once, so
     edges seen in any harmonic count."""
-    import heapq
-
     k_, h, w = rasters.shape
     rows = h // tile
     x = np.log(np.maximum(rasters[:, :rows * tile], 1e-9)) / np.asarray(noise)[:, None, None]
     x = x.reshape(k_, rows, tile, w).mean(2).reshape(k_, -1)
+    if merge_tiles is not None:
+        root = np.empty(rows * w, np.intc)
+        merge_tiles(np.ascontiguousarray(x.T), k_, rows, w, tile, merge, root)
+    else:
+        root = _merge_tiles(x, rows, w, tile, merge)
+    lab = np.unique(root, return_inverse=True)[1].reshape(rows, w)
+    lab = np.repeat(lab, tile, 0)
+    return np.concatenate([lab, np.repeat(lab[-1:], h - len(lab), 0)]) if len(lab) < h else lab
+
+
+def _merge_tiles(x: np.ndarray, rows: int, w: int, tile: int, merge: float) -> np.ndarray:
+    """(K, rows * w) tile means -> the tile each tile is merged into, cheapest merge first."""
     count = rows * w
     ids = np.arange(count).reshape(rows, w)
     pairs = np.concatenate([np.stack([ids[:, :-1].ravel(), ids[:, 1:].ravel()], 1),
                             np.stack([ids[:-1].ravel(), ids[1:].ravel()], 1)])
     first = tile / 2 * ((x[:, pairs[:, 0]] - x[:, pairs[:, 1]]) ** 2).sum(0)
+    ok = first <= merge
     near: list[set[int]] = [set() for _ in range(count)]
     for a, b in pairs.tolist():
         near[a].add(b)
         near[b].add(a)
-    heap = [(c, a, b, 0, 0) for c, (a, b) in zip(first.tolist(), pairs.tolist(), strict=True)
-            if c <= merge]
+    zero = [0] * int(ok.sum())
+    heap = list(zip(first[ok].tolist(), *pairs[ok].T.tolist(), zero, zero, strict=True))
     heapq.heapify(heap)
-    mean, size = [tuple(v) for v in x.T.tolist()], [float(tile)] * count
-    parent, version = list(range(count)), [0] * count
+    # flat lists, first two harmonics unrolled: this loop runs once per merge and neighbour
+    mean = x.tolist()
+    m0, m1, more = mean[0], mean[1] if len(x) > 1 else [0.0] * count, mean[2:]
+    size, parent, version = [float(tile)] * count, list(range(count)), [0] * count
     while heap:
         _, a, b, va, vb = heapq.heappop(heap)
-        if parent[a] != a or parent[b] != b or version[a] != va or version[b] != vb:
+        if version[a] != va or version[b] != vb or parent[a] != a or parent[b] != b:
             continue
         if len(near[a]) < len(near[b]):
             a, b = b, a
         na, nb = size[a], size[b]
-        ma = tuple((p * na + q * nb) / (na + nb) for p, q in zip(mean[a], mean[b], strict=True))
-        mean[a], size[a], parent[b] = ma, na + nb, a
-        version[a] += 1
-        for c in near[b]:
+        n = size[a] = na + nb
+        p0 = m0[a] = (m0[a] * na + m0[b] * nb) / n
+        p1 = m1[a] = (m1[a] * na + m1[b] * nb) / n
+        for m in more:
+            m[a] = (m[a] * na + m[b] * nb) / n
+        parent[b] = a
+        now = version[a] = version[a] + 1
+        mine, other = near[a], near[b]
+        mine.discard(b)
+        other.discard(a)
+        for c in other:
             near[c].discard(b)
-            if c != a:
-                near[a].add(c)
-                near[c].add(a)
-        near[a].discard(b)
+            near[c].add(a)
+        mine |= other
         near[b] = set()
-        for c in near[a]:
-            d = size[a] * size[c] / (size[a] + size[c]) * sum(
-                (p - q) ** 2 for p, q in zip(ma, mean[c], strict=True))
+        for c in mine:
+            d0, d1 = p0 - m0[c], p1 - m1[c]
+            d = d0 * d0 + d1 * d1
+            for m in more:
+                d += (m[a] - m[c]) ** 2
+            d *= n * size[c] / (n + size[c])
             if d <= merge:
-                heapq.heappush(heap, (d, a, c, version[a], version[c]))
+                heapq.heappush(heap, (d, a, c, now, version[c]))
     root = np.array(parent)
     while not np.array_equal(root, root[root]):
         root = root[root]
-    lab = np.unique(root, return_inverse=True)[1].reshape(rows, w)
-    lab = np.repeat(lab, tile, 0)
-    return np.concatenate([lab, np.repeat(lab[-1:], h - len(lab), 0)]) if len(lab) < h else lab
+    return root
 
 
 def level_by_blanking(rasters: np.ndarray, template: np.ndarray, height: int, width: int,
@@ -427,7 +453,7 @@ class Layout:
 
 
 def layout_tree(rasters: np.ndarray, noise: np.ndarray, price: float = 40.0, tile: int = 12,
-                merge: float = 160.0, min_panel: float = 0.015) -> Layout:
+                merge: float = 160.0, min_panel: float = 0.015, max_bins: int = 64) -> Layout:
     """(K, H, W) power -> title bars, sidebars, cards: the best way to saw the page into boxes.
 
     App windows are cut edge to edge: bars first, then the sidebar, then cards. Among all such
@@ -435,49 +461,97 @@ def layout_tree(rasters: np.ndarray, noise: np.ndarray, price: float = 40.0, til
     units, all harmonics together) plus `price` per box. A cut is judged over its whole length,
     so an edge too faint to see in any one row still counts, where `segment_boxes` works outwards
     from small tiles and loses it. Exact, by dynamic programming over every box of `tile` rows x
-    1 bin; about 1 s for 600 x 50. `panels` lists every box on the way down that covers at least
-    `min_panel` of the frame. Boxes sit on the tile grid: use `segment_boxes` for colour."""
+    1 bin; about 0.1 s for 600 x 50. The work grows with the cube of the width, so bins are
+    averaged in groups when there are more than `max_bins`. `panels` lists every box on the way
+    down that covers at least `min_panel` of the frame. Boxes sit on the tile grid: use
+    `segment_boxes` for colour."""
     k_, h0, w0 = rasters.shape
     rows = h0 // tile
     x = np.log(np.maximum(rasters[:, :rows * tile], 1e-9)) / np.asarray(noise)[:, None, None]
-    x = x.reshape(k_, rows, tile, w0).mean(2) * np.sqrt(tile)
+    x = x.reshape(k_, rows, tile, w0).mean(2)
+    group = -(-w0 // max_bins)
+    edge = np.append(np.arange(0, w0, group), w0)  # bin where each column of tiles starts
+    if group > 1:
+        x = np.add.reduceat(x, edge[:-1], 2) / np.diff(edge)
+    x = x * np.sqrt(tile * group)
     x = x - x.mean((1, 2), keepdims=True)
-    acc = np.zeros((k_ + 1, rows + 1, w0 + 1))
+    w = x.shape[2]
+    lab, boxes = _best_cuts(x, price)
+    panels = [(a * tile, h0 if b == rows else b * tile, int(edge[c]), int(edge[d]))
+              for a, b, c, d in boxes if (b - a) * (d - c) >= min_panel * rows * w]
+    lab = np.repeat(np.repeat(_merge_alike(lab, x, merge), tile, 0), np.diff(edge), 1)
+    if len(lab) < h0:
+        lab = np.concatenate([lab, np.repeat(lab[-1:], h0 - len(lab), 0)])
+    return Layout(lab, panels)
+
+
+def _best_cuts(x: np.ndarray, price: float, block: int = 64
+               ) -> tuple[np.ndarray, list[tuple[int, int, int, int]]]:
+    """(K, rows, W) -> leaf id per tile and every box (a, b, c, d) = rows [a, b), columns [c, d)
+    of the cheapest cut tree.
+
+    Only the cost of the best tree of each box is kept. The cut itself is worked out again for the
+    few boxes that end up in the tree. Column spans are numbered by width, then start, and stored
+    `block` at a time so that a sum over all row cuts stays inside the processor's cache."""
+    k_, rows, w = x.shape
+    acc = np.zeros((k_ + 1, rows + 1, w + 1))
     acc[:k_, 1:, 1:] = x.cumsum(1).cumsum(2)
     acc[k_, 1:, 1:] = (x ** 2).sum(0).cumsum(0).cumsum(1)
-    best = np.full((rows + 1, w0 + 1, rows, w0), np.inf, np.float32)  # [height, width, row, bin]
-    cut = np.zeros((rows + 1, w0 + 1, rows, w0), np.int16)  # > 0 rows above, < 0 bins left
+    left = np.concatenate([np.arange(w - n + 1) for n in range(1, w + 1)])
+    width = np.repeat(np.arange(1, w + 1), np.arange(w, 0, -1))
+    span = np.r_[0, 0, np.cumsum(np.arange(w, 0, -1))]  # span[n]: number of the first of width n
+    acc_l, acc_r = acc[:, :, left], acc[:, :, left + width]
+    best = [np.empty((rows + 1, rows, min(block, len(left) - g)), np.float32)  # [height, row, span]
+            for g in range(0, len(left), block)]
+    work = np.empty(rows * max(rows * block, w * w), np.float32)
     for h in range(1, rows + 1):
-        a = np.arange(rows - h + 1)
-        i = np.arange(1, h)[:, None]
-        for w in range(1, w0 + 1):
-            c = np.arange(w0 - w + 1)
-            box = acc[:, h:, w:] - acc[:, :len(a), w:] - acc[:, h:, :len(c)] \
-                + acc[:, :len(a), :len(c)]
-            cost = (box[k_] - (box[:k_] ** 2).sum(0) / (h * w) + price).astype(np.float32)
-            z = np.zeros(cost.shape, np.int16)
-            if h > 1:
-                v = best[i, w, a[None], :len(c)] + best[h - i, w, a[None] + i, :len(c)]
-                n = v.argmin(0)
-                m = np.take_along_axis(v, n[None], 0)[0]
-                z = np.where(m < cost, n + 1, z)
-                cost = np.minimum(m, cost)
-            if w > 1:
-                j = np.arange(1, w)[:, None]
-                v = best[h][j, :len(a), c[None]] + best[h][w - j, :len(a), c[None] + j]
-                n = v.argmin(0)
-                m = np.take_along_axis(v, n[None], 0)[0].T
-                z = np.where(m < cost, -(n.T + 1), z)
-                cost = np.minimum(m, cost)
-            best[h, w, :len(a), :len(c)] = cost
-            cut[h, w, :len(a), :len(c)] = z
-    lab = np.zeros((rows, w0), int)
-    panels, todo, leaves = [], [(0, rows, 0, w0)], 0
+        n = rows - h + 1  # boxes of this height, one per first row
+        box = acc_r[:, h:] - acc_r[:, :n] - acc_l[:, h:] + acc_l[:, :n]
+        cost = (box[k_] - (box[:k_] ** 2).sum(0) / (h * width) + price).astype(np.float32)
+        if h > 1:  # upper part [i, row] plus lower part [h - i, row + i]
+            for g, b in enumerate(best):
+                m = b.shape[2]
+                s0, s1, s2 = b.strides
+                lower = as_strided(b[h - 1, 1:], (h - 1, n, m), (s1 - s0, s1, s2), writeable=False)
+                both = np.add(b[1:h, :n], lower, out=work[:(h - 1) * n * m].reshape(h - 1, n, m))
+                c = cost[:, g * block:g * block + m]
+                np.minimum(c, both.min(0), out=c)
+        flip = np.empty((w + 1, w, n), np.float32)  # [width, start, row]
+        for j in range(1, w + 1):
+            flip[j, :w - j + 1] = cost[:, span[j]:span[j + 1]].T
+        s0, s1, s2 = flip.strides
+        for j in range(2, w + 1):  # left part [i, start] plus right part [j - i, start + i]
+            m = w - j + 1
+            right = as_strided(flip[j - 1, 1:], (j - 1, m, n), (s1 - s0, s1, s2), writeable=False)
+            both = np.add(flip[1:j, :m], right, out=work[:(j - 1) * m * n].reshape(j - 1, m, n))
+            np.minimum(flip[j, :m], both.min(0), out=flip[j, :m])
+            cost[:, span[j]:span[j + 1]] = flip[j, :m].T
+        for g, b in enumerate(best):
+            b[h, :n] = cost[:, g * block:(g + 1) * block]
+
+    def cut(a: int, b: int, c: int, d: int) -> int:
+        """> 0 rows above the cut, < 0 columns left of it, 0 for none."""
+        h, n = b - a, d - c
+        box = acc[:, b, d] - acc[:, a, d] - acc[:, b, c] + acc[:, a, c]
+        low, at = np.float32(box[k_] - (box[:k_] ** 2).sum() / (h * n) + price), 0
+        if h > 1:
+            i, (g, j) = np.arange(1, h), divmod(int(span[n]) + c, block)
+            v = best[g][i, a, j] + best[g][h - i, a + i, j]
+            if v.min() < low:
+                low, at = v.min(), int(v.argmin()) + 1
+        if n > 1:
+            i, row = np.arange(1, n), np.concatenate([q[h, a] for q in best])
+            v = row[span[i] + c] + row[span[n - i] + c + i]
+            if v.min() < low:
+                at = -int(v.argmin()) - 1
+        return at
+
+    lab, boxes = np.zeros((rows, w), int), []
+    todo, leaves = [(0, rows, 0, w)], 0
     while todo:
         a, b, c, d = todo.pop()
-        z = int(cut[b - a, d - c, a, c])
-        if (b - a) * (d - c) >= min_panel * rows * w0:
-            panels.append((a * tile, h0 if b == rows else b * tile, c, d))
+        boxes.append((a, b, c, d))
+        z = cut(a, b, c, d)
         if z == 0:
             lab[a:b, c:d] = leaves
             leaves += 1
@@ -485,36 +559,46 @@ def layout_tree(rasters: np.ndarray, noise: np.ndarray, price: float = 40.0, til
             todo += [(a, a + z, c, d), (a + z, b, c, d)]
         else:
             todo += [(a, b, c, c - z), (a, b, c - z, d)]
-    lab = _merge_alike(lab, x, merge)
-    lab = np.repeat(lab, tile, 0)
-    if len(lab) < h0:
-        lab = np.concatenate([lab, np.repeat(lab[-1:], h0 - len(lab), 0)])
-    return Layout(lab, panels)
+    return lab, boxes
 
 
 def _merge_alike(lab: np.ndarray, x: np.ndarray, limit: float) -> np.ndarray:
-    """Join touching regions of `lab` whose means over x (K, rows, W) differ by < limit."""
+    """Join touching regions of `lab` whose means over x (K, rows, W) differ by < limit, most alike
+    first. Every region remembers its best partner, so a merge only looks at its neighbours."""
     n = int(lab.max()) + 1
     area = np.bincount(lab.ravel(), minlength=n).astype(np.float64)
     mean = np.stack([np.bincount(lab.ravel(), v.ravel(), n) for v in x], 1) / area[:, None]
-    touch = np.zeros((n, n), bool)
-    for p, q in ((lab[1:], lab[:-1]), (lab[:, 1:], lab[:, :-1])):
-        touch[p, q] = touch[q, p] = True
-    np.fill_diagonal(touch, False)
+
+    def gap(i: np.ndarray | int, j: np.ndarray) -> np.ndarray:
+        return area[i] * area[j] / (area[i] + area[j]) * ((mean[i] - mean[j]) ** 2).sum(1)
+
+    dist = np.full((n, n), np.inf)  # inf where two regions don't touch
+    p = np.concatenate([lab[1:].ravel(), lab[:, 1:].ravel()])
+    q = np.concatenate([lab[:-1].ravel(), lab[:, :-1].ravel()])
+    p, q = p[p != q], q[p != q]
+    dist[p, q] = dist[q, p] = gap(p, q)
+    mate = dist.argmin(1)
+    low = dist[np.arange(n), mate]
     to = np.arange(n)
-    while touch.any():
-        d = area[:, None] * area / (area[:, None] + area) * (
-            (mean[:, None] - mean) ** 2).sum(2)
-        d[~touch] = np.inf
-        i, j = np.unravel_index(int(d.argmin()), d.shape)
-        if d[i, j] > limit:
+    while True:
+        i = int(low.argmin())
+        j = int(mate[i])
+        if low[i] > limit or np.isinf(low[i]):
             break
+        touch = np.isfinite(dist[i]) | np.isfinite(dist[j])
+        touch[[i, j]] = False
         mean[i] = (mean[i] * area[i] + mean[j] * area[j]) / (area[i] + area[j])
         area[i] += area[j]
-        touch[i] |= touch[j]
-        touch[:, i] |= touch[:, j]
-        touch[i, i] = False
-        touch[j] = touch[:, j] = False
+        near = np.flatnonzero(touch)
+        new = gap(i, near)
+        dist[j] = dist[:, j] = dist[i] = dist[:, i] = np.inf
+        dist[i, near] = dist[near, i] = new
+        low[j] = np.inf
+        lost = np.append(near[(mate[near] == i) | (mate[near] == j)], i)
+        mate[lost] = dist[lost].argmin(1)
+        low[lost] = dist[lost, mate[lost]]
+        closer = (new < low[near]) | ((new == low[near]) & (i < mate[near]))
+        low[near[closer]], mate[near[closer]] = new[closer], i
         to[to == j] = i
     return np.unique(to[lab], return_inverse=True)[1].reshape(lab.shape)
 
