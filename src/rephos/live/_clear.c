@@ -184,30 +184,39 @@ static PyObject *clean(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
-/* surprise(d, sure, out, rows, bins, rows per tile, patches) */
+/* surprise(d, sure, out, rows, bins, rows per tile, patches, steps, wrong) -> enough: see
+ * ClearFolder._surprise */
 static PyObject *surprise(PyObject *self, PyObject *args) {
     Py_buffer d, sure, out;
-    PyObject *patches;
-    N h, w, tile, i, r, c, k, t, count, n, few;
-    double pt[8][6];
-    float *stat[2], *lv, *lb, *z, *y, *line;
+    PyObject *patches, *steps;
+    N h, w, tile, i, r, c, k, t, count, n, few, ons = 0, levels;
+    double pt[8][6], st[32], wrong, enough = 99;
+    N found[32] = {0};
+    float *stat[2], *lv, *lb, *z, *y, *line, *on, *part;
     float *sum;
-    if (!PyArg_ParseTuple(args, "y*y*w*nnnO!", &d, &sure, &out, &h, &w, &tile, &PyTuple_Type,
-                          &patches))
+    if (!PyArg_ParseTuple(args, "y*y*w*nnnO!O!d", &d, &sure, &out, &h, &w, &tile, &PyTuple_Type,
+                          &patches, &PyTuple_Type, &steps, &wrong))
         return NULL;
     count = PyTuple_GET_SIZE(patches);
+    levels = PyTuple_GET_SIZE(steps);
     t = tile > 0 ? (h + tile - 1) / tile : 0;
     n = t * w;
-    int bad = h < 1 || w < 1 || tile < 1 || count > 8 || d.len != 8 * h * w || sure.len != 4 * n
+    int bad = h < 1 || w < 1 || tile < 1 || count > 8 || levels < 1 || levels > 32 || d.len != 8 * h * w || sure.len != 4 * n
               || out.len != 4 * n;
     for (i = 0; i < count && !bad; i++)
         bad = !PyArg_ParseTuple(PyTuple_GET_ITEM(patches, i), "dddddd", pt[i], pt[i] + 1, pt[i] + 2,
                                 pt[i] + 3, pt[i] + 4, pt[i] + 5);
+    for (i = 0; i < levels && !bad; i++) {
+        st[i] = PyFloat_AsDouble(PyTuple_GET_ITEM(steps, i));
+        bad = PyErr_Occurred() != NULL;
+    }
+    on = malloc(4 * n + 4); part = malloc(4 * n + 4);
     stat[0] = calloc(n + 1, 4); stat[1] = malloc(4 * n + 4);
     lv = calloc(n + 1, 8); lb = malloc(8 * n + 8); z = malloc(4 * n + 4); y = malloc(4 * n + 4);
     line = malloc((2 * w + 64) * sizeof *line); sum = malloc((2 * w + 1) * sizeof *sum);
-    if (bad || !stat[0] || !stat[1] || !lv || !lb || !z || !y || !line || !sum) {
+    if (bad || !stat[0] || !stat[1] || !lv || !lb || !z || !y || !line || !sum || !on || !part) {
         free(stat[0]); free(stat[1]); free(lv); free(lb); free(z); free(y); free(line); free(sum);
+        free(on); free(part);
         PyBuffer_Release(&d); PyBuffer_Release(&sure); PyBuffer_Release(&out);
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "surprise: sizes do not fit");
         return NULL;
@@ -232,28 +241,46 @@ static PyObject *surprise(PyObject *self, PyObject *args) {
     }
     box_rows(lv, lb, t, 2 * w, 3, sum);
     for (c = 0; c < n; c++) stat[1][c] = lb[2 * c] * lb[2 * c] + lb[2 * c + 1] * lb[2 * c + 1];
-    for (c = 0; c < n; c++) o[c] = -1e30f;
-    for (i = 0; i < count; i++) {
+    for (c = 0; c < n; c++) { o[c] = 0; on[c] = s[c] > 0; ons += s[c] > 0; }
+    for (i = 0; i < count && ons; i++) {
         N rows = (N)pt[i][1], bins = (N)pt[i][2];
         double top = pt[i][3], low = pt[i][4], mid = pt[i][5];
         const float *from = stat[pt[i][0] != 0];
         if (rows > 1) box_rows(from, z, t, w, rows, sum);
         else memcpy(z, from, 4 * n);
         if (bins > 1) box_bins(z, t, w, bins, line);
-        for (few = 0, k = 0; k < n; k += 3) y[few++] = z[k];
+        if (rows > 1 || bins > 1) {        /* patches that are only partly old enough to compare */
+            if (rows > 1) box_rows(on, part, t, w, rows, sum);
+            else memcpy(part, on, 4 * n);
+            if (bins > 1) box_bins(part, t, w, bins, line);
+            for (c = 0; c < n; c++) z[c] /= part[c] > 0.3f ? part[c] : 0.3f;
+        }
+        for (few = 0, k = 0, c = 0; c < n; c++)
+            if (on[c] > 0 && k++ % 3 == 0) y[few++] = z[c];
         double b = kth(y, few, (N)(0.15 * (few - 1) + 0.5));
         double a = kth(y, few, (N)(0.05 * (few - 1) + 0.5));
         float zero = (float)fmax(1.0, b / mid);
-        float by = (float)(1.0 / ((top - 1) * fmax(1.0, (b - a) / (mid - low))));
-        for (c = 0; c < n; c++) z[c] = (z[c] - zero) * by;
+        float by = (float)(1.0 / fmax(1.0, (b - a) / (mid - low)));
+        float scale = (float)(6 / (top - 1 - log(top)));
+        float least = 1;                   /* no need for the logarithm of what stays below */
+        while (scale * (least - 1 - logf(least)) < (float)st[0] - 1) least += 0.01f;
+        for (c = 0; c < n; c++) {
+            float v = 1 + (z[c] - zero) * by;
+            z[c] = on[c] > 0 && v > least ? scale * (v - 1 - logf(v)) : 0;
+        }
+        for (k = 0; k < levels; k++)
+            for (c = 0; c < n; c++) found[k] += z[c] > (float)st[k];
         if (rows > 1) { most_rows(z, y, t, w, rows); memcpy(z, y, 4 * n); }
         if (bins > 1) most_bins(z, t, w, bins, line);
         for (c = 0; c < n; c++) o[c] = o[c] > z[c] ? o[c] : z[c];
     }
+    for (k = levels - 1; k >= 0 && ons; k--)
+        if (k == levels - 1 || count * ons * pow(10, -st[k]) < wrong * found[k]) enough = st[k];
     Py_END_ALLOW_THREADS
     free(stat[0]); free(stat[1]); free(lv); free(lb); free(z); free(y); free(line); free(sum);
+    free(on); free(part);
     PyBuffer_Release(&d); PyBuffer_Release(&sure); PyBuffer_Release(&out);
-    Py_RETURN_NONE;
+    return PyFloat_FromDouble(enough);
 }
 
 /* fold(x, out, start, step): mean of the samples that land in each bin of out, sample i in bin
@@ -349,7 +376,7 @@ static PyMethodDef methods[] = {
     {"differ", differ, METH_VARARGS, "differ(recent, total, out, a, b, rows, bins, tile)"},
     {"fold", fold, METH_VARARGS, "fold(x, out, start, step)"},
     {"clean", clean, METH_VARARGS, "clean(x, var, out, rows, bins, levels)"},
-    {"surprise", surprise, METH_VARARGS, "surprise(d, sure, out, rows, bins, tile, patches)"},
+    {"surprise", surprise, METH_VARARGS, "surprise(d, sure, out, rows, bins, tile, patches, steps, wrong)"},
     {NULL, NULL, 0, NULL}};
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_clear", NULL, -1, methods};
 PyMODINIT_FUNC PyInit__clear(void) { return PyModule_Create(&module); }

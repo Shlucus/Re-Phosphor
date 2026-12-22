@@ -24,7 +24,7 @@ from rephos.live.folder import (
     search_line_rate,
     to_gray8,
 )
-from rephos.live.still import CarrierFinder, Notch, find_steady_blanking
+from rephos.live.still import BlankingFinder, CarrierFinder, Notch
 
 
 @dataclass
@@ -254,8 +254,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     for x in heard:                   # what the tone was found in counts for the picture too
         folder.push(notch.clean(x))
     h_blank = 1 - cfg.width / cfg.h_total
-    col_tol = max(1, round(0.02 * folder.nc))
-    crop = CropLock()
+    crop, crop_locked = None, False
     signal_t = due = due_crop = len(heard) * chunk_s
     busy, frames, wall = 0.0, 0, time.monotonic()
 
@@ -275,13 +274,14 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
         if img is not None:
             if cfg.crop:
-                if crop.origin is None or not folder.locked or signal_t >= due_crop:
-                    found = find_steady_blanking(img, h_blank, cfg.v_total - cfg.height)
-                    if folder.locked:
-                        crop.update(found, tol=max(2, cfg.v_total // 300), col_tol=col_tol)
-                        due_crop = signal_t + cfg.crop_every_s
+                if crop is None or not folder.locked or not crop_locked or signal_t >= due_crop:
+                    if not crop_locked:        # before the lock every raster may start elsewhere
+                        crop = BlankingFinder(img.shape, h_blank, cfg.v_total - cfg.height)
+                        crop_locked = folder.locked
+                    crop.look(img)
+                    due_crop = signal_t + cfg.crop_every_s
                 img = active_view(img, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                                  origin=crop.origin or found)
+                                  origin=crop.origin)
             g = to_gray8(np.abs(img))
             alive = all([s.show(g) for s in sinks]) and alive
             frames += 1

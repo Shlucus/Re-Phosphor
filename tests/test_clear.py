@@ -154,7 +154,10 @@ def test_scrolling_text_stays_sharp():
         top = int(max(0.0, t - 3.0) * 180)
         return page[top:top + HGT]
 
-    _, frames = run(leak(5, 0, shows=shows))
+    folder, frames = run(leak(5, 0, shows=shows))
+    # one double anywhere turns every raster into doubles, which is slow and skips the C steps
+    rasters = folder.sum, folder.mean, folder.shown, folder.ring[-1][0], folder.known, folder.calm
+    assert [x.dtype for x in rasters] == [np.complex64] * 4 + [np.float32] * 2
     still = match(frames[6], shows(0))
     # a view is some frames old
     moving = max(match(frames[-1], shows(4.99 - k / 60)) for k in range(18))
@@ -202,15 +205,19 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
     def run():
         total = x.copy()
         clear.add(total, y, 0.37)
-        return (clear.clean(x, var), folder._differ(x, y, a, b), folder._surprise(x, a),
+        return (clear.clean(x, var), folder._differ(x, y, a, b), *folder._surprise(x, a),
                 folder.start.raster(piece, 0.6, -2.5), total)
 
     fast = run()
     monkeypatch.setattr(clear, "compiled", None)
     monkeypatch.setattr(still, "compiled", None)
     for i, (f, s) in enumerate(zip(fast, run(), strict=True)):
-        # the percentiles in _surprise are not interpolated in C
-        np.testing.assert_allclose(f, s, atol=0.15 if i == 2 else 2e-4)
+        if i == 2:                     # chances that are never enough are not worked out in C
+            assert ((s > 6) & (s < 40)).any()
+            f, s = (np.where(v > 5.5, v, 0) for v in (f, s))
+            assert np.mean(np.abs(f - s) > 0.05 * s + 0.1) < 0.01     # nor percentiles interpolated
+        else:
+            np.testing.assert_allclose(f, s, atol=2e-4)
 
 
 def test_ahead_keeps_order_passes_errors_and_stops():
@@ -228,3 +235,19 @@ def test_ahead_keeps_order_passes_errors_and_stops():
     assert [next(ahead) for _ in range(3)] == [0, 1, 2]
     ahead.close()
     assert threading.active_count() == before
+
+
+def test_blanking_is_not_lost_on_a_plain_page():
+    def raster(active):
+        r = np.full((VT, 66), 0.4 + 0.3j, np.complex64)
+        r[:HGT, :50] = active
+        rng = np.random.default_rng(1)
+        r += 0.02 * (rng.standard_normal(r.shape) + 1j * rng.standard_normal(r.shape))
+        return np.roll(r, (100, 7), (0, 1))
+
+    busy = np.random.default_rng(2).random((HGT, 50))
+    plain = np.zeros((HGT, 50)) + 1.0
+    plain[:60] = busy[:60]             # a large even area under a busy title bar
+    finder = still.BlankingFinder((VT, 66), 1 - W / HT, VT - HGT)
+    for page in [busy] * 3 + [plain] * 8:
+        assert finder.look(raster(page)) == (100, 7)

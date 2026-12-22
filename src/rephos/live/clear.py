@@ -143,7 +143,7 @@ class ClearFolder:
             first, last = sum(self.held[:beat // 2]), sum(self.held[beat // 2:])
             d = first - last
             self._beat((first + last) / beat,
-                       float(np.median(power(d)[::2])) / np.log(2) / beat ** 2, lock)
+                       float(np.median(power(d)[::2]) / np.log(2)) / beat ** 2, lock)
             self.held = []
 
     def _beat(self, b: np.ndarray, noise: float, lock: bool) -> None:
@@ -325,8 +325,8 @@ class ClearFolder:
             before = np.maximum(before, 0.5 * w)
             # recent / weight - (total - recent) / before, on tiles of equal age
             d = self._differ(recent, total, 1 / weight + 1 / before, 1 / before)
-            sure = self._surprise(d, old / (1 / weight + 1 / before + own)) * old
-            since = np.where((sure > 1.3) & (sure > best), n, since)
+            sure, enough = self._surprise(d, old / (1 / weight + 1 / before + own))
+            since = np.where((sure > enough) & (sure > best) & old, n, since)
             best = np.maximum(best, sure)
         self.resets = float((since > 0).mean())
         self.calm += 0.3 * ((since == 0)[self.tile_of] - self.calm)
@@ -355,32 +355,41 @@ class ClearFolder:
                         out, a, b, *x.shape, self.TILE)
         return out
 
-    def _surprise(self, d: np.ndarray, sure: np.ndarray) -> np.ndarray:
-        """How far the differences d (noise power 1 / sure) are above noise, per tile, 1 being
-        more than noise ever does: the most of a small strong change, a large faint one and a large
-        even one."""
+    def _surprise(self, d: np.ndarray, sure: np.ndarray) -> tuple[np.ndarray, float]:
+        """How unlikely the differences d (noise power 1 / sure) are as noise, per tile: the most of a
+        small strong change, a large faint one and a large even one, as -log10 of the chance. And
+        how much is enough: where a lot has changed, less is needed to believe the next one."""
         if compiled is not None:
             out = np.empty(sure.shape, np.float32)
-            compiled.surprise(np.ascontiguousarray(d, np.complex64),
-                              np.ascontiguousarray(sure, np.float32), out, *d.shape, self.TILE,
-                              PATCHES)
-            return out
+            enough = compiled.surprise(np.ascontiguousarray(d, np.complex64),
+                                       np.ascontiguousarray(sure, np.float32), out, *d.shape,
+                                       self.TILE, PATCHES, STEPS, WRONG)
+            return out, enough
+        on = sure > 0
+        if not on.any():
+            return np.zeros(sure.shape, np.float32), 99.0
         stats = (self._tile(power(d)) * sure,
                  power(box(self._tile(d) * np.sqrt(3 * self.tile_rows * sure), (3, 1))))
-        out = None
+        out, found = np.zeros(sure.shape, np.float32), np.zeros(len(STEPS))
         for which, *size, top, low, mid in PATCHES:
-            z = stats[which]
-            z = box(z, size)
+            z = box(stats[which], size)
+            if size != [1, 1]:
+                z = z / np.maximum(box(on.astype(np.float32), size), 0.3)
             # interference comes in stripes and bursts, so what is normal is read off the calmest
             # part: the blanking alone is more than that
-            a, b = np.percentile(z.ravel()[::3], (5, 15))
-            z = (z - max(1.0, float(b) / mid)) / (top - 1) / max(1.0, float(b - a) / (mid - low))
+            a, b = np.percentile(z[on][::3], (5, 15))
+            z = 1 + (z - max(1.0, float(b) / mid)) / max(1.0, float(b - a) / (mid - low))
+            z = np.maximum(z, 1)
+            z = 6 / (top - 1 - np.log(top)) * (z - 1 - np.log(z)) * on
+            found += [np.count_nonzero(z > t) for t in STEPS]
             # all of the patch is in doubt
             for axis, n in enumerate(size):
                 if n > 1:
                     z = maximum_filter1d(z, n, axis, mode="wrap")
-            out = z if out is None else np.maximum(out, z)
-        return out
+            out = np.maximum(out, z)
+        chance = len(PATCHES) * np.count_nonzero(on) * 10.0 ** -np.array(STEPS)
+        ok = np.flatnonzero(chance < WRONG * found)
+        return out, STEPS[ok[0]] if len(ok) else STEPS[-1]
 
     def picture(self) -> np.ndarray | None:
         """Complex (v_total, bins) raster, each spot as fine as its averaging allows."""
@@ -443,6 +452,11 @@ LEVELS = ((2, 1, 0.375, 2.5), (4, 1, 0.110, 2.5), (8, 1, 0.045, 1.5), (16, 2, 0.
 # reaches about once in a million, and its 5 and 15 % points
 PATCHES = ((0, 1, 1, 5.5, 0.34, 0.51), (0, 3, 3, 2.1, 0.74, 0.83), (1, 3, 3, 4.8, 0.43, 0.58),
            (1, 7, 5, 2.5, 0.65, 0.76))
+
+
+# what may be enough for a change, and how many of those found may be noise
+STEPS = (6.0, 6.5, 7.0, 7.5, 8.0, 8.5)
+WRONG = 0.01
 
 
 def smooth(x: np.ndarray, rows: int, bins: int) -> np.ndarray:
