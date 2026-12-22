@@ -7,6 +7,9 @@
     rephos make-sample [--out data/samples/tiny.cf32]
     rephos hash     <file>
     rephos colour-screens --resolution 800x600 --out colour_screens   # real colour test set
+    rephos live     --freq 320.2e6 --mode 1920x1080@60   # live view of the target
+    rephos live     --file rec.cu8 --mode 800x600@60 --fast --restore foldnet.pt --mp4 out.mp4
+    rephos train-fold --out checkpoints/foldnet.pt       # train the live-view restore model
 """
 
 from __future__ import annotations
@@ -202,6 +205,94 @@ def cmd_hash(args) -> int:
     return 0
 
 
+def cmd_live(args) -> int:
+    from rephos.live import LiveConfig, run_live
+    from rephos.live.io import FfplaySink, FileSource, Mp4Sink, PngSink, RtlSdrSource, TkSink
+    from rephos.live.mode import lookup
+
+    # the target's timing: a named mode, with any explicit value overriding it
+    base = lookup(args.mode) if args.mode else None
+    t = {k: getattr(args, k) if getattr(args, k) is not None else
+         (getattr(base, k) if base else None)
+         for k in ("width", "height", "h_total", "v_total")}
+    refresh = args.refresh if args.refresh is not None else (base.refresh_hz if base else None)
+    missing = [k for k, v in {**t, "refresh": refresh}.items() if v is None]
+    if missing:
+        raise ValueError("say what the target is sending: --mode WxH@HZ (e.g. 1920x1080@60), "
+                         f"or all of --width --height --h-total --v-total --refresh "
+                         f"(missing {', '.join(missing)})")
+    px = args.pixel_clock or t["h_total"] * t["v_total"] * refresh
+    cfg = LiveConfig(rate_sps=args.rate, pixel_clock_hz=px, width=t["width"],
+                     height=t["height"], h_total=t["h_total"], v_total=t["v_total"],
+                     memory_s=args.memory, max_memory_s=args.max_memory,
+                     refresh_s=args.every, crop=not args.no_crop,
+                     adaptive=not args.no_adaptive, smooth_rows=args.smooth, ets=args.ets,
+                     fold_budget=args.fold_budget, deinterfere=args.deinterfere)
+    if args.file:
+        source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
+    else:
+        if args.freq is None:
+            raise ValueError("give --freq (Hz) for a live radio, or --file to replay a .cu8")
+        source = RtlSdrSource(args.freq, args.rate, args.gain, device=args.device, ppm=args.ppm)
+    # square screen pixels: the window keeps the screen's (or the whole raster's) shape
+    vh = round(args.view_width * (cfg.height / cfg.width if cfg.crop else cfg.v_total / cfg.h_total))
+    restore = None
+    vw = args.view_width
+    if args.restore:
+        restore = _fold_restorer(args.restore, cfg.width if cfg.crop else cfg.h_total,
+                                 args.restore_device)
+        vw *= 2                                   # [live | restored]
+    sinks = []
+    if not args.no_window:
+        sinks.append(TkSink(vw, vh) if args.viewer == "tk" else FfplaySink(vw, vh))
+    if args.png:
+        sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
+    if args.mp4:
+        sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
+    print(f"live: {cfg.width}x{cfg.height} ({cfg.h_total}x{cfg.v_total}) "
+          f"px clock {px / 1e6:.4f} MHz, {args.rate / 1e6:.3f} MS/s, "
+          f"view every {cfg.refresh_s:g} s. Ctrl+C to stop.")
+    try:
+        run_live(cfg, source, sinks, max_seconds=args.seconds, restore=restore)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        source.close()
+        for s in sinks:
+            s.close()
+    return 0
+
+
+def _fold_restorer(checkpoint: str, width: int, device: str):
+    """Callable: K short averages of the cropped live view (K, rows, bins), interference
+    already out -> restored content map (rows, width)."""
+    import torch
+
+    from rephos.restore.foldnet import load_foldnet, restore_slices
+
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = load_foldnet(checkpoint, device)
+
+    def run(slices):
+        return restore_slices(model, slices, width / slices.shape[2], width)
+    return run
+
+
+def cmd_train_fold(args) -> int:
+    from rephos.restore.foldnet import FoldTrainSpec, train_foldnet
+
+    spec = FoldTrainSpec(steps=args.steps, batch=args.batch, crop=(args.crop_rows, args.crop_bins),
+                         slices=args.slices, width=args.width, lr=args.lr, seed=args.seed,
+                         threads=args.threads, init=args.init, device=args.device,
+                         workers=args.workers, read_weight=args.read_weight, reader=args.reader,
+                         reader_steps=args.reader_steps, small_text=args.small_text,
+                         pool=args.pool)
+    train_foldnet(spec, args.out)
+    print(f"wrote {args.out}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="rephos", description="Re-Phosphor TEMPEST reconstruction")
     p.add_argument("--version", action="version", version=f"rephos {__version__}")
@@ -288,6 +379,83 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--screens", type=int, default=8)
     sp.add_argument("--device", default="auto")
     sp.set_defaults(fn=cmd_eval_hint)
+
+    sp = sub.add_parser("live", help="live view: lock to the line rate, show a rolling average")
+    src = sp.add_mutually_exclusive_group()
+    src.add_argument("--freq", type=float, help="tune frequency in Hz (rtl_sdr), e.g. 320.2e6")
+    src.add_argument("--file", help="replay a .cu8 recording instead of the radio")
+    sp.add_argument("--rate", type=float, default=2.5e6, help="sample rate (S/s)")
+    sp.add_argument("--gain", type=float, default=40.0)
+    sp.add_argument("--device", type=int, default=0, help="rtl_sdr device index")
+    sp.add_argument("--ppm", type=int, default=0)
+    sp.add_argument("--mode", help="target video mode, e.g. 1920x1080@60 or 800x600@60 "
+                                   "(VESA/CEA timings); the flags below override it")
+    sp.add_argument("--width", type=int)
+    sp.add_argument("--height", type=int)
+    sp.add_argument("--h-total", type=int, help="pixels per line, blanking included")
+    sp.add_argument("--v-total", type=int, help="lines per frame, blanking included")
+    sp.add_argument("--refresh", type=float, help="target refresh (Hz)")
+    sp.add_argument("--pixel-clock", type=float, help="Hz; default h_total*v_total*refresh")
+    sp.add_argument("--memory", type=float, default=0.5,
+                    help="averaging memory (s) with --no-adaptive")
+    sp.add_argument("--max-memory", type=float, default=3.0,
+                    help="longest average (s) where the screen stays still. Longer = cleaner "
+                         "still test screens, but a change too faint to detect can linger "
+                         "this long")
+    sp.add_argument("--every", type=float, default=0.25, help="view refresh (s)")
+    sp.add_argument("--no-adaptive", action="store_true",
+                    help="one --memory average everywhere (default: average still areas for as "
+                         "long as they stay still, follow changed areas at once)")
+    sp.add_argument("--ets", type=int,
+                    help="bins per sample (sub-sample detail on still content); default: as "
+                         "many as the sample rate and this CPU allow, up to 4. 1 = off")
+    sp.add_argument("--fold-budget", type=float, default=0.35,
+                    help="auto --ets: largest share of one CPU core the fold + view may use")
+    sp.add_argument("--smooth", type=int,
+                    help="average N neighbouring lines (default: from pixels per sample)")
+    sp.add_argument("--seconds", type=float, help="stop after this long")
+    sp.add_argument("--no-crop", action="store_true", help="show the whole raster + blanking")
+    sp.add_argument("--no-window", action="store_true", help="no window (e.g. --png only)")
+    sp.add_argument("--viewer", choices=["tk", "ffplay"], default="tk", help="window backend")
+    sp.add_argument("--png", help="also rewrite this PNG every refresh")
+    sp.add_argument("--view-width", type=int, default=800, help="window width (px)")
+    sp.add_argument("--deinterfere", action="store_true",
+                    help="notch frame-locked interference stripes out of the view (always on "
+                         "for --restore)")
+    sp.add_argument("--mp4", help="also record the views to this .mp4 (needs ffmpeg)")
+    sp.add_argument("--restore", metavar="CKPT",
+                    help="FoldNet checkpoint (rephos train-fold): show [live | restored]")
+    sp.add_argument("--restore-device", default="auto", help="cpu, cuda or auto")
+    sp.add_argument("--fast", action="store_true",
+                    help="--file: read as fast as the host can (views stay on recording time)")
+    sp.add_argument("--loop", action="store_true", help="--file: loop forever")
+    sp.set_defaults(fn=cmd_live)
+
+    sp = sub.add_parser("train-fold", help="train the live-view restore model (FoldNet) "
+                                           "on simulated folds")
+    sp.add_argument("--out", default="checkpoints/foldnet.pt")
+    sp.add_argument("--steps", type=int, default=8000)
+    sp.add_argument("--batch", type=int, default=8)
+    sp.add_argument("--crop-rows", type=int, default=160)
+    sp.add_argument("--crop-bins", type=int, default=128)
+    sp.add_argument("--slices", type=int, default=4, help="short averages the model sees")
+    sp.add_argument("--width", type=int, default=16, help="channels of the first level")
+    sp.add_argument("--lr", type=float, default=1e-3)
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--threads", type=int, default=0, help="CPU threads (0 = torch default)")
+    sp.add_argument("--init", help="fine-tune from this checkpoint instead of starting fresh")
+    sp.add_argument("--device", default="cpu", help="cpu or cuda")
+    sp.add_argument("--workers", type=int, default=0,
+                    help="processes simulating screens in parallel (use most CPU cores on a GPU)")
+    sp.add_argument("--pool", type=int, default=600, help="simulated screens kept in memory")
+    sp.add_argument("--read-weight", type=float, default=0.05,
+                    help="weight of the character-reader loss (0 = off)")
+    sp.add_argument("--reader", help="character reader checkpoint (default: train one and save "
+                                     "it beside --out)")
+    sp.add_argument("--reader-steps", type=int, default=1500)
+    sp.add_argument("--small-text", type=float, default=32.0,
+                    help="text below this size in px weighs up to 4x in the loss (0 = off)")
+    sp.set_defaults(fn=cmd_train_fold)
 
     sp = sub.add_parser("hash", help="SHA-256 a file (chain of custody)")
     sp.add_argument("file")
