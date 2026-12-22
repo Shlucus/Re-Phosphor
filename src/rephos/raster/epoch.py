@@ -258,11 +258,12 @@ class EpochFolder:
             whole.append(m - m.mean())
             m = m.reshape(self.vt, self.nc)[:h * rows].reshape(h, rows, self.nc).mean(1)
             x.append(m / np.median(m))
-        a, b = np.stack(x[:-recent]), np.stack(x[-recent:])
+        # the middle one of the last pieces: a new picture stays, a receiver still settling doesn't
+        a, b = np.stack(x[:-recent]), np.median(x[-recent:], 0)
         sd = a.std(0, ddof=1)
         sd = np.maximum(sd, np.median(sd)) * np.sqrt(1 / len(a) + 1 / recent)
         # an edge that moved by one bin is the clock's rounding, not a new picture
-        off = np.min([np.abs(b.mean(0) - np.roll(a.mean(0), d, 1)) for d in (-1, 0, 1)], 0)
+        off = np.min([np.abs(b - np.roll(a.mean(0), d, 1)) for d in (-1, 0, 1)], 0)
         if np.sum(off > 4 * sd) > max(self.change * off.size, 5):
             if self._gain(np.fft.rfft(sum(whole[:-recent])) * np.conj(
                     np.fft.rfft(sum(whole[-recent:]))))[0] > self.min_jump:
