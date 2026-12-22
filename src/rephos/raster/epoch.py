@@ -63,7 +63,6 @@ class EpochFolder:
         self.searches = 3
         self.visit, self.end = 0, None  # stretches without a hop, end of the last piece
         self.hop, self.max_hop = hop or 0.0, 6.0  # bins lost at every hop
-        self.fresh = hop is None  # not measured yet
         self.known = hop
         self.jumps: dict[int, int] = {}  # visit -> extra bins lost just before it
         self.min_jump = 3.0
@@ -151,18 +150,17 @@ class EpochFolder:
             y = self._climb(x, zf, kf, t, v, v, lost, (dr / 2, 0, 0))[0]
             if self.known is not None:
                 y[1:] = 0.0, self.known
-            for _ in range(2 if self.fresh else 0):
+            else:  # the loss that lines the visits up with no jumps at all
                 hops = np.arange(-self.max_hop, self.max_hop + 1e-9, 0.25)
-                turns = np.array([y[0] * t + y[1] * t * t + h * v + lost for h in hops])
+                turns = np.array([y[0] * t + y[1] * t * t + h * v for h in hops])
                 y[2] = hops[int(self._sharpness(turns, zf, kf, scene).argmax())]
-                lost = self._find_jumps(z, y[0] * t + y[1] * t * t + y[2] * v, v, scene)
-            self.fresh = self.fresh and span < 2 * self.settle
             each = span / (len(ids) - 1)
             best = -np.inf
             for a in (y, x):
                 lost = self._find_jumps(z, a[0] * t + a[1] * t * t + a[2] * v, v, scene)
                 a, score = self._climb(a, zf, kf, t, v, scene, lost,
                                        (dr / 2, dq / 2, 1.0 / len(ids)), each)
+                score *= 1 - 0.02 * len(self.jumps)  # a jump is rare, so it has to earn its place
                 if score > best:
                     best, x, jumps = score, a, self.jumps
             self.jumps = jumps
