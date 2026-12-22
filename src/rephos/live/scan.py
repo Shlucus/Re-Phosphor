@@ -33,9 +33,9 @@ MAYBE = 6.0             # worth remembering: two of these at the same clock are 
 SAME_PPM = 1.5          # sightings closer than this are one screen
 EDGE = 0.46             # part of the sample rate, either side, that radios pass well
 GHOST = 4.6             # nepers of power (20 dB): so much weaker right beside a tone is its own skirt
-PLENTY = 2.0            # detail that makes a better frequency not worth looking for
+PLENTY = 4.0            # detail that makes a better frequency not worth looking for
 BESIDE = 0.08           # radios are noisy at their exact centre: tune this far next to a tone
-CLEAR = 1.2             # detail x seconds of averaging at which big text reads well
+CLEAR = 0.8             # detail x seconds of averaging at which big text reads well
 
 
 @dataclass
@@ -150,6 +150,12 @@ class Spectrum:
             weak = (score < 0.7 * score[i]) | (power < power[i] - GHOST)
             score[(near < 12) | (near < beside) & (copy | weak)] = -np.inf
         return out
+
+
+def _promise(s: Sighting) -> tuple:
+    """Order to measure in. With 10 bits per pixel, every fifth multiple of the pixel clock has a
+    strong steady tone and hardly any picture."""
+    return s.harmonic % 5 == 0, -(s.detail or 0.0), -s.power
 
 
 def _total(s: Screen) -> float:
@@ -373,7 +379,7 @@ class Finder:
         sightings: dict[int, Sighting] = {}
         every = multiples(screen.timing, self.low, self.high)
         # the strongest ones known so far first: up close one of them is good enough
-        known = sorted(screen.sightings.values(), key=lambda s: (-(s.detail or 0.0), -s.power))[:3]
+        known = sorted(screen.sightings.values(), key=_promise)[:3]
         for h in [s.harmonic for s in known if s.harmonic in every]:
             self._hear(h, screen, sightings)
         if sightings:
@@ -407,7 +413,7 @@ class Finder:
 
     def _best(self, screen: Screen, top: int, seconds: float) -> float:
         """Measures the `top` strongest sightings; the detail of the best one."""
-        for s in sorted(screen.sightings.values(), key=lambda s: -s.power)[:top]:
+        for s in sorted(screen.sightings.values(), key=_promise)[:top]:
             if s.detail is None:
                 self._measure(s, seconds, screen)
         # a burst from something else can look like a picture once: the winner has to win twice
@@ -501,7 +507,11 @@ def measure(x: np.ndarray, fs: float, s: Sighting, screen: Screen,
         full[folder.k % folder.n] = h
         img = active_view(ifft(full).reshape(folder.vt, folder.nc), size.width, size.height,
                           t.h_total, t.v_total, origin=where)
-        halves.append(img - img.mean())
+        # the steady frame around the picture is far stronger than the picture and rings into it:
+        # leave the border out, and stripes that run straight across
+        dy, dx = img.shape[0] // 16, max(2, img.shape[1] // 16)
+        img = img[dy:-dy, dx:-dx]
+        halves.append(img - img.mean(0) - img.mean(1)[:, None] + img.mean())
     a, b = halves
     noise = float((np.abs(a - b) ** 2).mean()) / 4 * folder.used * folder.PIECE_S
     return float(np.vdot(a, b).real / a.size / (noise + 1e-30)), name
