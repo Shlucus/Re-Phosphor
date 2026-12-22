@@ -33,6 +33,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from rephos.restore.foldsim import OUT_UP, FoldSimSpec, make_frame, noisy_slices
+from rephos.restore.screens import ScreenLibrary
 
 
 def _block(ci: int, co: int) -> nn.Sequential:
@@ -148,6 +149,9 @@ class FoldTrainSpec:
     read_weight: float = 0.05
     reader: str | None = None    # reader checkpoint; None = train one first (saved beside out)
     reader_steps: int = 1500
+    screens: str | None = None   # folder of real screenshots (rephos.restore.screens)
+    screens_share: float = 0.6   # share of training screens taken from it
+    screens_holdout: float = 0.2  # share of its apps left out, for testing
     small_text: float = 32.0     # text below this size (px) weighs up to 4x (0 = off)
 
 
@@ -196,11 +200,14 @@ class _Stream(torch.utils.data.IterableDataset):
         wid, nw = (info.id, info.num_workers) if info else (0, 1)
         rng = np.random.default_rng([spec.seed, wid])
         glyphs = spec.read_weight > 0 or spec.small_text > 0
+        library = (ScreenLibrary(spec.screens, test_share=spec.screens_holdout)
+                   if spec.screens else None)
 
         def frame():
             while True:
                 fr = make_frame(rng, sim, bins=(max(spec.crop[1], 128), 320), glyphs=glyphs,
-                                small_text=spec.small_text or 1.0)
+                                small_text=spec.small_text or 1.0, screens=library,
+                                screens_share=spec.screens_share)
                 if fr.clean.shape[0] >= spec.crop[0]:
                     return fr
         pool = [frame() for _ in range(max(8, spec.pool // nw))]
