@@ -11,6 +11,7 @@ from rephos.colorize.powermap import (
     box_mean,
     grey_distance,
     is_neutral,
+    region_map,
     theme_map,
 )
 from rephos.colorize.screens import THEMES, calibration_patches, patch_card, ui_screen
@@ -94,3 +95,23 @@ def test_screens_use_only_theme_colours():
         assert {tuple(c) for c in used} <= {tuple(c) for c in t.colours}, t.name
     card = patch_card(calibration_patches(0), 800, 600)
     assert card.shape == (600, 800, 3) and len(np.unique(card.reshape(-1, 3), axis=0)) > 50
+
+
+def test_region_map_is_conservative_and_finds_accent_boxes():
+    cal = _truth()
+    t = THEMES[2]
+    img = ui_screen(t, 640, 480, seed=0)
+    px = 8
+    u, inv = np.unique(img.reshape(-1, 3), axis=0, return_inverse=True)
+    mu = cal.predict(u)[inv.ravel()].reshape(480, 640 // px, px, 2).mean(2)
+    rng = np.random.default_rng(2)
+    ras = np.moveaxis(mu, -1, 0) + rng.normal(0, 3.0, (2, 480, 640 // px))
+    rm = region_map(ras, cal, t.colours, bin_noise=np.array([3.0, 3.0]), px_per_bin=px)
+    assert rm.dark and is_neutral(rm.theme[rm.background]) and rm.theme[rm.background][0] < 64
+    truth = img[:, px // 2::px]
+    uni = np.all(img.reshape(480, 640 // px, px, 3) == truth[:, :, None], axis=(2, 3))
+    g, p = truth[uni], rm.rgb()[uni]
+    acc = ~is_neutral(g)
+    assert np.mean(~is_neutral(p[~acc])) < 0.03  # few greys painted
+    assert np.mean(np.all(p[acc] == g[acc], 1)) > 0.5
+    assert rm.regions and all(0 < r.confidence <= 1 for r in rm.regions)

@@ -224,3 +224,80 @@ def theme_map(rasters: np.ndarray, decoder: ThemeDecoder, box: tuple[int, int] =
             break
         lab = new
     return lab
+
+
+@dataclass
+class Region:
+    rows: tuple[int, int]  # raster rows [y0, y1)
+    bins: tuple[int, int]  # raster bins [b0, b1)
+    colour: int  # index into RegionMap.theme
+    confidence: float  # 0..1, from the pooled chi-square margin over the best neutral
+
+
+@dataclass
+class RegionMap:
+    """Conservative colour guide for the restore model: the frame defaults to the theme's
+    background neutral, and only box-shaped regions with strong pooled evidence get an accent."""
+
+    theme: np.ndarray  # (M, 3)
+    background: int  # theme index
+    dark: bool  # dark-mode page
+    labels: np.ndarray  # (H, W) theme index per raster bin
+    confidence: np.ndarray  # (H, W) 0 where neutral
+    regions: list[Region]
+
+    def rgb(self) -> np.ndarray:
+        return self.theme[self.labels]
+
+
+def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray,
+               bin_noise: np.ndarray, evidence: float = 2.5, margin: float = 1.0,
+               smooth: tuple[int, int] = (8, 2), min_rows: int = 10, min_bins: int = 2,
+               max_area: float = 0.3, min_fill: float = 0.5, max_aspect: float = 3.0,
+               px_per_bin: float = 1.0) -> RegionMap:
+    """(K, H, W) folded power rasters (one per harmonic, active area) -> RegionMap.
+
+    1. Background: the theme neutral that best explains the median bin (UI frames are mostly
+       one neutral), which also says dark or light mode.
+    2. Per bin, accent evidence = best neutral chi-square - best accent chi-square, box-smoothed;
+       connected areas above `evidence` are candidate boxes.
+    3. A candidate is kept only if it is box-like (fill of its bounding box >= min_fill, not a
+       thin sliver, at most max_area of the frame) and its pooled chi-square prefers one accent
+       over every neutral by more than `margin` per bin. Its whole bounding box gets that accent.
+    Everything else stays background: a missed accent costs less than a painted grey.
+    `bin_noise` is the per-bin noise of each harmonic (e.g. std inside calibration patches)."""
+    from scipy import ndimage
+
+    theme = np.unique(np.asarray(theme, np.uint8).reshape(-1, 3), axis=0)
+    neu = is_neutral(theme)
+    mu = cal.predict(theme)  # (M, K)
+    sig = np.sqrt(np.asarray(bin_noise, np.float64) ** 2 + cal.sigma ** 2)
+    K, h, w = rasters.shape
+    cost = np.zeros((h, w, len(theme)))
+    for k in range(K):
+        cost += ((rasters[k][..., None] - mu[None, None, :, k]) / sig[k]) ** 2
+    ni, ai = np.where(neu)[0], np.where(~neu)[0]
+    bg = int(ni[np.argmin(np.median(cost[..., ni].reshape(-1, len(ni)), 0))])
+    labels = np.full((h, w), bg)
+    conf = np.zeros((h, w))
+    regions: list[Region] = []
+    if len(ai) and len(ni):
+        ev = box_mean(cost[..., ni].min(-1) - cost[..., ai].min(-1), *smooth)
+        lab, _ = ndimage.label(ev > evidence)
+        for i, sl in enumerate(ndimage.find_objects(lab), 1):
+            m = lab[sl] == i
+            area, hh, ww = int(m.sum()), sl[0].stop - sl[0].start, sl[1].stop - sl[1].start
+            if (hh < min_rows or ww < min_bins or area > max_area * h * w
+                    or area < min_fill * hh * ww or hh > max_aspect * ww * px_per_bin):
+                continue
+            c = cost[sl][m].sum(0)
+            a = int(ai[np.argmin(c[ai])])
+            g = float(c[ni].min() - c[a]) / area
+            if g <= margin:
+                continue
+            labels[sl] = a
+            conf[sl] = 1.0 - np.exp(-g)
+            regions.append(Region((sl[0].start, sl[0].stop), (sl[1].start, sl[1].stop), a,
+                                  1.0 - float(np.exp(-g))))
+    luma = float(theme[bg].astype(np.float64) @ np.array([0.2126, 0.7152, 0.0722]))
+    return RegionMap(theme, bg, luma < 128, labels, conf, regions)
