@@ -11,7 +11,7 @@ import pytest
 from rephos.live import auto
 from rephos.live.mode import cvt_reduced, known_timings, lookup
 from rephos.live.radio import HackRfRadio, Radio, Recordings, RtlTcpRadio, open_radio
-from rephos.live.scan import Finder, multiples, plan, reach
+from rephos.live.scan import Finder, Screen, Sighting, multiples, plan, reach
 
 FS = 2.5e6
 T = known_timings()
@@ -122,6 +122,24 @@ def test_modes_that_share_tones(mode: str) -> None:
     finder.survey(found[0])
     assert found[0].name == mode
     assert abs(found[0].ppm + 20) < 0.3
+
+
+def test_a_mode_with_one_multiple_in_range_is_heard_twice() -> None:
+    name = "1920x1080@144-rb2"
+    room = Room([(name, -31.0, {1: (0.12, 0.8)})])
+    found = Finder(room, {name: T[name]}, high_hz=500e6).sweep()
+    assert [(s.name, s.twice) for s in found] == [(name, True)]
+
+
+def test_a_weak_copy_beside_a_strong_screen_is_not_a_screen() -> None:
+    strong, copy = (Screen(n, T[n], 0.0) for n in ("1920x1080@60", "1920x1080@120"))
+    strong.sightings[4] = Sighting(4, 594e6, 200e3, 15.0, 12.0)
+    copy.sightings[2] = Sighting(2, 594e6, 200.9e3, 13.0, 5.0)
+    f = Finder(Room([]), SOME)
+    f.screens = [copy, strong]
+    assert f.confirmed() == [strong]
+    copy.sightings[1] = Sighting(1, 297e6, 200e3, 13.0, 5.0)    # seen where the other is not
+    assert f.confirmed() == [strong, copy]
 
 
 class Window:
