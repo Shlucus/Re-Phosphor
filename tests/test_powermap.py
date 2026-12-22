@@ -13,6 +13,7 @@ from rephos.colorize.powermap import (
     box_mean,
     grey_distance,
     is_neutral,
+    layout_tree,
     region_map,
     segment_boxes,
     theme_map,
@@ -145,3 +146,32 @@ def test_segment_boxes_keeps_boxes_whole():
     a, b, bg = lab[30, 10], lab[60, 25], lab[5, 30]
     assert len({a, b, bg}) == 3
     assert np.mean(lab[20:40, 5:15] == a) > 0.95 and np.mean(lab[48:68, 20:35] == b) > 0.95
+
+
+def test_layout_tree_finds_a_faint_sidebar_that_is_split_by_its_selected_item():
+    rng = np.random.default_rng(5)
+    clean = np.full((2, 240, 30), 100.0)
+    clean[0, 24:, :8] = 102.5  # sidebar: half a noise step
+    clean[1, 24:, :8] = 97.5
+    clean[:, 96:120, :8] = 150  # selected item
+    clean[0, :24] = 80  # title bar
+    r = clean * (1 + rng.normal(0, 0.05, clean.shape))
+    t = layout_tree(r, np.array([0.05, 0.05]))
+    assert (0, 24, 0, 30) in t.panels
+    assert any(b[0] == 24 and b[1] == 240 and b[2] == 0 and abs(b[3] - 8) <= 1 for b in t.panels)
+    assert t.labels.shape == (240, 30)
+
+
+def test_layout_tree_changes_greys_only():
+    cal, t, px = _truth(), THEMES[2], 16
+    img = ui_screen(t, 640, 480, seed=0)
+    u, inv = np.unique(img.reshape(-1, 3), axis=0, return_inverse=True)
+    mu = cal.predict(u)[inv.ravel()].reshape(480, 640 // px, px, 2).mean(2)
+    r = np.moveaxis(mu, -1, 0) * (1 + np.random.default_rng(6).normal(0, 0.05,
+                                                                     (2, 480, 640 // px)))
+    noise = np.array([0.05, 0.05])
+    a = region_map(r, cal, t.colours, noise)
+    b = region_map(r, cal, t.colours, noise, tree=layout_tree(r, noise))
+    assert np.array_equal(a.labels, b.labels) and np.array_equal(a.confidence, b.confidence)
+    assert b.panels and not a.panels
+    assert is_neutral(b.layout_rgb()[b.confidence == 0]).all()

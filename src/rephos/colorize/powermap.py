@@ -246,6 +246,7 @@ class RegionMap:
     confidence: np.ndarray  # (H, W) 0 where neutral
     regions: list[Region]
     layout: np.ndarray  # (H, W) labels, with every other area as its most likely theme neutral
+    panels: list[tuple[int, int, int, int]] = field(default_factory=list)  # `layout_tree` boxes
 
     def rgb(self) -> np.ndarray:
         """Accents on a flat background."""
@@ -345,11 +346,113 @@ def segment_boxes(rasters: np.ndarray, noise: np.ndarray, merge: float = 80.0, t
     return np.concatenate([lab, np.repeat(lab[-1:], h - len(lab), 0)]) if len(lab) < h else lab
 
 
+@dataclass
+class Layout:
+    """Page structure from `layout_tree`, no colour claimed."""
+
+    labels: np.ndarray  # (H, W) panel id per raster bin, panels merged when they look alike
+    panels: list[tuple[int, int, int, int]]  # nested boxes: rows [y0, y1), bins [b0, b1)
+
+
+def layout_tree(rasters: np.ndarray, noise: np.ndarray, price: float = 40.0, tile: int = 12,
+                merge: float = 160.0, min_panel: float = 0.015) -> Layout:
+    """(K, H, W) power -> title bars, sidebars, cards: the best way to saw the page into boxes.
+
+    App windows are cut edge to edge: bars first, then the sidebar, then cards. Among all such
+    nested straight cuts this finds the one with the least squared error (log power, in noise
+    units, all harmonics together) plus `price` per box. A cut is judged over its whole length,
+    so an edge too faint to see in any one row still counts, where `segment_boxes` works outwards
+    from small tiles and loses it. Exact, by dynamic programming over every box of `tile` rows x
+    1 bin; about 1 s for 600 x 50. `panels` lists every box on the way down that covers at least
+    `min_panel` of the frame. Boxes sit on the tile grid: use `segment_boxes` for colour."""
+    k_, h0, w0 = rasters.shape
+    rows = h0 // tile
+    x = np.log(np.maximum(rasters[:, :rows * tile], 1e-9)) / np.asarray(noise)[:, None, None]
+    x = x.reshape(k_, rows, tile, w0).mean(2) * np.sqrt(tile)
+    x = x - x.mean((1, 2), keepdims=True)
+    acc = np.zeros((k_ + 1, rows + 1, w0 + 1))
+    acc[:k_, 1:, 1:] = x.cumsum(1).cumsum(2)
+    acc[k_, 1:, 1:] = (x ** 2).sum(0).cumsum(0).cumsum(1)
+    best = np.full((rows + 1, w0 + 1, rows, w0), np.inf, np.float32)  # [height, width, row, bin]
+    cut = np.zeros((rows + 1, w0 + 1, rows, w0), np.int16)  # > 0 rows above, < 0 bins left
+    for h in range(1, rows + 1):
+        a = np.arange(rows - h + 1)
+        i = np.arange(1, h)[:, None]
+        for w in range(1, w0 + 1):
+            c = np.arange(w0 - w + 1)
+            box = acc[:, h:, w:] - acc[:, :len(a), w:] - acc[:, h:, :len(c)] \
+                + acc[:, :len(a), :len(c)]
+            cost = (box[k_] - (box[:k_] ** 2).sum(0) / (h * w) + price).astype(np.float32)
+            z = np.zeros(cost.shape, np.int16)
+            if h > 1:
+                v = best[i, w, a[None], :len(c)] + best[h - i, w, a[None] + i, :len(c)]
+                n = v.argmin(0)
+                m = np.take_along_axis(v, n[None], 0)[0]
+                z = np.where(m < cost, n + 1, z)
+                cost = np.minimum(m, cost)
+            if w > 1:
+                j = np.arange(1, w)[:, None]
+                v = best[h][j, :len(a), c[None]] + best[h][w - j, :len(a), c[None] + j]
+                n = v.argmin(0)
+                m = np.take_along_axis(v, n[None], 0)[0].T
+                z = np.where(m < cost, -(n.T + 1), z)
+                cost = np.minimum(m, cost)
+            best[h, w, :len(a), :len(c)] = cost
+            cut[h, w, :len(a), :len(c)] = z
+    lab = np.zeros((rows, w0), int)
+    panels, todo, leaves = [], [(0, rows, 0, w0)], 0
+    while todo:
+        a, b, c, d = todo.pop()
+        z = int(cut[b - a, d - c, a, c])
+        if (b - a) * (d - c) >= min_panel * rows * w0:
+            panels.append((a * tile, h0 if b == rows else b * tile, c, d))
+        if z == 0:
+            lab[a:b, c:d] = leaves
+            leaves += 1
+        elif z > 0:
+            todo += [(a, a + z, c, d), (a + z, b, c, d)]
+        else:
+            todo += [(a, b, c, c - z), (a, b, c - z, d)]
+    lab = _merge_alike(lab, x, merge)
+    lab = np.repeat(lab, tile, 0)
+    if len(lab) < h0:
+        lab = np.concatenate([lab, np.repeat(lab[-1:], h0 - len(lab), 0)])
+    return Layout(lab, panels)
+
+
+def _merge_alike(lab: np.ndarray, x: np.ndarray, limit: float) -> np.ndarray:
+    """Join touching regions of `lab` whose means over x (K, rows, W) differ by < limit."""
+    n = int(lab.max()) + 1
+    area = np.bincount(lab.ravel(), minlength=n).astype(np.float64)
+    mean = np.stack([np.bincount(lab.ravel(), v.ravel(), n) for v in x], 1) / area[:, None]
+    touch = np.zeros((n, n), bool)
+    for p, q in ((lab[1:], lab[:-1]), (lab[:, 1:], lab[:, :-1])):
+        touch[p, q] = touch[q, p] = True
+    np.fill_diagonal(touch, False)
+    to = np.arange(n)
+    while touch.any():
+        d = area[:, None] * area / (area[:, None] + area) * (
+            (mean[:, None] - mean) ** 2).sum(2)
+        d[~touch] = np.inf
+        i, j = np.unravel_index(int(d.argmin()), d.shape)
+        if d[i, j] > limit:
+            break
+        mean[i] = (mean[i] * area[i] + mean[j] * area[j]) / (area[i] + area[j])
+        area[i] += area[j]
+        touch[i] |= touch[j]
+        touch[:, i] |= touch[:, j]
+        touch[i, i] = False
+        touch[j] = touch[:, j] = False
+        to[to == j] = i
+    return np.unique(to[lab], return_inverse=True)[1].reshape(lab.shape)
+
+
 def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray, noise: np.ndarray,
                drift: np.ndarray | None = None, merge: float = 80.0, margin: float = 2.0,
                box_margin: float = -5.0, model_error: float = 0.02, max_misfit: float = 16.0,
                max_spread: float = 2.5, min_rows: int = 10, min_bins: int = 2,
-               max_area: float = 0.3, min_fill: float = 0.5) -> RegionMap:
+               max_area: float = 0.3, min_fill: float = 0.5, tree: Layout | None = None,
+               grey_margin: float = 4.0) -> RegionMap:
     """(K, H, W) folded power rasters (one per harmonic, active area) -> RegionMap.
 
     1. `segment_boxes` cuts the frame into flat areas, without looking at colour.
@@ -364,7 +467,9 @@ def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray, no
        with many grey buttons.
     Everything else is background in `labels`, and its most likely grey in `layout`.
     `noise` is the relative noise of one bin per harmonic (std / mean inside a calibration
-    patch); `drift` the per-harmonic level shift from `blanking_lock`."""
+    patch); `drift` the per-harmonic level shift from `blanking_lock`. With a `tree` from
+    `layout_tree`, an area keeps its own grey in `layout` only when that grey beats the one its
+    panel is mostly made of by `grey_margin`; accents are not touched by it."""
     theme = np.unique(np.asarray(theme, np.uint8).reshape(-1, 3), axis=0)
     neu = is_neutral(theme)
     ni, ai = np.where(neu)[0], np.where(~neu)[0]
@@ -417,4 +522,12 @@ def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray, no
             gap = confidence[box] == 0
             labels[box][gap] = layout[box][gap] = g.colour
             confidence[box][gap] = g.confidence
-    return RegionMap(theme, bg, luma < 128, labels, confidence, regions, layout)
+    if tree is not None:
+        m = int(tree.labels.max()) + 1
+        votes = np.stack([np.bincount(tree.labels.ravel(), layout.ravel() == c, m)
+                          for c in ni], 1)
+        panel = ni[votes.argmax(1)][tree.labels]
+        own, other = chi[lab, layout], chi[lab, panel]
+        layout = np.where((confidence == 0) & (other - own <= grey_margin), panel, layout)
+    return RegionMap(theme, bg, luma < 128, labels, confidence, regions, layout,
+                     tree.panels if tree is not None else [])
