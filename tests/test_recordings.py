@@ -23,7 +23,7 @@ def folder(tmp_path):
     rng = np.random.default_rng(0)
     noise = 0.02 * (rng.standard_normal((4, *z.shape)) + 1j * rng.standard_normal((4, *z.shape)))
     np.savez(tmp_path / "a.npz", z=(z + noise).astype(np.complex64), img=img, fit=0.9)
-    np.savez(tmp_path / "bad.npz", z=(z + noise).astype(np.complex64), img=img, fit=0.05)
+    np.savez(tmp_path / "bad.npz", z=(z + noise).astype(np.complex64), img=img, fit=0.0)
     return tmp_path
 
 

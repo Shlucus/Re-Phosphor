@@ -43,7 +43,7 @@ def _columns(a: np.ndarray, n: int, width: float, start: float) -> np.ndarray:
 class RecordingLibrary:
     """Every .npz under `folder`, kept in memory (about 1.5 MB a screen)."""
 
-    def __init__(self, folder: str | Path, min_fit: float = 0.15) -> None:
+    def __init__(self, folder: str | Path, min_fit: float = 0.05) -> None:
         self.items = []
         for f in sorted(Path(folder).rglob("*.npz")):
             with np.load(f) as d:
