@@ -96,3 +96,19 @@ def test_remove_spurs_takes_the_tone_and_leaves_the_picture():
     noise = np.random.default_rng(0).normal(0, 0.05, img.shape)
     out = remove_spurs(img + noise + tone.reshape(img.shape))
     assert np.std(out - img) < 0.12 and np.std(tone) > 0.35
+
+
+def test_the_picture_stays_put_when_a_jump_leaves_the_window():
+    f = EpochFolder(FS, LINE, VT, NC, bands=2, hop=2.0, window_s=3.0)
+    seen = []
+
+    def lost(v):
+        if v in (8, 14):
+            f.solve()
+            seen.append(f.rasters()[0])
+        return 2 * v + 94 * (v >= 5)
+
+    _feed(f, lambda t, b: _screen(2 + b), 8, 0.0, 0.0, hop=True, lost=lost)
+    first, last = (np.fft.rfft((x - x.mean()).ravel()) for x in (seen[0], seen[-1]))
+    lag = int(np.fft.irfft(last * np.conj(first), f.n).argmax())
+    assert f.jumps == {} and min(lag, f.n - lag) <= 3

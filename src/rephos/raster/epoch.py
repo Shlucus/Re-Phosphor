@@ -159,6 +159,8 @@ class EpochFolder:
         self.rate += 2 * self.curve * d
         self.t0 += d
         self.pieces = [(p[0] - d, *p[1:]) for p in self.pieces]
+        for j in [j for j in self.jumps if j <= self.pieces[0][6]]:
+            self.base += self.jumps.pop(j)  # every piece left comes after it
 
     def _turner(self, z: np.ndarray, k: np.ndarray, group: np.ndarray) -> _Turner:
         return _Turner(z, k, group, self.turn, self.fine)
@@ -251,12 +253,13 @@ class EpochFolder:
                     break
         return x, float(score[i])
 
-    def _gain(self, cross: np.ndarray) -> tuple[float, int]:
-        """How much better two sums match after a move than in place, and that move in bins."""
+    def _gain(self, cross: np.ndarray) -> tuple[float, float, int]:
+        """How much better two sums match after a move than in place, in standard deviations and as
+        plain power, and that move in bins."""
         c = irfft(cross, self.n)
         s = int(c.argmax())
-        gain = float((c[s] - max(c[:3].max(), c[-2:].max())) / (c.std() + 1e-30))
-        return gain, (s + self.n // 2) % self.n - self.n // 2
+        rise = float(c[s] - max(c[:3].max(), c[-2:].max()))
+        return rise / float(c.std() + 1e-30), rise, (s + self.n // 2) % self.n - self.n // 2
 
     def _jumped(self, v: np.ndarray) -> np.ndarray:
         return sum((s * (v >= j) for j, s in self.jumps.items()), np.zeros(len(v)))
@@ -277,13 +280,15 @@ class EpochFolder:
         for _ in range(most):
             total = zs.sum(0)
             after = total.copy()
-            best = (self.min_jump, 0, 0)
+            best = (0.0, 0, 0)
             for i in range(1, len(ids)):
                 after -= zs[i - 1]
                 full[span] = ((total - after) * np.conj(after) * weight).sum(0)
-                gain, s = self._gain(full)
-                if gain > best[0]:
-                    best = (gain, i, s)
+                gain, rise, s = self._gain(full)
+                # the gain says whether there is a jump, but it is much the same one hop to
+                # either side; the power put back in place is greatest at the right hop
+                if gain > self.min_jump and rise > best[0]:
+                    best = (rise, i, s)
             _, i, s = best
             if not i:
                 break
