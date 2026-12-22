@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
 
+from rephos.live.clear import ClearFolder
 from rephos.live.folder import (
     CropLock,
     LiveFolder,
@@ -22,7 +22,7 @@ from rephos.live.folder import (
     search_line_rate,
     to_gray8,
 )
-from rephos.live.still import CarrierFinder, StillFolder, find_steady_blanking
+from rephos.live.still import CarrierFinder, Notch, find_steady_blanking
 
 
 @dataclass
@@ -213,71 +213,82 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
     return folder
 
 
-def run_still(cfg: LiveConfig, source, sinks: list, freq_hz: float, window_s: float = 20.0,
-              max_seconds: float | None = None, log=None) -> StillFolder | None:
-    """Live view for a weak leak from a screen that stays still: see rephos.live.still. The
-    picture is worked out again about once a second, beside the radio, from the last window_s."""
+def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float = 30.0,
+              max_seconds: float | None = None, log=None, stop=None) -> ClearFolder | None:
+    """The live view for close and far, still and moving: see rephos.live.clear. It needs to know
+    where the radio is tuned. stop: optional callable (folder) -> bool, asked after every view; the
+    source is left open, so another run can carry on with it."""
     log = log or (lambda m: print(m, flush=True))
-    finder = CarrierFinder(cfg.rate_sps, freq_hz, cfg.pixel_clock_hz, cfg.h_total)
-    chunks = source.chunks(2 * int(round(cfg.rate_sps * cfg.chunk_s)))
-    block, first = [], []
+    finder = CarrierFinder(cfg.rate_sps, freq_hz, cfg.pixel_clock_hz, cfg.h_total, cfg.v_total)
+    chunk_s = min(cfg.chunk_s, cfg.refresh_s) if cfg.refresh_s > 0 else cfg.chunk_s
+    chunks = source.chunks(2 * int(round(cfg.rate_sps * chunk_s)))
+    block, heard = [], []
+    need = max(1, round(1.0 / chunk_s))
+    tone = score = 0.0
     for b in chunks:
         if getattr(source, "last_gap_bytes", 0):
-            block = []                # a look at the spectrum needs unbroken samples
+            block, heard = [], []     # a look at the spectrum needs unbroken samples
         block.append(cu8_to_complex(b))
-        if len(block) * cfg.chunk_s >= 1.0:
-            first = block
+        if len(block) >= need:
+            heard += block
             finder.push(np.concatenate(block))
             block = []
-            if finder.count * cfg.chunk_s * len(first) >= cfg.acquire_s:
+            tone, score = finder.find()
+            if score >= 18 or finder.count >= cfg.acquire_s:
                 break
     if finder.power is None:
         log("no samples from source")
         return None
-    tone, score = finder.find()
     clock = (freq_hz + tone) / finder.harmonic
     log(f"tone at {(freq_hz + tone) / 1e6:.6f} MHz, {finder.harmonic} x the pixel clock "
         f"({(clock / cfg.pixel_clock_hz - 1) * 1e6:+.1f} ppm), stands out {score:.0f}x")
     if score < 12:
         log("WARNING: no clear leak here. Check the frequency, the antenna and the screen mode.")
-    folder = StillFolder(cfg.rate_sps, freq_hz, tone, finder.harmonic, cfg.h_total, cfg.v_total,
-                         window_s)
+    notch = Notch(cfg.rate_sps, finder.others(tone))
+    if notch.tones:
+        log(f"taking out {len(notch.tones)} strong tone(s) of other devices")
+    folder = ClearFolder(cfg.rate_sps, freq_hz, tone, finder.harmonic, cfg.h_total, cfg.v_total,
+                         max_s)
+    for x in heard:                   # what the tone was found in counts for the picture too
+        folder.push(notch.clean(x))
     h_blank = 1 - cfg.width / cfg.h_total
-    paced = getattr(source, "realtime", False)
-
-    def work(pieces) -> tuple[np.ndarray, float]:
+    col_tol = max(1, round(0.02 * folder.nc))
+    crop = CropLock()
+    signal_t = due = due_crop = len(heard) * chunk_s
+    busy, frames, wall = 0.0, 0, time.monotonic()
+    for b in chunks:
         t0 = time.monotonic()
-        folder.solve(pieces)
-        img = folder.picture()
-        if cfg.crop:
-            o = find_steady_blanking(img, h_blank, cfg.v_total - cfg.height)
-            img = active_view(img, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=o)
-        return to_gray8(np.abs(img)), time.monotonic() - t0
-
-    signal_t = due = 0.0
-    job = None
-    with ThreadPoolExecutor(1) as pool:
-        for b in chunks:
-            gap = getattr(source, "last_gap_bytes", 0)
-            if gap:
-                folder.skip(gap // 2)
-            folder.push(cu8_to_complex(b))
-            signal_t += (len(b) + gap) / (2 * cfg.rate_sps)
-            alive = all(not hasattr(s, "poll") or s.poll() for s in sinks)
-            if job is not None and (job.done() or not paced):
-                g, spent = job.result()
-                alive = all([s.show(g) for s in sinks]) and alive
-                sys.stderr.write(f"\r[{signal_t:6.1f}s] averaging {folder.seconds:4.0f} s  "
-                                 f"halves agree {100 * folder.agreement():3.0f}%  "
-                                 f"dropped {getattr(source, 'dropped_s', 0.0):.1f}s  "
-                                 f"{spent:.2f} s per picture   ")
-                sys.stderr.flush()
-                job = None
-            if job is None and signal_t >= due and folder.seconds >= 2:
-                job = pool.submit(work, folder.pieces())
-                due = signal_t + 1.0
-            if not alive or (max_seconds is not None and signal_t >= max_seconds):
+        gap = getattr(source, "last_gap_bytes", 0)
+        if gap:
+            folder.skip(gap // 2)
+        folder.push(notch.clean(cu8_to_complex(b)))
+        signal_t += (len(b) + gap) / (2 * cfg.rate_sps)
+        alive = all([not hasattr(s, "poll") or s.poll() for s in sinks])
+        img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
+        if img is not None:
+            if cfg.crop:
+                if crop.origin is None or not folder.locked or signal_t >= due_crop:
+                    found = find_steady_blanking(img, h_blank, cfg.v_total - cfg.height)
+                    if folder.locked:
+                        crop.update(found, tol=max(2, cfg.v_total // 300), col_tol=col_tol)
+                        due_crop = signal_t + cfg.crop_every_s
+                img = active_view(img, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
+                                  origin=crop.origin or found)
+            g = to_gray8(np.abs(img))
+            alive = all([s.show(g) for s in sinks]) and alive
+            frames += 1
+            due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
+            if stop is not None and stop(folder):
                 break
+        busy += time.monotonic() - t0
+        sys.stderr.write(f"\r[{signal_t:6.1f}s] {'locked   ' if folder.locked else 'searching'}  "
+                         f"sure {100 * folder.quality:3.0f}%  averaging {folder.seconds:4.1f} s  "
+                         f"dropped {getattr(source, 'dropped_s', 0.0):.1f}s  "
+                         f"cpu {100 * busy / max(time.monotonic() - wall, 1e-9):4.0f}%  "
+                         f"views {frames}   ")
+        sys.stderr.flush()
+        if not alive or (max_seconds is not None and signal_t >= max_seconds):
+            break
     sys.stderr.write("\n")
     return folder
 

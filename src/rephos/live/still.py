@@ -12,15 +12,18 @@ is easy to find far below the noise. Following that tone gives two things at onc
 Then the picture so far steers the phase of every short piece of signal (the piece itself left out,
 so noise can't confirm itself). Pieces are kept as a few thousand Fourier terms, which makes a
 whole minute cheap to add up again after each correction. The picture is shown as sharp as two
-independent halves of the recording agree on. A picture that moves is blurred over the window."""
+independent halves of the recording agree on, and the average is only as long as that takes. A
+picture that moves is blurred over the window."""
 
 from __future__ import annotations
 
+import itertools
 from collections import deque
+from typing import NamedTuple
 
 import numpy as np
 from scipy.fft import fft, ifft
-from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d
+from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, uniform_filter1d
 
 from rephos.raster.fold import fold
 
@@ -29,8 +32,8 @@ class CarrierFinder:
     """Collects a few seconds of signal and finds the leak's tone near a harmonic."""
 
     def __init__(self, fs: float, freq_hz: float, pixel_clock_hz: float, h_total: int,
-                 ppm: float = 60.0) -> None:
-        self.fs, self.freq, self.h_total = fs, freq_hz, h_total
+                 v_total: int = 0, ppm: float = 60.0) -> None:
+        self.fs, self.freq, self.h_total, self.v_total = fs, freq_hz, h_total, v_total
         self.harmonic = max(1, round(freq_hz / pixel_clock_hz))
         self.expected = self.harmonic * pixel_clock_hz - freq_hz
         self.line = pixel_clock_hz / h_total
@@ -71,27 +74,145 @@ class CarrierFinder:
         spread = 1.4826 * np.median(np.abs(score - np.median(score))) + 1e-12
         return float(k[i] * df), float((score[i] - np.median(score)) / spread)
 
+    def others(self, tone_hz: float, share: float = 0.01, most: int = 6) -> list[float]:
+        """Strong tones of other devices: `share` of the whole noise or more, and not on the
+        frame-rate steps where everything of the picture is."""
+        p, n = self.power, len(self.power)
+        df = self.fs / n
+        near = max(1, round(20 / df) | 1)
+        p = convolve1d(p, np.ones(near), mode="wrap")
+        total = float(np.median(self.power)) * n
+        frame = (self.freq + tone_hz) / self.harmonic / self.h_total / self.v_total
+        out: list[float] = []
+        while len(out) < most:
+            i = int(p.argmax())
+            if p[i] < share * total:
+                break
+            f = (i if i < n // 2 else i - n) * df
+            steps = (f - tone_hz) / frame
+            lines = (f - tone_hz) / (frame * self.v_total)
+            if (abs(steps - round(steps)) * frame > max(3.0, 2 * df)
+                    and abs(lines - round(lines)) * self.v_total > 0.7):
+                out.append(f)
+            p[np.arange(i - round(60 / df), i + round(60 / df) + 1) % n] = 0
+        return out
+
+
+class Piece(NamedTuple):
+    """A short stretch of signal, turned so that the leak stands still."""
+
+    y: np.ndarray
+    at: int          # its first sample, lost ones included
+    cycles: float    # turns of the tone up to there, from the tuned frequency
+    rate: float      # turns per sample
+
+
+class Rider:
+    """Rides on the leak's tone. A cheap receiver wanders by several Hz within a second, which is
+    turns of phase, while waves only add up when they are in step to a fraction of one. Averaged
+    over a whole frame the picture cancels and the tone is left, so its phase can be read off frame
+    by frame, and over more frames when it is weak."""
+
+    STEP = 250                         # samples turned by the same phase
+
+    def __init__(self, fs: float, freq_hz: float, tone_hz: float, harmonic: int, h_total: int,
+                 v_total: int, piece_s: float) -> None:
+        self.fs, self.freq, self.tone = fs, freq_hz, tone_hz
+        self.steps = max(1, round(piece_s * fs / self.STEP))        # per piece
+        frame = harmonic * h_total * v_total / (freq_hz + tone_hz)
+        self.frame = frame * fs / self.STEP
+        self.wide = 1                  # frames the tone is averaged over
+        self.level = self.noise = 0.0
+        self.reset(0, 0.0)
+
+    def reset(self, at: int, cycles: float) -> None:
+        self.at, self.cycles = at, cycles       # of the first sample in `left`
+        self.left = np.zeros(0, np.complex64)
+        self.past = np.zeros(0, np.complex128)  # the tone before that, one value per step
+        self.angle: float | None = None         # of the tone against our copy, in turns
+
+    def skip(self, samples: int) -> None:
+        samples += len(self.left)
+        self.reset(self.at + samples, self.cycles + (self.angle or 0.0) + self.tone * samples / self.fs)
+
+    def push(self, x: np.ndarray) -> list[Piece]:
+        x = np.concatenate([self.left, x]) if len(self.left) else x
+        m, turn = self.STEP, self.tone / self.fs
+        n = len(x) // m
+        size = max(3, round(self.wide * self.frame) | 1)
+        count = (n - size // 2) // self.steps       # pieces that can be finished
+        if count < 1:
+            self.left = x.copy()
+            return []
+        fine = np.exp(-2j * np.pi * turn * np.arange(m)).astype(np.complex64)
+        steps = np.exp(-2j * np.pi * ((self.cycles + turn * m * np.arange(n)) % 1))
+        body = x[:n * m].reshape(n, m)
+        tone = (body @ fine) / m * steps
+        seen = np.concatenate([self.past, tone])
+        smooth = _box(seen, size)[len(self.past):]
+        used = count * self.steps
+        turns = np.unwrap(np.angle(smooth[:used + 1])) / (2 * np.pi)
+        if self.angle is not None:
+            turns += round(self.angle - turns[0])
+        y = body[:used] * fine * (steps[:used] * np.exp(-2j * np.pi * turns[:used])
+                                  ).astype(np.complex64)[:, None]
+        out, k = [], self.steps
+        ends = turns[np.minimum(np.arange(count + 1) * k, len(turns) - 1)]
+        for i in range(count):
+            out.append(Piece(y[i * k:(i + 1) * k].ravel(), self.at + i * k * m,
+                             self.cycles + turn * i * k * m + float(ends[i]),
+                             turn + float(ends[i + 1] - ends[i]) / (k * m)))
+        self._tune(body, _box(seen, max(3, round(self.frame) | 1)))
+        self.past = seen[:len(self.past) + used][-(size + round(12 * self.frame)):]
+        # carry on with a copy that turns as fast as the tone did here
+        speed = float(ends[-1] - ends[0]) / (used * m)
+        gone = turn * used * m
+        self.past = self.past * np.exp(2j * np.pi * speed * m * np.arange(-len(self.past), 0))
+        self.at += used * m
+        self.cycles += gone
+        self.angle = float(ends[-1])
+        # `past` is kept against the new copy, which starts in step with the old one
+        self.past = self.past * np.exp(-4j * np.pi * speed * m * np.arange(-len(self.past), 0))
+        self.tone += speed * self.fs
+        self.left = x[used * m:].copy()
+        return out
+
+    def _tune(self, body: np.ndarray, frame: np.ndarray) -> None:
+        """Average over as few frames as give a phase good to about a quarter radian."""
+        few = body[::8]
+        noise = float((few.real ** 2 + few.imag ** 2).mean()) / (self.frame * self.STEP)
+        level = float((np.abs(frame) ** 2).mean()) - noise
+        self.level += (level - self.level) * (0.3 if self.level else 1)
+        self.noise = noise
+        self.wide = int(np.clip(np.ceil(8 * noise / max(self.level, noise / 10)), 1, 8))
+
+
+def _box(a: np.ndarray, size: int) -> np.ndarray:
+    return (uniform_filter1d(a.real, size, mode="nearest")
+            + 1j * uniform_filter1d(a.imag, size, mode="nearest"))
+
 
 class StillFolder:
     """push() cu8 samples as complex64, solve(), then picture()."""
 
     PIECE_S = 0.05
-    PER_BLOCK = 20   # pieces between two looks at the tone: about a second
 
     def __init__(self, fs: float, freq_hz: float, tone_hz: float, harmonic: int, h_total: int,
-                 v_total: int, window_s: float = 20.0) -> None:
+                 v_total: int, window_s: float = 20.0, enough: float = 0.97) -> None:
+        """window_s is the longest average. The one in use is only as long as it takes for the two
+        halves to agree by `enough`, so a strong leak follows the screen in a few seconds."""
         self.fs, self.freq, self.harmonic = fs, freq_hz, harmonic
         self.ht, self.vt = h_total, v_total
         line = (freq_hz + tone_hz) / harmonic / h_total
         self.nc = max(8, round(fs / line))
         self.n = self.vt * self.nc
         self.per_cycle = self.nc / harmonic / h_total   # bins per turn of the tone
-        self.piece = int(round(self.PIECE_S * fs))
+        self.rider = Rider(fs, freq_hz, tone_hz, harmonic, h_total, v_total, self.PIECE_S)
         self.window = max(8, int(round(window_s / self.PIECE_S)))
-        self.tone = tone_hz
-        self.at = 0                 # samples so far, lost ones included
-        self.cycles = 0.0           # turns of our copy of the tone so far
-        self.left = np.zeros(0, np.complex64)
+        self.enough = enough
+        self.use = self.window      # pieces to average next time
+        self.used = 0               # and last time
+        self.fresh = 0              # pieces since the picture last changed
         # Fourier terms kept per piece: every step across, the coarser ones down the screen
         self.rows = min(80, self.vt // 2 - 1)
         r = np.arange(-self.rows, self.rows + 1)
@@ -103,58 +224,38 @@ class StillFolder:
                                    & (np.abs(self.k) > 4))
         self.z: deque[np.ndarray] = deque(maxlen=self.window)
         self.t: deque[float] = deque(maxlen=self.window)
+        self.known: tuple[float, float] | None = None   # (seconds it came from, slide)
         self.slide = 0.0            # bins per second
-        self.lock = 0.0
         self.sum: np.ndarray | None = None
         self.half: list[np.ndarray] = []
+        self.full: deque[np.ndarray] | None = None     # whole pieces, for another averager
 
     @property
     def seconds(self) -> float:
-        return len(self.z) * self.PIECE_S
+        """Signal received since the picture last changed, up to the longest average."""
+        return min(self.fresh, len(self.z)) * self.PIECE_S
 
     def skip(self, samples: int) -> None:
         """Samples lost before the next push."""
-        samples += len(self.left)
-        self.left = self.left[:0]
-        self.at += samples
-        self.cycles += self.tone * samples / self.fs
+        self.rider.skip(samples)
 
     def push(self, x: np.ndarray) -> None:
-        x = np.concatenate([self.left, x]) if len(self.left) else x
-        m, block = self.piece, self.piece * self.PER_BLOCK
-        for a in range(0, len(x) - block + 1, block):
-            self._follow(x[a:a + block])
-            for b in range(a, a + block, m):
-                self._add(x[b:b + m])
-        self.left = x[len(x) // block * block:].copy()
+        for p in self.rider.push(x):
+            y = self.raster(p)
+            z = fft(y)
+            if self.full is not None:
+                self.full.append(z.astype(np.complex64))
+            self.z.append(z[self.k % self.n].astype(np.complex64))
+            self.t.append((p.at + len(p.y) / 2) / self.fs)
+            self.fresh += 1
 
-    def _add(self, x: np.ndarray) -> None:
-        m, turn = len(x), self.tone / self.fs
-        i = np.arange(m)
-        spin = np.exp(-2j * np.pi * ((self.cycles % 1) + turn * i)).astype(np.complex64)
-        y = x * spin
-        # frames so far = turns of the tone at the antenna / harmonic / pixels per frame
-        start = ((self.freq / self.fs * self.at + self.cycles) * self.per_cycle) % self.n
-        step = (self.freq / self.fs + turn) * self.per_cycle
-        re, im, count = fold(start, step, self.n, y.real, y.imag)
-        z = fft((re + 1j * im) / np.maximum(count, 1))
-        self.z.append(z[self.k % self.n].astype(np.complex64))
-        self.t.append((self.at + m / 2) / self.fs)
-        self.at += m
-        self.cycles += turn * m
-
-    def _follow(self, x: np.ndarray, step_s: float = 0.004) -> None:
-        """Put our copy of the tone on the real one before adding the block up: a cheap receiver
-        drifts by some Hz per second while it warms up, and a piece only counts while both turn
-        together. The tone rarely moves far, so near peaks are preferred."""
-        m = int(round(step_s * self.fs))
-        spin = np.exp(-2j * np.pi * self.tone / self.fs * np.arange(m)).astype(np.complex64)
-        a = x[:len(x) // m * m].reshape(-1, m) @ spin
-        a = a * np.exp(-2j * np.pi * ((self.tone * m / self.fs * np.arange(len(a))) % 1))
-        pad = 16 * len(a)
-        f = np.fft.fftfreq(pad, m / self.fs)
-        s = np.abs(fft(a * np.hanning(len(a)), pad)) ** 2 * np.exp(-(f / 17) ** 2)
-        self.tone += float(f[int(s.argmax())])
+    def raster(self, p: Piece, slide: float = 0.0, offset: float = 0.0) -> np.ndarray:
+        """The piece folded into one frame: frames so far = turns of the tone at the antenna /
+        harmonic / pixels per frame, plus a slide in bins per second and an offset in bins."""
+        start = ((self.freq / self.fs * p.at + p.cycles) * self.per_cycle + offset) % self.n
+        step = (self.freq / self.fs + p.rate) * self.per_cycle + slide / self.fs
+        re, im, count = fold(start, step, self.n, p.y.real, p.y.imag)
+        return (re + 1j * im) / np.maximum(count, 1)
 
     def _sharpness(self, z: np.ndarray, t: np.ndarray, k: np.ndarray, slides: np.ndarray
                    ) -> np.ndarray:
@@ -169,11 +270,13 @@ class StillFolder:
 
     def pieces(self) -> tuple[list[np.ndarray], list[float]]:
         """What solve() needs, so that it can run beside the next push()."""
-        return list(self.z), list(self.t)
+        n = min(self.use, self.fresh, len(self.z))
+        first = len(self.z) - n
+        return (list(itertools.islice(self.z, first, None)),
+                list(itertools.islice(self.t, first, None)))
 
     def solve(self, pieces: tuple[list[np.ndarray], list[float]] | None = None) -> None:
-        """Phase and clock of everything in the window, from scratch every time: a wrong early
-        answer can't stick."""
+        """Phase and clock of the pieces, then their sum, then how many to use next time."""
         zs, ts = pieces or self.pieces()
         z = np.stack(zs)
         t = np.array(ts) - ts[-1]
@@ -193,10 +296,11 @@ class StillFolder:
         tg = t[-n * g:].reshape(n, g).mean(1)
         span = max(np.ptp(t), 0.5)
         d = 0.4 / span
-        grid = np.arange(-6.0, 6.0 + d, d)
+        # the slide belongs to the tuner, so one read off a longer stretch still holds
+        near = self.known is not None and self.known[0] >= span
+        grid = self.known[1] + np.arange(-3, 4) * d / 4 if near else np.arange(-6.0, 6.0 + d, d)
         s = self._sharpness(lead, tg, k, grid)
-        spread = 1.4826 * np.median(np.abs(s - np.median(s))) + 1e-30
-        self.lock = float((s.max() - np.median(s)) / spread)
+        d = grid[1] - grid[0]
         fine = grid[int(s.argmax())] + np.linspace(-d, d, 17)
         self.slide = float(fine[int(self._sharpness(lead, tg, k, fine).argmax())])
         flat = flat * np.exp(-2j * np.pi / self.n * np.outer(self.slide * t + moved, self.k.ravel())
@@ -208,18 +312,44 @@ class StillFolder:
             turn = np.exp(-1j * phase).astype(np.complex64)
             match = part @ np.conj(turn @ part) - own * np.conj(turn)
             phase = np.angle(_smooth(match, 2.0))
+        self.phase, self.moved = phase, moved
         turn = np.exp(-1j * phase).astype(np.complex64)
         # blocks of a few pieces, taken in turn, make two halves that share no noise
         odd = (np.arange(len(z)) // 2) % 2 == 1
-        self.half = [(turn[m] @ flat[m] / max(1, m.sum())).reshape(self.k.shape) for m in (odd, ~odd)]
-        self.sum = turn @ flat / len(z)
-        self.sum = self.sum.reshape(self.k.shape)
+        late = np.arange(len(z)) >= len(z) // 2
+        part = [[turn[m] @ flat[m] for m in (o & ~late, o & late)] for o in (odd, ~odd)]
+        self.half = [(sum(p) / max(1, o.sum())).reshape(self.k.shape)
+                     for p, o in zip(part, (odd, ~odd), strict=True)]
+        self.sum = (sum(map(sum, part)) / len(z)).reshape(self.k.shape)
+        self.used = len(z)
+        self._plan(span, part)
+
+    def _plan(self, span: float, part: list[list[np.ndarray]]) -> None:
+        """Pick the length of the next average, and start over when the picture changed."""
+        now = self.agreement()
+        if now > 0.8 and (self.known is None or span > self.known[0]):
+            self.known = span, self.slide
+        # both ways of cutting the signal in two leave the same noise, so only a new picture
+        # makes first half and second half less alike than alternate pieces are
+        early, late = (part[0][i] + part[1][i] for i in (0, 1))
+        if now > 0.6 and self._alike(early, late) < now - 0.2:
+            self.fresh = max(self.fresh - (self.used - self.used // 3), 20)
+            self.use = self.window
+        elif now > self.enough + 0.005:
+            self.use = max(int(self.used * 0.8), 40)
+        elif now < self.enough:
+            self.use = min(int(max(self.use, self.used) * 1.5), self.window)
+        else:
+            self.use = self.used
+
+    def _alike(self, a: np.ndarray, b: np.ndarray) -> float:
+        a, b = a.ravel()[self.lead], b.ravel()[self.lead]
+        return float(max(0.0, np.vdot(a, b).real)
+                     / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
 
     def agreement(self) -> float:
         """How alike the two halves are, 0..1, without the steady level."""
-        a, b = (h.ravel()[self.lead] for h in self.half)
-        return float(max(0.0, np.vdot(a, b).real)
-                     / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
+        return self._alike(*self.half)
 
     def picture(self) -> np.ndarray:
         """Complex (v_total, bins) raster. Each term is kept as far as the halves agree on it."""
@@ -257,3 +387,33 @@ def find_steady_blanking(raster: np.ndarray, h_blank: float, v_blank: int) -> tu
     rest = np.maximum((power.sum() - p) / out - np.abs((raster.sum() - s) / out) ** 2, 1e-30)
     y, x = np.unravel_index(int((inside * np.log(var) + out * np.log(rest)).argmin()), raster.shape)
     return int(y), int(x)
+
+
+class Notch:
+    """Takes steady tones of other devices out of the signal, before anything is folded. One tone
+    can hold more power than all the noise, and then hides what averaging should show."""
+
+    STEP, KEEP = 250, 0.012            # samples per look at a tone; seconds it is averaged over
+
+    def __init__(self, fs: float, tones: list[float]) -> None:
+        self.fs, self.tones = fs, list(tones)
+
+    def clean(self, x: np.ndarray) -> np.ndarray:
+        m = self.STEP
+        n = len(x) // m
+        if not self.tones or n < 8:
+            return x
+        x = x.copy()
+        body = x[:n * m].reshape(n, m)
+        size = min(n, max(3, round(self.KEEP * self.fs / m)))
+        for i, f in enumerate(self.tones):
+            fine = np.exp(-2j * np.pi * f / self.fs * np.arange(m)).astype(np.complex64)
+            coarse = np.exp(-2j * np.pi * ((f * m / self.fs * np.arange(n)) % 1))
+            level = (body @ fine) / m * coarse
+            level = (uniform_filter1d(level.real, size, mode="reflect")
+                     + 1j * uniform_filter1d(level.imag, size, mode="reflect"))
+            body -= np.outer((level * np.conj(coarse)).astype(np.complex64), np.conj(fine))
+            # follow it when it wanders
+            turn = float(np.angle(np.vdot(level[:-size], level[size:]))) if n > 2 * size else 0.0
+            self.tones[i] = f + 0.5 * turn * self.fs / (2 * np.pi * size * m)
+        return x

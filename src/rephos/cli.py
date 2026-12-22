@@ -206,7 +206,7 @@ def cmd_hash(args) -> int:
 
 
 def cmd_live(args) -> int:
-    from rephos.live import LiveConfig, run_live, run_still
+    from rephos.live import LiveConfig, run_clear, run_live
     from rephos.live.io import FfplaySink, FileSource, Mp4Sink, PngSink, RtlSdrSource, TkSink
     from rephos.live.mode import lookup
 
@@ -224,14 +224,14 @@ def cmd_live(args) -> int:
     px = args.pixel_clock or t["h_total"] * t["v_total"] * refresh
     cfg = LiveConfig(rate_sps=args.rate, pixel_clock_hz=px, width=t["width"],
                      height=t["height"], h_total=t["h_total"], v_total=t["v_total"],
-                     memory_s=args.memory, max_memory_s=args.max_memory,
+                     memory_s=args.memory, max_memory_s=args.max_memory or 3.0,
                      refresh_s=args.every, crop=not args.no_crop,
                      adaptive=not args.no_adaptive, smooth_rows=args.smooth, ets=args.ets,
                      fold_budget=args.fold_budget, deinterfere=args.deinterfere)
-    if args.still is not None and args.freq is None:
-        raise ValueError("--still needs --freq: the frequency the radio is (or was) tuned to")
-    if args.still is not None and args.restore:
-        raise ValueError("--still and --restore can't be combined yet")
+    # adding up in step needs the tuned frequency; the restore model was taught on strengths
+    envelope = args.envelope or bool(args.restore) or args.freq is None
+    if args.file and args.freq is None and not (args.envelope or args.restore):
+        print("note: say with --freq what the recording was tuned to, and weak leaks show too")
     if args.file:
         source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
     else:
@@ -252,16 +252,16 @@ def cmd_live(args) -> int:
     if args.png:
         sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
     if args.mp4:
-        fps = 1.0 if args.still is not None else 1.0 / args.every
-        sinks.append(Mp4Sink(args.mp4, fps=fps, scale_w=vw, scale_h=vh))
+        sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
     print(f"live: {cfg.width}x{cfg.height} ({cfg.h_total}x{cfg.v_total}) "
           f"px clock {px / 1e6:.4f} MHz, {args.rate / 1e6:.3f} MS/s, "
           f"view every {cfg.refresh_s:g} s. Ctrl+C to stop.")
     try:
-        if args.still is not None:
-            run_still(cfg, source, sinks, args.freq, args.still, max_seconds=args.seconds)
-        else:
+        if envelope:
             run_live(cfg, source, sinks, max_seconds=args.seconds, restore=restore)
+        else:
+            run_clear(cfg, source, sinks, args.freq, max_s=args.max_memory or 30.0,
+                      max_seconds=args.seconds)
     except KeyboardInterrupt:
         pass
     finally:
@@ -395,9 +395,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--freq", type=float, help="tune frequency in Hz (rtl_sdr), e.g. 320.2e6. "
                                                "With --file: what the recording was tuned to")
     sp.add_argument("--file", help="replay a .cu8 recording instead of the radio")
-    sp.add_argument("--still", type=float, nargs="?", const=20.0, metavar="SECONDS",
-                    help="for a weak leak (antenna farther away) from a screen that stays still: "
-                         "add up waves in step over this long (default 20)")
+    sp.add_argument("--envelope", action="store_true",
+                    help="average the strength of the signal instead of the waves in step: needs "
+                         "a strong leak, always used with --restore")
     sp.add_argument("--rate", type=float, default=2.5e6, help="sample rate (S/s)")
     sp.add_argument("--gain", type=float, default=40.0)
     sp.add_argument("--device", type=int, default=0, help="rtl_sdr device index")
@@ -411,18 +411,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--refresh", type=float, help="target refresh (Hz)")
     sp.add_argument("--pixel-clock", type=float, help="Hz; default h_total*v_total*refresh")
     sp.add_argument("--memory", type=float, default=0.5,
-                    help="averaging memory (s) with --no-adaptive")
-    sp.add_argument("--max-memory", type=float, default=3.0,
-                    help="longest average (s) where the screen stays still. Longer = cleaner "
+                    help="with --envelope: averaging memory (s) with --no-adaptive")
+    sp.add_argument("--max-memory", type=float,
+                    help="longest average (s) where the screen stays still (default 30, with "
+                         "--envelope 3). Longer = cleaner "
                          "still test screens, but a change too faint to detect can linger "
                          "this long")
     sp.add_argument("--every", type=float, default=0.25, help="view refresh (s)")
     sp.add_argument("--no-adaptive", action="store_true",
-                    help="one --memory average everywhere (default: average still areas for as "
-                         "long as they stay still, follow changed areas at once)")
+                    help="with --envelope: one --memory average everywhere (default: average "
+                         "still areas for as long as they stay still, follow changed areas at once)")
     sp.add_argument("--ets", type=int,
-                    help="bins per sample (sub-sample detail on still content); default: as "
-                         "many as the sample rate and this CPU allow, up to 4. 1 = off")
+                    help="with --envelope: bins per sample (sub-sample detail on still content); "
+                         "default: as many as the sample rate and this CPU allow, up to 4. 1 = off")
     sp.add_argument("--fold-budget", type=float, default=0.35,
                     help="auto --ets: largest share of one CPU core the fold + view may use")
     sp.add_argument("--smooth", type=int,

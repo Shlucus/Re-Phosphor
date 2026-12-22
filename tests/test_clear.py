@@ -1,0 +1,178 @@
+"""rephos live, waves in step: a leak far below the noise, a wandering receiver, other devices, lost
+samples, and a screen that changes, scrolls or stands still."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from rephos.live import LiveConfig, run_clear
+from rephos.live.still import CarrierFinder, find_steady_blanking
+
+FS, FREQ, H = 1.0e6, 280.2e6, 7
+HT, VT, W, HGT = 1056, 628, 800, 600
+
+
+def screen() -> np.ndarray:
+    s = np.zeros((HGT, W))
+    s[80:250, 100:380] = 1
+    s[330:520, 450:700] = 1
+    return s
+
+
+def leak(seconds: float, snr_db: float, seed: int = 0, clock_ppm: float = -4.0, tuner_hz: float = 150.0,
+         drift: float = 2.0, wander: float = 1.0, spur: float = 0.0, shows=None) -> np.ndarray:
+    """Complex samples of a screen on harmonic H; drift in Hz/s, wander in turns. shows(t) is what
+    the screen shows at time t."""
+    n = int(FS * seconds)
+    t = np.arange(n) / FS
+    pclk = 40e6 * (1 + clock_ppm * 1e-6)
+    off = drift / 2 * t * t + wander * np.sin(2 * np.pi * 0.7 * t)
+    px = pclk * t + off / H + 12345.6                  # turns of the tone at the antenna / H
+    frame, px = np.divmod(px, HT * VT)
+    y, x = np.divmod(px.astype(np.int64), HT)
+    amp = np.full(n, 0.2 + 0.5j)
+    act = (x < W) & (y < HGT)
+    if shows is None:
+        lit = screen()[y[act], x[act]]
+    else:
+        f, ya, xa = frame[act], y[act], x[act]
+        lit, new = np.empty(len(f)), np.flatnonzero(np.diff(f)) + 1
+        for a, b in zip([0, *new], [*new, len(f)], strict=True):
+            lit[a:b] = shows(f[a] * HT * VT / pclk)[ya[a:b], xa[a:b]]
+    amp[act] = np.where(lit > 0, 1.0 - 0.3j, 0.4 + 0.1j)
+    turn = (H * pclk - FREQ + tuner_hz) * t + off
+    rng = np.random.default_rng(seed)
+    noise = 10 ** (-snr_db / 20) / np.sqrt(2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    out = amp * np.exp(2j * np.pi * (turn % 1)) + noise
+    if spur:
+        out += spur * np.exp(2j * np.pi * ((H * 40e6 - FREQ + 5400.0) * t))
+    return out
+
+
+class Source:
+    realtime = False
+
+    def __init__(self, x: np.ndarray, lose: tuple[int, int] | None = None) -> None:
+        v = np.empty(2 * len(x), np.float32)
+        v[0::2], v[1::2] = x.real, x.imag
+        self.data = np.clip(np.round(v * 9 + 127.5), 0, 255).astype(np.uint8)
+        self.lose, self.last_gap_bytes = lose, 0
+
+    def chunks(self, nbytes: int):
+        for j in range(len(self.data) // nbytes):
+            if self.lose and self.lose[0] <= j < self.lose[1]:
+                self.last_gap_bytes += nbytes
+                continue
+            yield self.data[j * nbytes:(j + 1) * nbytes].tobytes()
+            self.last_gap_bytes = 0
+
+
+class Keep:
+    def __init__(self) -> None:
+        self.frames = []
+
+    def show(self, g: np.ndarray) -> bool:
+        self.frames.append(g)
+        return True
+
+
+def match(g: np.ndarray, want: np.ndarray | None = None) -> float:
+    cols = np.linspace(0, W, g.shape[1] + 1).astype(int)
+    want = np.add.reduceat(screen() if want is None else want, cols[:-1], axis=1) / np.diff(cols)
+    return float(np.corrcoef(g.astype(float).ravel(), want.ravel())[0, 1])
+
+
+def run(x: np.ndarray, **kw) -> tuple:
+    keep = Keep()
+    folder = run_clear(LiveConfig(rate_sps=FS), Source(x, **kw), [keep], FREQ, log=lambda m: None)
+    return folder, keep.frames
+
+
+def test_picture_far_below_the_noise():
+    folder, frames = run(leak(10, -17))
+    assert folder.locked and folder.quality > 0.8
+    assert match(frames[-1]) > 0.8
+
+
+def test_lost_samples_do_not_break_it():
+    _, frames = run(leak(8, -12), lose=(16, 21))
+    assert match(frames[-1]) > 0.8
+
+
+def test_noise_alone_does_not_lock():
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal(int(6 * FS)) + 1j * rng.standard_normal(int(6 * FS))
+    folder, _ = run(x)
+    assert not folder.locked and folder.quality < 0.4
+
+
+def test_a_stronger_tone_from_another_device_is_not_taken():
+    f = CarrierFinder(FS, FREQ, 40e6, HT)
+    x = leak(3, -8, spur=3.0)
+    for a in range(3):
+        f.push(x[int(a * FS):int((a + 1) * FS)])
+    tone, score = f.find()
+    assert abs(tone - (H * 40e6 * (1 - 4e-6) - FREQ + 150)) < 15
+    assert score > 12
+
+
+def test_a_tone_stronger_than_all_the_noise_is_taken_out():
+    folder, frames = run(leak(5, -12, spur=8.0))
+    assert match(frames[-1]) > 0.8
+
+
+def test_a_new_picture_replaces_the_old_one_at_once():
+    late = np.roll(screen(), (90, -60), (0, 1))
+    _, frames = run(leak(6, 0, shows=lambda t: screen() if t < 4.5 else late))
+    before = [match(g) for g in frames]
+    assert min(before[-9:-7]) > 0.85
+    assert match(frames[-3], late) > 0.85
+
+
+def test_only_what_changed_starts_again():
+    late = screen()
+    late[330:520, 450:700] = 0
+    folder, _ = run(leak(6, -8, shows=lambda t: screen() if t < 4.0 else late))
+    age = np.median(folder.known, axis=1) * folder.usual * folder.beat_s
+    assert folder.seconds > 5
+    assert (folder.known * folder.usual * folder.beat_s < 2.5).mean() > 0.03
+    assert age.max() > 5
+
+
+def test_scrolling_text_stays_sharp():
+    rng = np.random.default_rng(5)
+    page = np.zeros((1500, W))
+    for y in range(20, 1450, 50):
+        for x in range(20, 700, 60):
+            page[y:y + 24, x:x + 40] = rng.random() < 0.6
+
+    def shows(t: float) -> np.ndarray:
+        top = int(max(0.0, t - 3.0) * 180)
+        return page[top:top + HGT]
+
+    _, frames = run(leak(5, 0, shows=shows))
+    still = match(frames[6], shows(0))
+    # a view is some frames old
+    moving = max(match(frames[-1], shows(4.99 - k / 60)) for k in range(18))
+    assert moving > 0.85 * still
+
+
+def test_a_run_can_be_ended_from_outside():
+    x = leak(5, -5)
+    source, keep = Source(x), Keep()
+    folder = run_clear(LiveConfig(rate_sps=FS), source, [keep], FREQ, log=lambda m: None,
+                       stop=lambda f: f.locked)
+    assert folder.locked and len(keep.frames) < 12
+
+
+def test_tuned_where_no_harmonic_is():
+    with pytest.raises(ValueError, match="tune near 280"):
+        CarrierFinder(FS, 262e6, 40e6, HT)
+
+
+def test_blanking_is_found_whatever_the_picture():
+    rng = np.random.default_rng(1)
+    img = rng.random((VT, 40)) + 1j * rng.random((VT, 40))
+    img[HGT:], img[:, 30:] = 0.5 + 0.2j, 0.5 + 0.2j
+    assert find_steady_blanking(np.roll(img, (100, 7), (0, 1)), 1 - W / HT, VT - HGT) == (100, 7)
