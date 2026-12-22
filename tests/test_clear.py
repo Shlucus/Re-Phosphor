@@ -3,10 +3,13 @@ samples, and a screen that changes, scrolls or stands still."""
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 import pytest
 
-from rephos.live import LiveConfig, run_clear
+from rephos.live import LiveConfig, clear, run_clear, still
+from rephos.live.run import _ahead
 from rephos.live.still import CarrierFinder, find_steady_blanking
 
 FS, FREQ, H = 1.0e6, 280.2e6, 7
@@ -176,3 +179,50 @@ def test_blanking_is_found_whatever_the_picture():
     img = rng.random((VT, 40)) + 1j * rng.random((VT, 40))
     img[HGT:], img[:, 30:] = 0.5 + 0.2j, 0.5 + 0.2j
     assert find_steady_blanking(np.roll(img, (100, 7), (0, 1)), 1 - W / HT, VT - HGT) == (100, 7)
+
+
+@pytest.mark.skipif(still.compiled is None, reason="installed without a C compiler")
+@pytest.mark.parametrize("shape", [(628, 66), (81, 17)])
+def test_compiled_steps_match_numpy(monkeypatch, shape):
+    rng = np.random.default_rng(3)
+    h, w = shape
+
+    def noise(*size):
+        return (rng.standard_normal(size) + 1j * rng.standard_normal(size)).astype(np.complex64)
+
+    folder = clear.ClearFolder(2.5e6, 240e6, 0.0, 6, 1056, h, 5.0)
+    x, y = noise(h, w), noise(h, w)
+    x[h // 3:h // 2, 3:9] += 2
+    var = rng.uniform(0.2, 2, (h, w)).astype(np.float32)
+    tiles = len(folder.tiles), w
+    a, b = rng.uniform(0.1, 1, (2, *tiles)).astype(np.float32)
+    signal = noise(3 * h * w)
+    piece = still.Piece(signal, 12345, 77.7, 1e-5)
+
+    def run():
+        return (clear.clean(x, var), folder._differ(x, y, a, b), folder._surprise(x, a),
+                folder.start.raster(piece, 0.6, -2.5))
+
+    fast = run()
+    monkeypatch.setattr(clear, "compiled", None)
+    monkeypatch.setattr(still, "compiled", None)
+    for i, (f, s) in enumerate(zip(fast, run(), strict=True)):
+        # the percentiles in _surprise are not interpolated in C
+        np.testing.assert_allclose(f, s, atol=0.15 if i == 2 else 2e-4)
+
+
+def test_ahead_keeps_order_passes_errors_and_stops():
+    assert list(_ahead(iter(range(20)), lambda: True)) == list(range(20))
+
+    def broken():
+        yield 1
+        yield 2
+        raise OSError("radio gone")
+
+    with pytest.raises(OSError, match="radio gone"):
+        list(_ahead(broken(), lambda: True))
+    before = threading.active_count()
+    ahead = _ahead(iter(range(1000)), lambda: True)
+    assert [next(ahead) for _ in range(3)] == [0, 1, 2]
+    ahead.close()
+    assert threading.active_count() == before

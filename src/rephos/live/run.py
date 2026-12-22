@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import queue
 import sys
+import threading
 import time
 from dataclasses import dataclass
 
@@ -256,13 +258,19 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     crop = CropLock()
     signal_t = due = due_crop = len(heard) * chunk_s
     busy, frames, wall = 0.0, 0, time.monotonic()
-    for b in chunks:
+
+    def ridden():
+        """Everything up to the picture: read, decode, take out other devices, follow the tone."""
+        for b in chunks:
+            gap = getattr(source, "last_gap_bytes", 0)
+            if gap:
+                folder.skip(gap // 2)
+            yield folder.ride(notch.clean(cu8_to_complex(b))), (len(b) + gap) / (2 * cfg.rate_sps)
+
+    for pieces, took in _ahead(ridden(), lambda: folder.locked):
         t0 = time.monotonic()
-        gap = getattr(source, "last_gap_bytes", 0)
-        if gap:
-            folder.skip(gap // 2)
-        folder.push(notch.clean(cu8_to_complex(b)))
-        signal_t += (len(b) + gap) / (2 * cfg.rate_sps)
+        folder.take(pieces)
+        signal_t += took
         alive = all([not hasattr(s, "poll") or s.poll() for s in sinks])
         img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
         if img is not None:
@@ -291,6 +299,50 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             break
     sys.stderr.write("\n")
     return folder
+
+
+def _ahead(items, ready, depth: int = 2):
+    """The same items, made on a second thread as soon as ready() says so, so that two cores share
+    the work. At most `depth` are made ahead; what is left of them when the caller stops is lost."""
+    for item in items:
+        yield item
+        if ready():
+            break
+    else:
+        return
+    made: queue.Queue = queue.Queue(depth)
+    done, end = threading.Event(), object()
+
+    def put(x) -> None:
+        while not done.is_set():
+            try:
+                return made.put(x, timeout=0.1)
+            except queue.Full:
+                pass
+
+    def work() -> None:
+        try:
+            for item in items:
+                put((item, None))
+                if done.is_set():
+                    return
+            put((end, None))
+        except BaseException as e:      # raised again where the items are used
+            put((end, e))
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    try:
+        while True:
+            item, error = made.get()
+            if error is not None:
+                raise error
+            if item is end:
+                return
+            yield item
+    finally:
+        done.set()
+        worker.join(2)
 
 
 def _stretch(g: np.ndarray, shape: tuple[int, int]) -> np.ndarray:

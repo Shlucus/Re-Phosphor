@@ -27,6 +27,11 @@ from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, unifor
 
 from rephos.raster.fold import fold
 
+try:
+    from rephos.live import _clear as compiled
+except ImportError:                # installed without a C compiler: numpy does it
+    compiled = None
+
 
 class CarrierFinder:
     """Collects a few seconds of signal and finds the leak's tone near a harmonic."""
@@ -154,8 +159,8 @@ class Rider:
         turns = np.unwrap(np.angle(smooth[:used + 1])) / (2 * np.pi)
         if self.angle is not None:
             turns += round(self.angle - turns[0])
-        y = body[:used] * fine * (steps[:used] * np.exp(-2j * np.pi * turns[:used])
-                                  ).astype(np.complex64)[:, None]
+        y = body[:used] * fine
+        y *= (steps[:used] * np.exp(-2j * np.pi * turns[:used])).astype(np.complex64)[:, None]
         out, k = [], self.steps
         ends = turns[np.minimum(np.arange(count + 1) * k, len(turns) - 1)]
         for i in range(count):
@@ -241,21 +246,27 @@ class StillFolder:
 
     def push(self, x: np.ndarray) -> None:
         for p in self.rider.push(x):
-            y = self.raster(p)
-            z = fft(y)
-            if self.full is not None:
-                self.full.append(z.astype(np.complex64))
-            self.z.append(z[self.k % self.n].astype(np.complex64))
-            self.t.append((p.at + len(p.y) / 2) / self.fs)
-            self.fresh += 1
+            self.take(p)
+
+    def take(self, p: Piece) -> None:
+        z = fft(self.raster(p))
+        if self.full is not None:
+            self.full.append(z.astype(np.complex64))
+        self.z.append(z[self.k % self.n].astype(np.complex64))
+        self.t.append((p.at + len(p.y) / 2) / self.fs)
+        self.fresh += 1
 
     def raster(self, p: Piece, slide: float = 0.0, offset: float = 0.0) -> np.ndarray:
         """The piece folded into one frame: frames so far = turns of the tone at the antenna /
         harmonic / pixels per frame, plus a slide in bins per second and an offset in bins."""
         start = ((self.freq / self.fs * p.at + p.cycles) * self.per_cycle + offset) % self.n
         step = (self.freq / self.fs + p.rate) * self.per_cycle + slide / self.fs
-        re, im, count = fold(start, step, self.n, p.y.real, p.y.imag)
-        return (re + 1j * im) / np.maximum(count, 1)
+        if compiled is not None:
+            out = np.empty(self.n, np.complex64)
+            compiled.fold(np.ascontiguousarray(p.y), out, start, step)
+            return out
+        total, count = fold(start, step, self.n, p.y)
+        return total / np.maximum(count, 1)
 
     def _sharpness(self, z: np.ndarray, t: np.ndarray, k: np.ndarray, slides: np.ndarray
                    ) -> np.ndarray:
@@ -403,17 +414,18 @@ class Notch:
         n = len(x) // m
         if not self.tones or n < 8:
             return x
+        size = min(n, max(3, round(self.KEEP * self.fs / m)))
+        f = np.array(self.tones)
+        # all tones in one go: (looks, samples) x (samples, tones) and back
+        fine = np.exp(-2j * np.pi / self.fs * np.outer(np.arange(m), f)).astype(np.complex64)
+        coarse = np.exp(-2j * np.pi * (np.outer(np.arange(n), f * m / self.fs) % 1))
         x = x.copy()
         body = x[:n * m].reshape(n, m)
-        size = min(n, max(3, round(self.KEEP * self.fs / m)))
-        for i, f in enumerate(self.tones):
-            fine = np.exp(-2j * np.pi * f / self.fs * np.arange(m)).astype(np.complex64)
-            coarse = np.exp(-2j * np.pi * ((f * m / self.fs * np.arange(n)) % 1))
-            level = (body @ fine) / m * coarse
-            level = (uniform_filter1d(level.real, size, mode="reflect")
-                     + 1j * uniform_filter1d(level.imag, size, mode="reflect"))
-            body -= np.outer((level * np.conj(coarse)).astype(np.complex64), np.conj(fine))
-            # follow it when it wanders
-            turn = float(np.angle(np.vdot(level[:-size], level[size:]))) if n > 2 * size else 0.0
-            self.tones[i] = f + 0.5 * turn * self.fs / (2 * np.pi * size * m)
+        level = (body @ fine) / m * coarse
+        level = (uniform_filter1d(level.real, size, axis=0, mode="reflect")
+                 + 1j * uniform_filter1d(level.imag, size, axis=0, mode="reflect"))
+        body -= (level * np.conj(coarse)).astype(np.complex64) @ np.conj(fine).T
+        if n > 2 * size:           # follow them when they wander
+            turn = np.angle((np.conj(level[:-size]) * level[size:]).sum(0))
+            self.tones = list(f + 0.5 * turn * self.fs / (2 * np.pi * size * m))
         return x
