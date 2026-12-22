@@ -221,11 +221,13 @@ def _listen(radio, freq_hz: float, gain_db: float, seconds: float) -> tuple[np.n
     """Samples at freq_hz, with less gain if the radio is overloaded there."""
     while True:
         radio.tune(freq_hz, gain_db)
-        b = np.frombuffer(radio.read(min(seconds, 0.1)), np.uint8)
+        start = radio.read(min(seconds, 0.1))
+        b = np.frombuffer(start, np.uint8)
         if gain_db <= 10 or len(b) == 0 or np.mean((b == 0) | (b == 255)) < 0.003:
             break
         gain_db = max(10.0, gain_db - 8)
-    return cu8_to_complex(radio.read(seconds)), gain_db
+    rest = radio.read(seconds - 0.1) if seconds > 0.1 else b""
+    return cu8_to_complex(start + rest), gain_db
 
 
 class Finder:
