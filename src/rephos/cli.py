@@ -260,7 +260,10 @@ def cmd_train_fold(args) -> int:
 
     spec = FoldTrainSpec(steps=args.steps, batch=args.batch, crop=(args.crop_rows, args.crop_bins),
                          slices=args.slices, width=args.width, lr=args.lr, seed=args.seed,
-                         threads=args.threads, init=args.init)
+                         threads=args.threads, init=args.init, device=args.device,
+                         workers=args.workers, read_weight=args.read_weight, reader=args.reader,
+                         reader_steps=args.reader_steps, small_text=args.small_text,
+                         pool=args.pool)
     train_foldnet(spec, args.out)
     print(f"wrote {args.out}")
     return 0
@@ -410,6 +413,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--threads", type=int, default=0, help="CPU threads (0 = torch default)")
     sp.add_argument("--init", help="fine-tune from this checkpoint instead of starting fresh")
+    sp.add_argument("--device", default="cpu", help="cpu or cuda")
+    sp.add_argument("--workers", type=int, default=0,
+                    help="processes simulating screens in parallel (use most CPU cores on a GPU)")
+    sp.add_argument("--pool", type=int, default=600, help="simulated screens kept in memory")
+    sp.add_argument("--read-weight", type=float, default=0.05,
+                    help="weight of the character-reader loss (0 = off)")
+    sp.add_argument("--reader", help="character reader checkpoint (default: train one and save "
+                                     "it beside --out)")
+    sp.add_argument("--reader-steps", type=int, default=1500)
+    sp.add_argument("--small-text", type=float, default=32.0,
+                    help="text below this size in px weighs up to 4x in the loss (0 = off)")
     sp.set_defaults(fn=cmd_train_fold)
 
     sp = sub.add_parser("hash", help="SHA-256 a file (chain of custody)")

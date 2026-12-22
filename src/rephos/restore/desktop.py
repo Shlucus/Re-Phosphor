@@ -51,14 +51,102 @@ def _theme(rng: np.random.Generator) -> tuple[int, int]:
     return bg, _far(rng, bg)
 
 
-def random_desktop(rng: np.random.Generator, h: int, w: int) -> np.ndarray:
-    """(h, w, 3) uint8 screen."""
-    from PIL import Image, ImageDraw
+READER_CHARS = string.digits + string.ascii_uppercase + string.ascii_lowercase
+
+
+class _Draw:
+    """ImageDraw that also keeps, per pixel, which text string drew it last (0 = none), so the
+    characters still visible after later windows cover them can be listed with their boxes."""
+
+    def __init__(self, im, track: bool) -> None:
+        from PIL import Image, ImageDraw
+
+        self.d = ImageDraw.Draw(im)
+        self.track = track
+        if track:
+            self.owner = Image.new("I", im.size, 0)      # last string drawn here (0 = none)
+            self.ever = Image.new("I", im.size, 0)       # string strokes, never covered
+            self.o, self.e = ImageDraw.Draw(self.owner), ImageDraw.Draw(self.ever)
+            self.o.fontmode = self.e.fontmode = "1"
+            self.glyphs: list[tuple[float, ...]] = []    # label, x0, y0, x1, y1, size, string
+
+    @property
+    def fontmode(self):
+        return self.d.fontmode
+
+    @fontmode.setter
+    def fontmode(self, m) -> None:
+        self.d.fontmode = m
+
+    def rectangle(self, xy, fill=None, outline=None, width: int = 1) -> None:
+        self.d.rectangle(xy, fill=fill, outline=outline, width=width)
+        if self.track:
+            self.o.rectangle(xy, fill=0 if fill is not None else None,
+                             outline=0 if outline is not None else None, width=width)
+
+    def text(self, xy, s: str, fill=None, font=None) -> None:
+        self.d.text(xy, s, fill=fill, font=font)
+        if not self.track:
+            return
+        sid = len(self.glyphs) + 1
+        self.o.text(xy, s, fill=sid, font=font)
+        self.e.text(xy, s, fill=sid, font=font)
+        x, y0 = float(xy[0]), float(xy[1])
+        size = float(getattr(font, "size", 10))
+        for c in s:                    # advances without kerning: boxes are a little loose
+            adv, bb = _metrics(font, c)
+            if c in READER_CHARS and bb[2] > bb[0] and bb[3] > bb[1]:
+                self.glyphs.append((READER_CHARS.index(c), x + bb[0], y0 + bb[1],
+                                    x + bb[2], y0 + bb[3], size, sid))
+            x += adv
+
+    def visible_glyphs(self, min_visible: float = 0.7) -> tuple[np.ndarray, np.ndarray]:
+        """(n, 6) [label, x0, y0, x1, y1, font size] of the characters still mostly visible,
+        and the per-pixel font size of visible text strokes (0 elsewhere)."""
+        own = np.asarray(self.owner, np.int32)
+        ever = np.asarray(self.ever, np.int32)
+        if not self.glyphs:
+            return np.zeros((0, 6), np.float32), np.zeros(own.shape, np.float32)
+        g = np.asarray(self.glyphs, np.float64)
+        h, w = own.shape
+        keep = np.zeros(len(g), bool)
+        for i, (_, x0, y0, x1, y1, _, sid) in enumerate(g):
+            xa, ya = max(int(x0), 0), max(int(y0), 0)
+            xb, yb = min(int(np.ceil(x1)), w), min(int(np.ceil(y1)), h)
+            if xb <= xa or yb <= ya:
+                continue
+            tot = np.count_nonzero(ever[ya:yb, xa:xb] == sid)
+            keep[i] = tot > 0 and np.count_nonzero(own[ya:yb, xa:xb] == sid) >= min_visible * tot
+        size_of = np.zeros(int(g[:, 6].max()) + 1, np.float32)
+        size_of[g[:, 6].astype(np.int64)] = g[:, 5]
+        return g[keep, :6].astype(np.float32), size_of[own]
+
+
+_METRICS: dict = {}
+
+
+def _metrics(font, c: str):
+    key = (getattr(font, "path", id(font)), getattr(font, "size", 0), c)
+    m = _METRICS.get(key)
+    if m is None:
+        if len(_METRICS) > 200_000:
+            _METRICS.clear()
+        m = _METRICS[key] = (font.getlength(c), font.getbbox(c))
+    return m
+
+
+def random_desktop(rng: np.random.Generator, h: int, w: int, glyphs: bool = False):
+    """(h, w, 3) uint8 screen. With glyphs=True also the visible characters and the per-pixel
+    font size of their strokes (see _Draw.visible_glyphs)."""
+    from PIL import Image
 
     bg, fg = _theme(rng)
     im = Image.new("RGB", (w, h), (bg, bg, bg))
-    d = ImageDraw.Draw(im)
+    d = _Draw(im, glyphs)
     d.fontmode = "1" if rng.random() < 0.5 else "L"
+
+    def done():
+        return (np.asarray(im), *d.visible_glyphs()) if glyphs else np.asarray(im)
     fonts = font_paths()
 
     def font(size: int):
@@ -97,7 +185,7 @@ def random_desktop(rng: np.random.Generator, h: int, w: int) -> np.ndarray:
             s = int(rng.integers(30, max(31, h // 4)))
             d.text((int(rng.integers(0, w // 2)), int(rng.integers(0, h - s))),
                    _text(rng, 6), fill=col(_far(rng, g, 30)), font=font(s))
-        return np.asarray(im)
+        return done()
     if kind < 0.35:                                   # text ladder / big text, no boxes
         y = int(rng.integers(0, 20))
         size = int(rng.integers(max(20, h // 8), max(21, h // 3)))
@@ -106,7 +194,7 @@ def random_desktop(rng: np.random.Generator, h: int, w: int) -> np.ndarray:
                    fill=col(fg), font=font(size))
             y += int(size * 1.1)
             size = max(8, int(size * rng.uniform(0.6, 0.9)))
-        return np.asarray(im)
+        return done()
 
     # desktop: panel/taskbar, windows with title bars, text, buttons, lists
     if rng.random() < 0.7:
@@ -153,4 +241,4 @@ def random_desktop(rng: np.random.Generator, h: int, w: int) -> np.ndarray:
             d.rectangle([bx, by, bx + bw, by + bh], fill=col(bc))
             d.text((bx + 8, by + bh // 5), _text(rng, 6), fill=col(_far(rng, bc)),
                    font=font(bh * 0.55))
-    return np.asarray(im)
+    return done()

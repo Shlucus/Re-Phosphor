@@ -72,7 +72,8 @@ def test_restore_keeps_odd_sizes_and_any_slice_count():
 
 
 def test_train_save_load_roundtrip(tmp_path):
-    spec = FoldTrainSpec(steps=2, batch=2, crop=(32, 128), pool=2, refresh=1, width=4)
+    spec = FoldTrainSpec(steps=2, batch=2, crop=(32, 128), pool=2, refresh=1, width=4,
+                         reader_steps=2)
     model = train_foldnet(spec, tmp_path / "f.pt", log=lambda m: None)
     again = load_foldnet(tmp_path / "f.pt")
     x = np.random.default_rng(3).random((4, 40, 56)).astype(np.float32)
@@ -89,3 +90,34 @@ def test_deinterfere_removes_stripes_keeps_bars():
     clean = deinterfere(bars + stripes)
     assert np.abs(clean - bars).std() < 0.25 * stripes.std()
     assert np.abs(deinterfere(bars) - bars).max() < 0.2
+
+
+def test_visible_glyphs_skip_covered_text():
+    from PIL import Image
+
+    from rephos.restore.desktop import READER_CHARS, _Draw
+    from rephos.restore.foldsim import _font, font_paths
+
+    im = Image.new("RGB", (200, 60), (0, 0, 0))
+    d = _Draw(im, True)
+    f = _font(font_paths()[0], 30)
+    d.text((5, 5), "AB", fill=(255, 255, 255), font=f)
+    x1 = 5 + f.getlength("A")
+    d.rectangle([x1, 0, 200, 60], fill=(0, 0, 0))            # a window covers the B
+    g, size = d.visible_glyphs()
+    assert [READER_CHARS[int(c)] for c in g[:, 0]] == ["A"]
+    assert size.max() == 30 and (size > 0).sum() > 20
+
+
+def test_glyph_crops_read_mirrored_images_back_unmirrored():
+    from rephos.restore.charreader import GLYPH, crop_glyphs
+
+    img = torch.zeros(1, 1, 20, 40)
+    img[0, 0, 4:16, 6:9] = 1.0                                # left stroke of a box 5..15
+    box = torch.tensor([[0.0, 5, 4, 15, 16]])
+    a = crop_glyphs(img, box)
+    m = torch.tensor([[0.0, 40 - 15, 4, 40 - 5, 16]])          # same box after a mirror
+    b = crop_glyphs(img.flip(-1), m, torch.tensor([True]))
+    assert a.shape == (1, 1, GLYPH, GLYPH)
+    assert torch.allclose(a, b, atol=1e-5)
+    assert a[..., : GLYPH // 2].sum() > 5 * a[..., GLYPH // 2:].sum()

@@ -135,16 +135,25 @@ class FoldTrainSpec:
     batch: int = 8
     crop: tuple[int, int] = (160, 128)   # rows x bins seen per sample (stats: whole frame)
     slices: int = 4
-    pool: int = 600              # whole frames kept; each draw gets fresh noise + crop
-    refresh: int = 1             # new frames per step
+    pool: int = 600              # whole frames kept (split across workers); each draw gets
+    refresh: int = 1             # fresh noise + crop. New frames per step (per worker)
     lr: float = 1e-3
     width: int = 16
     seed: int = 0
     threads: int = 0             # 0 = torch default
     init: str | None = None      # start from this checkpoint (fine-tune)
+    device: str = "cpu"          # "cuda" to train on a GPU
+    workers: int = 0             # processes simulating screens (0 = in the training loop)
+    # readability: a frozen character reader scores the output's characters (0 = off)
+    read_weight: float = 0.05
+    reader: str | None = None    # reader checkpoint; None = train one first (saved beside out)
+    reader_steps: int = 1500
+    small_text: float = 32.0     # text below this size (px) weighs up to 4x (0 = off)
 
 
 def _sample(rng: np.random.Generator, fr, spec: FoldTrainSpec, sim: FoldSimSpec):
+    """One training crop: (input, target, weight, chars). chars (n, 6) = [x0, y0, x1, y1,
+    label, mirrored] of the characters fully inside the crop, on its target grid."""
     sl = noisy_slices(rng, fr.clean, spec.slices, sim)
     stats = frame_stats(sl.mean(axis=0))                     # whole-frame scaling
     h, nb = fr.clean.shape
@@ -152,58 +161,149 @@ def _sample(rng: np.random.Generator, fr, spec: FoldTrainSpec, sim: FoldSimSpec)
     r0 = int(rng.integers(0, h - ch + 1))
     c0 = int(rng.integers(0, nb - cw + 1))
     x = model_input(sl[:, r0:r0 + ch, c0:c0 + cw], fr.bin_px, stats)[0]
-    y = fr.target[r0:r0 + ch, OUT_UP * c0:OUT_UP * (c0 + cw)]
+    cs = slice(OUT_UP * c0, OUT_UP * (c0 + cw))
+    y = fr.target[r0:r0 + ch, cs]
+    w = fr.weight[r0:r0 + ch, cs] if fr.weight is not None else np.ones_like(y)
+    chars = np.zeros((0, 6), np.float32)
+    if fr.chars is not None and len(fr.chars):
+        c = fr.chars.copy()
+        c[:, [1, 3]] -= OUT_UP * c0
+        c[:, [2, 4]] -= r0
+        tw = OUT_UP * cw
+        inside = ((c[:, 1] >= 0) & (c[:, 3] <= tw) & (c[:, 2] >= 0) & (c[:, 4] <= ch)
+                  & (c[:, 4] - c[:, 2] >= 6) & (c[:, 3] - c[:, 1] >= 3))   # readable at all
+        c = c[inside]
+        chars = np.c_[c[:, 1:5], c[:, 0], np.zeros(len(c))].astype(np.float32)
     if rng.random() < 0.5:                                   # leaks have no handedness
-        x, y = x.flip(-1), y[:, ::-1]
-    return x, torch.from_numpy(np.ascontiguousarray(y))[None]
+        x, y, w = x.flip(-1), y[:, ::-1], w[:, ::-1]
+        tw = OUT_UP * cw
+        chars[:, [0, 2]] = tw - chars[:, [2, 0]]
+        chars[:, 5] = 1.0
+    return (x, torch.from_numpy(np.ascontiguousarray(y))[None],
+            torch.from_numpy(np.ascontiguousarray(w))[None], torch.from_numpy(chars))
+
+
+class _Stream(torch.utils.data.IterableDataset):
+    """Endless training crops from a pool of simulated screens, refreshed as it goes. With
+    DataLoader workers each worker keeps its own pool and seed."""
+
+    def __init__(self, spec: FoldTrainSpec, sim: FoldSimSpec) -> None:
+        self.spec, self.sim = spec, sim
+
+    def __iter__(self):
+        spec, sim = self.spec, self.sim
+        info = torch.utils.data.get_worker_info()
+        wid, nw = (info.id, info.num_workers) if info else (0, 1)
+        rng = np.random.default_rng([spec.seed, wid])
+        glyphs = spec.read_weight > 0 or spec.small_text > 0
+
+        def frame():
+            while True:
+                fr = make_frame(rng, sim, bins=(max(spec.crop[1], 128), 320), glyphs=glyphs,
+                                small_text=spec.small_text or 1.0)
+                if fr.clean.shape[0] >= spec.crop[0]:
+                    return fr
+        pool = [frame() for _ in range(max(8, spec.pool // nw))]
+        n = 0
+        while True:
+            yield _sample(rng, pool[int(rng.integers(len(pool)))], spec, sim)
+            n += 1
+            if n % spec.batch == 0:
+                for _ in range(spec.refresh):
+                    pool[int(rng.integers(len(pool)))] = frame()
+
+
+def _collate(items):
+    x, y, w, c = zip(*items, strict=True)
+    chars = torch.cat([torch.cat([torch.full((len(ci), 1), float(i)), ci], 1)
+                       for i, ci in enumerate(c)])
+    return torch.stack(x), torch.stack(y), torch.stack(w), chars   # chars: b, x0..y1, lab, mir
+
+
+def _reader_for(spec: FoldTrainSpec, sim: FoldSimSpec, out: Path, log):
+    from rephos.restore.charreader import load_reader, save_reader, train_reader
+
+    if spec.reader and Path(spec.reader).exists():
+        return load_reader(spec.reader, spec.device)
+    rng = np.random.default_rng([spec.seed, 999])
+    t0 = time.time()
+    frames = [make_frame(rng, sim, glyphs=True) for _ in range(300)]
+    log(f"reader: {sum(len(f.chars) for f in frames)} characters from 300 screens "
+        f"in {time.time() - t0:.0f} s")
+    model = train_reader(frames, steps=spec.reader_steps, device=spec.device, seed=spec.seed,
+                         log=log)
+    path = Path(spec.reader) if spec.reader else out.with_name(out.stem + "_reader.pt")
+    save_reader(model, path)
+    log(f"reader saved to {path}")
+    return model
 
 
 def train_foldnet(spec: FoldTrainSpec, out: str | Path, sim: FoldSimSpec | None = None,
                   log=print) -> FoldNet:
+    from rephos.restore.charreader import crop_glyphs
+
     sim = sim or FoldSimSpec()
     if spec.threads:
         torch.set_num_threads(spec.threads)
-    rng = np.random.default_rng(spec.seed)
     torch.manual_seed(spec.seed)
+    dev = torch.device(spec.device)
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-
-    def frame():
-        while True:
-            fr = make_frame(rng, sim, bins=(max(spec.crop[1], 128), 320))
-            if fr.clean.shape[0] >= spec.crop[0]:
-                return fr
-    pool = [frame() for _ in range(spec.pool)]
-    log(f"pool of {spec.pool} screens in {time.time() - t0:.0f} s")
-    model = (load_foldnet(spec.init).train() if spec.init
-             else FoldNet(spec.slices, spec.width))
-    log(f"FoldNet {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M params")
+    reader = None
+    if spec.read_weight > 0:
+        reader = _reader_for(spec, sim, out, log)
+        for p in reader.parameters():
+            p.requires_grad_(False)
+    loader = torch.utils.data.DataLoader(
+        _Stream(spec, sim), batch_size=spec.batch, num_workers=spec.workers,
+        collate_fn=_collate, persistent_workers=spec.workers > 0,
+        pin_memory=dev.type == "cuda", prefetch_factor=4 if spec.workers else None)
+    batches = iter(loader)
+    model = (load_foldnet(spec.init, spec.device).train() if spec.init
+             else FoldNet(spec.slices, spec.width).to(dev))
+    log(f"FoldNet {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M params on {dev}")
     opt = torch.optim.AdamW(model.parameters(), lr=spec.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, spec.lr, total_steps=spec.steps,
                                                 pct_start=0.05)
-    out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    run = 0.0
+    run, run_read, run_acc = 0.0, 0.0, 0.0
     for step in range(1, spec.steps + 1):
-        for _ in range(spec.refresh):
-            pool[int(rng.integers(len(pool)))] = frame()
-        xs, ys = zip(*(_sample(rng, pool[j], spec, sim)
-                       for j in rng.integers(len(pool), size=spec.batch)), strict=True)
-        x, y = torch.stack(xs), torch.stack(ys)
+        x, y, w, chars = (t.to(dev, non_blocking=True) for t in next(batches))
+        if step == 1:
+            log(f"first batch after {time.time() - t0:.0f} s")
         pred = model(x)
-        # content is sparse: plain L1 settles on "all background", so content weighs more;
-        # the L2 term keeps faint strokes from rounding to 0; the gradient term rewards edges
-        wgt = 1.0 + 4.0 * y
+        # content is sparse: plain L1 settles on "all background", so content weighs more
+        # (small text more still); the L2 term keeps faint strokes from rounding to 0; the
+        # gradient term rewards edges
+        wgt = (1.0 + 4.0 * y) * w
         loss = ((wgt * (pred - y).abs()).mean() + 2.0 * F.mse_loss(pred, y)
                 + F.l1_loss(pred.diff(dim=-1), y.diff(dim=-1))
                 + F.l1_loss(pred.diff(dim=-2), y.diff(dim=-2)))
+        read = torch.zeros((), device=dev)
+        if reader is not None and len(chars):
+            boxes, lab, mir = chars[:, :5], chars[:, 5].long(), chars[:, 6] > 0.5
+            if len(boxes) > 256:
+                keep = torch.randperm(len(boxes), device=dev)[:256]
+                boxes, lab, mir = boxes[keep], lab[keep], mir[keep]
+            with torch.no_grad():                   # only characters the target itself shows
+                ok = reader(crop_glyphs(y, boxes, mir)).argmax(1) == lab
+            if ok.any():
+                logits = reader(crop_glyphs(pred, boxes[ok], mir[ok]))
+                read = F.cross_entropy(logits, lab[ok])
+                acc = (logits.argmax(1) == lab[ok]).float().mean().item()
+                run_acc = acc if step == 1 else 0.98 * run_acc + 0.02 * acc
+            ramp = min(1.0, step / max(1.0, 0.2 * spec.steps))
+            loss = loss + spec.read_weight * ramp * read
         opt.zero_grad(set_to_none=True)
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
         run = loss.item() if step == 1 else 0.98 * run + 0.02 * loss.item()
+        run_read = read.item() if step == 1 else 0.98 * run_read + 0.02 * read.item()
         if step % 100 == 0 or step == spec.steps:
-            log(f"step {step}/{spec.steps}  loss {run:.4f}  {time.time() - t0:.0f} s")
+            log(f"step {step}/{spec.steps}  loss {run:.4f}  read {run_read:.3f} "
+                f"(reads {100 * run_acc:.0f}% of characters)  {time.time() - t0:.0f} s")
         if step % 500 == 0 or step == spec.steps:
             torch.save({"arch": {"slices": model.slices, "width": model.width,
                                  "depth": model.depth},

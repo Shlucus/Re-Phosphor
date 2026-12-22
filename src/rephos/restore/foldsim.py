@@ -154,13 +154,18 @@ class Frame:
     clean: np.ndarray       # (H, bins) mean envelope per fold bin
     target: np.ndarray      # (H, OUT_UP * bins) content map in [0, 1]
     bin_px: float           # screen pixels per fold bin
+    # with glyphs: per-pixel loss weight (small text weighs more) on the target grid, and the
+    # visible characters as (n, 5) [label, x0, y0, x1, y1] in target-grid coordinates
+    weight: np.ndarray | None = None
+    chars: np.ndarray | None = None
 
 
 OUT_UP = 4      # the network outputs this many columns per fold bin
 
 
 def make_frame(rng: np.random.Generator, spec: FoldSimSpec | None = None,
-               bins: tuple[int, int] = (128, 320)) -> Frame:
+               bins: tuple[int, int] = (128, 320), glyphs: bool = False,
+               small_text: float = 32.0) -> Frame:
     """A whole random desktop -> its clean fold on the bin grid + the target.
 
     Screen width 480-1280 px, 4:3 or 16:9; bins per line drawn from `bins`, so a bin is
@@ -174,7 +179,10 @@ def make_frame(rng: np.random.Generator, spec: FoldSimSpec | None = None,
     bin_px = w / nb
     ets = int(rng.integers(1, max(1, min(spec.max_ets, int(24 / bin_px))) + 1))
     pps = bin_px * ets
-    rgb = random_desktop(rng, h, w)
+    if glyphs:
+        rgb, chars, stroke_size = random_desktop(rng, h, w, glyphs=True)
+    else:
+        rgb = random_desktop(rng, h, w)
     grey = rgb.astype(np.float32).mean(axis=2)
     vals, counts = np.unique(grey.astype(np.uint8), return_counts=True)
     bg = float(vals[np.argmax(counts)])               # the screen's dominant grey
@@ -197,7 +205,21 @@ def make_frame(rng: np.random.Generator, spec: FoldSimSpec | None = None,
     import cv2
 
     tgt = cv2.resize(target, (OUT_UP * nb, h), interpolation=cv2.INTER_AREA)
-    return Frame(clean, tgt.astype(np.float32), float(bin_px))
+    if not glyphs:
+        return Frame(clean, tgt.astype(np.float32), float(bin_px))
+    # strokes of text smaller than `small_text` px weigh up to 4x: they are few pixels, and
+    # a model trained on plain pixel loss learns that erasing them costs little
+    wpx = np.where(stroke_size > 0, np.clip(small_text / np.maximum(stroke_size, 1.0), 1.0, 4.0),
+                   1.0).astype(np.float32)
+    wgt = cv2.resize(wpx, (OUT_UP * nb, h), interpolation=cv2.INTER_AREA)
+    sx = OUT_UP * nb / w
+    box = chars[:, :5].copy()
+    box[:, [1, 3]] *= sx
+    # only characters bright enough in the target to be read at all
+    ok = np.array([tgt[max(int(y0), 0):int(np.ceil(y1)), max(int(x0), 0):int(np.ceil(x1))]
+                   .max(initial=0.0) > 0.3 for _, x0, y0, x1, y1 in box], bool)
+    return Frame(clean, tgt.astype(np.float32), float(bin_px), wgt.astype(np.float32),
+                 box[ok].astype(np.float32))
 
 
 def noisy_slices(rng: np.random.Generator, clean: np.ndarray, k: int,
