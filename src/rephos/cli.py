@@ -287,7 +287,10 @@ def cmd_train_fold(args) -> int:
                          threads=args.threads, init=args.init, device=args.device,
                          workers=args.workers, read_weight=args.read_weight, reader=args.reader,
                          reader_steps=args.reader_steps, small_text=args.small_text,
-                         pool=args.pool)
+                         pool=args.pool, screens=args.screens,
+                         screens_share=args.screens_share,
+                         screens_holdout=args.screens_holdout, simple=args.simple,
+                         average=args.average)
     train_foldnet(spec, args.out)
     print(f"wrote {args.out}")
     return 0
@@ -455,6 +458,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--reader-steps", type=int, default=1500)
     sp.add_argument("--small-text", type=float, default=32.0,
                     help="text below this size in px weighs up to 4x in the loss (0 = off)")
+    sp.add_argument("--screens", metavar="DIR",
+                    help="folder of real screenshots named <app>__<anything>.png to train on")
+    sp.add_argument("--screens-share", type=float, default=0.6,
+                    help="share of training screens taken from --screens")
+    sp.add_argument("--screens-holdout", type=float, default=0.2,
+                    help="share of the apps in --screens never trained on, for testing")
+    sp.add_argument("--simple", type=float, default=0.35,
+                    help="share of the drawn screens that are plain patterns or big text")
+    sp.add_argument("--average", type=float, default=0.999,
+                    help="decay of the running mean of the weights that is saved (0 = last step)")
     sp.set_defaults(fn=cmd_train_fold)
 
     sp = sub.add_parser("hash", help="SHA-256 a file (chain of custody)")

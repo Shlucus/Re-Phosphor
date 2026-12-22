@@ -135,9 +135,11 @@ def _metrics(font, c: str):
     return m
 
 
-def random_desktop(rng: np.random.Generator, h: int, w: int, glyphs: bool = False):
+def random_desktop(rng: np.random.Generator, h: int, w: int, glyphs: bool = False,
+                   simple: float = 0.35):
     """(h, w, 3) uint8 screen. With glyphs=True also the visible characters and the per-pixel
-    font size of their strokes (see _Draw.visible_glyphs)."""
+    font size of their strokes (see _Draw.visible_glyphs). `simple` is the share of plain
+    screens: full-screen patterns (a third of them) and big text without any windows."""
     from PIL import Image
 
     bg, fg = _theme(rng)
@@ -166,7 +168,7 @@ def random_desktop(rng: np.random.Generator, h: int, w: int, glyphs: bool = Fals
             y += int(size * rng.uniform(1.2, 1.8))
 
     kind = rng.random()
-    if kind < 0.12:                                   # full-screen pattern
+    if kind < 0.34 * simple:                                   # full-screen pattern
         g = _far(rng, bg, 30)
         cell = int(np.exp(rng.uniform(np.log(12), np.log(max(13, w // 3)))))
         ch = int(cell * rng.uniform(0.6, 1.4))
@@ -186,7 +188,7 @@ def random_desktop(rng: np.random.Generator, h: int, w: int, glyphs: bool = Fals
             d.text((int(rng.integers(0, w // 2)), int(rng.integers(0, h - s))),
                    _text(rng, 6), fill=col(_far(rng, g, 30)), font=font(s))
         return done()
-    if kind < 0.35:                                   # text ladder / big text, no boxes
+    if kind < simple:                                   # text ladder / big text, no boxes
         y = int(rng.integers(0, 20))
         size = int(rng.integers(max(20, h // 8), max(21, h // 3)))
         while y < h:

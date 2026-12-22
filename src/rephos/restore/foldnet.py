@@ -21,6 +21,7 @@ Train (CPU works, ~1 h for a usable model; a GPU is ~20x faster):
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import time
@@ -33,6 +34,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from rephos.restore.foldsim import OUT_UP, FoldSimSpec, make_frame, noisy_slices
+from rephos.restore.screens import ScreenLibrary
 
 
 def _block(ci: int, co: int) -> nn.Sequential:
@@ -149,6 +151,11 @@ class FoldTrainSpec:
     read_weight: float = 0.05
     reader: str | None = None    # reader checkpoint; None = train one first (saved beside out)
     reader_steps: int = 1500
+    screens: str | None = None   # folder of real screenshots (rephos.restore.screens)
+    screens_share: float = 0.6   # share of training screens taken from it
+    screens_holdout: float = 0.2  # share of its apps left out, for testing
+    simple: float = 0.35         # share of the drawn screens that are plain patterns, big text
+    average: float = 0.999       # the saved weights are a running mean over ~1/(1-x) steps
     small_text: float = 32.0     # text below this size (px) weighs up to 4x (0 = off)
 
 
@@ -197,11 +204,14 @@ class _Stream(torch.utils.data.IterableDataset):
         wid, nw = (info.id, info.num_workers) if info else (0, 1)
         rng = np.random.default_rng([spec.seed, wid])
         glyphs = spec.read_weight > 0 or spec.small_text > 0
+        library = (ScreenLibrary(spec.screens, test_share=spec.screens_holdout)
+                   if spec.screens else None)
 
         def frame():
             while True:
                 fr = make_frame(rng, sim, bins=(max(spec.crop[1], 128), 320), glyphs=glyphs,
-                                small_text=spec.small_text or 1.0)
+                                small_text=spec.small_text or 1.0, screens=library,
+                                screens_share=spec.screens_share, simple=spec.simple)
                 if fr.clean.shape[0] >= spec.crop[0]:
                     return fr
         pool = [frame() for _ in range(max(8, spec.pool // nw))]
@@ -267,6 +277,8 @@ def train_foldnet(spec: FoldTrainSpec, out: str | Path, sim: FoldSimSpec | None 
     opt = torch.optim.AdamW(model.parameters(), lr=spec.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, spec.lr, total_steps=spec.steps,
                                                 pct_start=0.05)
+    # single checkpoints swing a lot from one kind of screen to another; their mean does not
+    mean = copy.deepcopy(model).eval().requires_grad_(False)
     run, run_read, run_acc = 0.0, 0.0, 0.0
     for step in range(1, spec.steps + 1):
         x, y, w, chars = (t.to(dev, non_blocking=True) for t in next(batches))
@@ -300,6 +312,10 @@ def train_foldnet(spec: FoldTrainSpec, out: str | Path, sim: FoldSimSpec | None 
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
+        keep_share = min(spec.average, step / (step + 10))      # short memory at the start
+        with torch.no_grad():
+            for a, b in zip(mean.parameters(), model.parameters(), strict=True):
+                a.lerp_(b, 1.0 - keep_share)
         run = loss.item() if step == 1 else 0.98 * run + 0.02 * loss.item()
         run_read = read.item() if step == 1 else 0.98 * run_read + 0.02 * read.item()
         if step % 100 == 0 or step == spec.steps:
@@ -308,8 +324,8 @@ def train_foldnet(spec: FoldTrainSpec, out: str | Path, sim: FoldSimSpec | None 
         if step % 500 == 0 or step == spec.steps:
             torch.save({"arch": {"slices": model.slices, "width": model.width,
                                  "depth": model.depth},
-                        "state": model.state_dict(), "train": asdict(spec), "sim": asdict(sim)},
+                        "state": mean.state_dict(), "train": asdict(spec), "sim": asdict(sim)},
                        out)
     out.with_suffix(".json").write_text(json.dumps({"train": asdict(spec), "sim": asdict(sim)},
                                                    indent=1))
-    return model.eval()
+    return mean

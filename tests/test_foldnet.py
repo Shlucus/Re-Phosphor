@@ -124,3 +124,13 @@ def test_glyph_crops_read_mirrored_images_back_unmirrored():
     assert a.shape == (1, 1, GLYPH, GLYPH)
     assert torch.allclose(a, b, atol=1e-5)
     assert a[..., : GLYPH // 2].sum() > 5 * a[..., GLYPH // 2:].sum()
+
+
+def test_saved_weights_are_the_running_mean(tmp_path):
+    def run(average):
+        spec = FoldTrainSpec(steps=6, batch=2, crop=(32, 48), pool=4, width=4, threads=1,
+                             read_weight=0.0, average=average)
+        m = train_foldnet(spec, tmp_path / "f.pt", log=lambda _: None)
+        return next(m.parameters()).clone()
+    last, mean = run(0.0), run(0.999)
+    assert last.shape == mean.shape and not last.equal(mean) and (last - mean).abs().max() < 0.1
