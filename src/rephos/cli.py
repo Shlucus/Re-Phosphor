@@ -18,14 +18,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
-import yaml
+if "live" in sys.argv[1:2]:
+    # the live view does many small sums, where the maths library's own threads only spin. They are
+    # set up when numpy is first imported
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-from rephos import __version__
-from rephos.config import STAGES, load_config
-from rephos.pipeline import LEGAL_NOTICE, Pipeline
+import yaml  # noqa: E402
+
+from rephos import __version__  # noqa: E402
+from rephos.config import STAGES, load_config  # noqa: E402
+from rephos.pipeline import LEGAL_NOTICE, Pipeline  # noqa: E402
 
 
 def _overrides(pairs: list[str]) -> dict:

@@ -22,7 +22,7 @@ from collections import deque
 from typing import NamedTuple
 
 import numpy as np
-from scipy.fft import fft, ifft
+from scipy.fft import fft, fft2, ifft, ifft2
 from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, uniform_filter1d
 
 from rephos.raster.fold import fold
@@ -386,10 +386,10 @@ def find_steady_blanking(raster: np.ndarray, h_blank: float, v_blank: int) -> tu
     mask = np.ones((vt, nc))
     mask[:vt - v_blank, :nc - max(1, round(h_blank * nc))] = 0
     inside = mask.sum()
-    fm = np.conj(np.fft.fft2(mask))
+    fm = np.conj(fft2(mask))
 
     def total(x: np.ndarray) -> np.ndarray:
-        return np.fft.ifft2(np.fft.fft2(x) * fm)
+        return ifft2(fft2(x) * fm)
 
     power = raster.real ** 2 + raster.imag ** 2
     s, p = total(raster), total(power).real
