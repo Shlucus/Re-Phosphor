@@ -154,7 +154,10 @@ def test_scrolling_text_stays_sharp():
         top = int(max(0.0, t - 3.0) * 180)
         return page[top:top + HGT]
 
-    _, frames = run(leak(5, 0, shows=shows))
+    folder, frames = run(leak(5, 0, shows=shows))
+    # one double anywhere turns every raster into doubles, which is slow and skips the C steps
+    rasters = folder.sum, folder.mean, folder.shown, folder.ring[-1][0], folder.known, folder.calm
+    assert [x.dtype for x in rasters] == [np.complex64] * 4 + [np.float32] * 2
     still = match(frames[6], shows(0))
     # a view is some frames old
     moving = max(match(frames[-1], shows(4.99 - k / 60)) for k in range(18))
