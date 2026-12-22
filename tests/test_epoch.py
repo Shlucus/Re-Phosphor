@@ -63,7 +63,7 @@ def test_new_picture_restarts_the_sum_but_not_the_clock():
 def test_one_bad_piece_is_not_a_new_picture():
     """The first piece after a hop can be spoiled while the receiver settles."""
     f = EpochFolder(FS, LINE, VT, NC)
-    r = _feed(f, lambda t, b: _screen(5 if 3 <= t < 3.1 else 4), 6, 1.5, 0.0)
+    r = _feed(f, lambda t, b: _screen(5) ** 4 if 3 <= t < 3.1 else _screen(4), 6, 1.5, 0.0)
     assert f.scene == [0]
     assert _match(r[0], _screen(4)) > 0.85
 
