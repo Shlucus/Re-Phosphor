@@ -30,6 +30,9 @@ class EpochFolder:
         self.max_rate, self.max_curve = max_rate, max_curve
         k = np.arange(self.n // 2 + 1)
         self.k = k[(k > self.vt // 200 + 1) & (k < self.n // 4)]  # no hum, no sample noise
+        self.fine = max(8, 2 ** 18 // self.n)  # steps per bin in the table of phase turns
+        m = self.fine * self.n
+        self.turn = np.exp(-2j * np.pi / m * np.arange(m)).astype(np.complex64)
         self.pieces: list[tuple] = []  # (time, band, scene, power sum, sample count, spectrum)
         self.scene = [0] * bands
         self.t0: float | None = None
@@ -73,8 +76,8 @@ class EpochFolder:
                  for g in np.unique(group)]
         out = np.empty(len(tries))
         for i, (r, q) in enumerate(tries):
-            turn = np.outer(r * t + q * t * t, k) * (-2j * np.pi / self.n)
-            p = z * np.exp(turn).astype(np.complex64)
+            steps = np.rint(self.fine * (r * t + q * t * t)).astype(np.int64)
+            p = z * self.turn[np.outer(steps, k) % len(self.turn)]
             out[i] = sum(float((np.abs(p[m].sum(0)) ** 2).sum()) / e for m, e in masks)
         return out
 
@@ -98,7 +101,7 @@ class EpochFolder:
             w = np.exp(-(k / (self.n / 16)) ** 2).astype(np.float32)
             best = grid[int(self._sharpness(grid, z[:, :m:6] * w, k).argmax())]
             self.searches -= span > self.settle
-        s = max(1, len(self.k) // 2600)
+        s = max(1, len(self.k) // 1500)
         zf, kf = z[:, ::s], self.k[::s]
         dr, dq = dr / 2, dq / 2
         while dr > 0.1 / span:
