@@ -17,6 +17,7 @@ import math
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from typing import NamedTuple
 
 import numpy as np
 from scipy.fft import fft, ifft, next_fast_len
@@ -31,6 +32,8 @@ SURE = 8.0              # tone scores: chance and other devices nearly always st
 MAYBE = 6.0             # worth remembering: two of these at the same clock are not chance
 SAME_PPM = 1.5          # sightings closer than this are one screen
 EDGE = 0.46             # part of the sample rate, either side, that radios pass well
+GHOST = 4.6             # nepers of power (20 dB): so much weaker right beside a tone is its own skirt
+PLENTY = 2.0            # detail that makes a better frequency not worth looking for
 BESIDE = 0.08           # radios are noisy at their exact centre: tune this far next to a tone
 CLEAR = 1.2             # detail x seconds of averaging at which big text reads well
 
@@ -43,6 +46,7 @@ class Sighting:
     freq_hz: float                  # where the radio was tuned
     tone_hz: float                  # from there
     score: float
+    power: float = 0.0              # of the tone over the noise, in nepers
     gain_db: float = 0.0
     detail: float | None = None     # picture against noise after one second; None: not measured
 
@@ -54,6 +58,7 @@ class Screen:
     ppm: float                      # of its pixel clock as this radio sees it: its fingerprint
     sightings: dict[int, Sighting] = field(default_factory=dict)
     others: list[str] = field(default_factory=list)     # modes with the same totals
+    twice: bool = False             # still there on a second listen
 
     @property
     def pixel_clock_hz(self) -> float:
@@ -75,6 +80,13 @@ class Screen:
         return CLEAR / d if d and d > 0 else math.inf
 
 
+class Tone(NamedTuple):
+    hz: float                       # from the tuned frequency
+    ppm: float
+    score: float                    # how surely it is a leak; the same for all strong ones
+    power: float                    # over the noise, in nepers
+
+
 class Spectrum:
     """Log power over the local noise floor, for looking up many tones at once."""
 
@@ -92,11 +104,12 @@ class Spectrum:
         floor = convolve1d(floor, np.ones(5) / 5, mode="wrap") + 1e-30
         floor = np.interp(np.arange(n), (np.arange(cells) + 0.5) * cell, floor)
         # one very strong tone must not pass for a row of copies
-        self.level = np.minimum(np.log(p / floor + 1e-9), 4.0).astype(np.float32)
+        self.power = np.log(p / floor + 1e-9).astype(np.float32)
+        self.level = np.minimum(self.power, 4.0)
 
     def tones(self, freq_hz: float, timing: Timing, harmonic: int, ppm: float, span_ppm: float,
-              only: float | None = None) -> list[tuple[float, float, float]]:
-        """[(tone from the tuned frequency in Hz, ppm, score)], best first, one per screen.
+              only: float | None = None) -> list[Tone]:
+        """The leaks of this timing, one per screen, best first.
         only: just the best one within this many ppm of the middle."""
         carrier = harmonic * timing.pixel_clock_hz
         middle = carrier * (1 + ppm * 1e-6) - freq_hz
@@ -119,20 +132,35 @@ class Spectrum:
         score = (total - mid) / spread
         if only is not None:
             score[np.abs(tone - middle) > max(only * 1e-6 * carrier, 2 * self.df)] = -np.inf
-        out: list[tuple[float, float, float]] = []
+        power = self.power[np.rint(tone / self.df).astype(np.int64) % self.n]
+        out: list[Tone] = []
         # the frame rate puts weaker copies beside every tone: they are not other screens
         beside = 25 * timing.refresh_hz
         while len(out) < (4 if only is None else 1):
-            i = int(score.argmax())
-            if score[i] < MAYBE:
+            top = float(score.max())
+            if top < MAYBE:
                 break
-            f = float(tone[i])
-            out.append((f, ((freq_hz + f) / carrier - 1) * 1e6, float(score[i])))
-            near = np.abs(tone - f)
+            # up close everything around the tone scores well: the tone itself is the strongest
+            i = int(np.where(score > 0.7 * top, power, -np.inf).argmax())
+            out.append(Tone(float(tone[i]), ((freq_hz + float(tone[i])) / carrier - 1) * 1e6,
+                            float(score[i]), float(power[i])))
+            near = np.abs(tone - tone[i])
             off = np.abs(near / timing.refresh_hz - np.rint(near / timing.refresh_hz))
             copy = off * timing.refresh_hz < 4 + 2 * self.df
-            score[(near < 12) | (near < beside) & (copy | (score < 0.7 * score[i]))] = -np.inf
+            weak = (score < 0.7 * score[i]) | (power < power[i] - GHOST)
+            score[(near < 12) | (near < beside) & (copy | weak)] = -np.inf
         return out
+
+
+def _total(s: Screen) -> float:
+    return sum(x.score for x in s.sightings.values())
+
+
+def _echo(s: Screen, of: Screen) -> bool:
+    """Only ever seen right beside a far stronger screen."""
+    return s is not of and all(any(
+        abs(a.freq_hz + a.tone_hz - b.freq_hz - b.tone_hz) < 1500 and b.power > a.power + GHOST
+        for b in of.sightings.values()) for a in s.sightings.values())
 
 
 @dataclass(frozen=True)
@@ -185,7 +213,7 @@ def plan(timings: dict[str, Timing], fs: float, low_hz: float, high_hz: float, e
         seen[hit] = True
         for name in {keys[j][0] for j in hit}:
             left[name] -= 1
-        hops.append(Hop(float(centres[i]), tuple(keys[j] for j in hit)))
+        hops.append(Hop(float(centres[i]), tuple(keys[j] for j in np.flatnonzero(inside[i]))))
     return hops
 
 
@@ -256,61 +284,76 @@ class Finder:
                 if job is not None:
                     job.result()
                     tell()
+            self._again()
+            tell()
             if self.confirmed() and not everything:
                 break
         self.screens = self.confirmed()
         return self.screens
 
     def confirmed(self) -> list[Screen]:
-        """Seen at two multiples, or once so clearly that chance is out."""
-        ok = [s for s in self.screens if s.score > 1.5 * SURE or
-              len(s.sightings) > 1 and sum(x.score for x in s.sightings.values()) > 1.8 * SURE]
-        return sorted(ok, key=lambda s: -s.score)
+        """Seen at several multiples, once so clearly that chance is out, or twice in a row."""
+        ok = [s for s in self.screens if s.twice or s.score > 1.5 * SURE or
+              len(s.sightings) > 1 and _total(s) > 2.4 * SURE]
+        return sorted((s for s in ok if not any(_echo(s, o) for o in ok)), key=lambda s: -s.score)
+
+    def _again(self) -> None:
+        """A second listen for what one sweep leaves open: chance does not come back at the same
+        clock. It is the only way to be sure of a mode with a single multiple in range."""
+        clear = {id(s) for s in self.confirmed()}
+        for s in list(self.screens):
+            seen = sorted(s.sightings.values(), key=lambda x: -x.score)[:2]
+            alone = len(multiples(s.timing, self.low, self.high)) == 1
+            if id(s) in clear or not (alone or len(seen) > 1 and _total(s) > 1.8 * SURE):
+                continue
+            heard: dict[int, Sighting] = {}
+            for x in seen:
+                self._hear(x.harmonic, s, heard)
+            s.twice = len(heard) == len(seen)
 
     def look(self, x: np.ndarray, freq_hz: float, gain_db: float,
              targets: Iterable[tuple[str, int]], fs: float | None = None) -> None:
         """Adds what one piece of signal shows to `screens`."""
         spec = Spectrum(x, fs or self.radio.rate_sps)
-        hits = []
-        for name, h in targets:
-            for tone, ppm, score in spec.tones(freq_hz, self.timings[name], h, 0.0, self.ppm):
-                hits.append((score, name, h, tone, ppm))
-        hits.sort(reverse=True)
+        hits = sorted(((tone.score, name, h, tone) for name, h in targets
+                       for tone in spec.tones(freq_hz, self.timings[name], h, 0.0, self.ppm)),
+                      reverse=True)
         hits = [hits[i] for i in self._finest(hits)]
-        taken: list[tuple[float, Screen]] = []
-        for score, name, h, tone, ppm in hits:
+        taken: list[tuple[Tone, Screen]] = []
+        for _, name, h, tone in hits:
             if self.roots[name]:
                 root = self.timings[self.roots[name]]
                 h *= _whole(self.timings[name].pixel_clock_hz / root.pixel_clock_hz)
                 name = self.roots[name]
             t = self.timings[name]
-            twin = next((s for f, s in taken if abs(f - tone) < 12), None)
+            twin = next((s for f, s in taken if abs(f.hz - tone.hz) < 12
+                         or abs(f.hz - tone.hz) < 1500 and f.power > tone.power + GHOST), None)
             if twin is not None:             # one tone is one screen: the timing that fits it best
                 if (t.h_total, t.v_total) == (twin.timing.h_total, twin.timing.v_total) \
                         and _whole(t.pixel_clock_hz / twin.timing.pixel_clock_hz) == 1 \
                         and name != twin.name and name not in twin.others:
                     twin.others.append(name)
                 continue
-            s = self._known(name, ppm)
+            s = self._known(name, tone.ppm)
             if s is None:
-                s = Screen(name, t, ppm)
+                s = Screen(name, t, tone.ppm)
                 self.screens.append(s)
             old = s.sightings.get(h)
-            if old is None or score > old.score:
-                s.sightings[h] = Sighting(h, freq_hz, tone, score, gain_db)
-                if s.score == score:
-                    s.ppm = ppm
+            if old is None or tone.score > old.score:
+                s.sightings[h] = Sighting(h, freq_hz, tone.hz, tone.score, tone.power, gain_db)
+                if s.score == tone.score:
+                    s.ppm = tone.ppm
             taken.append((tone, s))
 
     def _finest(self, hits: list[tuple]) -> list[int]:
         """Best first, but where every second line-rate copy would do nearly as well, the mode that
         also explains the ones in between is the right one."""
         order = list(range(len(hits)))
-        for i, (score, name, _, tone, _) in enumerate(hits):
+        for i, (score, name, _, tone) in enumerate(hits):
             line = self.timings[name].line_rate
             for j in range(i + 1, len(hits)):
                 other = self.timings[hits[j][1]].line_rate
-                if abs(hits[j][3] - tone) < 12 and hits[j][0] > 0.8 * score \
+                if abs(hits[j][3].hz - tone.hz) < 12 and hits[j][0] > 0.8 * score \
                         and _whole(line / other) > 1:
                     order.remove(j)
                     order.insert(order.index(i), j)
@@ -325,24 +368,46 @@ class Finder:
     def survey(self, screen: Screen, top: int = 6, seconds: float = 1.2) -> bool:
         """Measures the picture itself where the tone is clearest. Also the way to pick again
         after moving: only this screen's own multiples, near its own clock. False if it is gone."""
-        fs, t = self.radio.rate_sps, screen.timing
         sightings: dict[int, Sighting] = {}
-        for h in multiples(t, self.low, self.high):
-            self.log(f"measuring {screen.name} near {h * screen.pixel_clock_hz / 1e6:.0f} MHz")
-            x, gain = _listen(self.radio, h * screen.pixel_clock_hz + BESIDE * fs, self.gain, 0.3)
-            if len(x) == 0:
-                break
-            seen = Spectrum(x, fs).tones(self.radio.freq_hz, t, h, screen.ppm, 50.0, SAME_PPM)
-            if seen:
-                tone, _, score = seen[0]
-                sightings[h] = Sighting(h, self.radio.freq_hz, tone, score, gain)
-        if not sightings or max(s.score for s in sightings.values()) < SURE:
-            return False
-        screen.sightings = sightings
-        self._faster(screen, seconds)
-        left = sorted(screen.sightings.values(), key=lambda s: -s.score)[:top]
-        for s in left:
-            self._measure(s, seconds, screen)
+        every = multiples(screen.timing, self.low, self.high)
+        # the strongest ones known so far first: up close one of them is good enough
+        known = sorted(screen.sightings.values(), key=lambda s: (-(s.detail or 0.0), -s.power))[:3]
+        for h in [s.harmonic for s in known if s.harmonic in every]:
+            self._hear(h, screen, sightings)
+        if sightings:
+            screen.sightings = dict(sightings)
+            self._faster(screen, seconds)
+            if self._best(screen, 3, seconds) < PLENTY:
+                every = multiples(screen.timing, self.low, self.high)
+                sightings = screen.sightings
+        if not sightings or (screen.best.detail or 0.0) < PLENTY:
+            for h in every:
+                if h not in sightings:
+                    self._hear(h, screen, sightings)
+            if not sightings or max(s.score for s in sightings.values()) < SURE:
+                return False
+            screen.sightings = sightings
+            self._faster(screen, seconds)
+            self._best(screen, top, seconds)
+        best = screen.best
+        screen.ppm = ((best.freq_hz + best.tone_hz) / best.harmonic
+                      / screen.timing.pixel_clock_hz - 1) * 1e6
+        return True
+
+    def _hear(self, h: int, screen: Screen, into: dict[int, Sighting]) -> None:
+        fs, f = self.radio.rate_sps, h * screen.pixel_clock_hz
+        self.log(f"measuring {screen.name} near {f / 1e6:.0f} MHz")
+        x, gain = _listen(self.radio, f + BESIDE * fs, self.gain, 0.3)
+        if len(x) == 0:
+            return
+        for t in Spectrum(x, fs).tones(self.radio.freq_hz, screen.timing, h, screen.ppm, 50.0, SAME_PPM):
+            into[h] = Sighting(h, self.radio.freq_hz, t.hz, t.score, t.power, gain)
+
+    def _best(self, screen: Screen, top: int, seconds: float) -> float:
+        """Measures the `top` strongest sightings; the detail of the best one."""
+        for s in sorted(screen.sightings.values(), key=lambda s: -s.power)[:top]:
+            if s.detail is None:
+                self._measure(s, seconds, screen)
         # a burst from something else can look like a picture once: the winner has to win twice
         checked: set[int] = set()
         while screen.best.detail is not None and screen.best.harmonic not in checked:
@@ -351,10 +416,7 @@ class Finder:
             before = s.detail
             self._measure(s, seconds, screen)
             s.detail = min(s.detail, before)
-        best = screen.best
-        screen.ppm = ((best.freq_hz + best.tone_hz) / best.harmonic
-                      / screen.timing.pixel_clock_hz - 1) * 1e6
-        return True
+        return screen.best.detail or 0.0
 
     def _faster(self, screen: Screen, seconds: float) -> None:
         """Only every second (third, ...) tone is there: it may be the mode with the faster clock.
