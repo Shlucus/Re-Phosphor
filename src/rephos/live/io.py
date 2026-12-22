@@ -1,0 +1,277 @@
+"""Sample sources and frame sinks for `rephos live`.
+
+Sources yield raw rtl_sdr-format bytes (interleaved uint8 I/Q):
+  * RtlSdrSource - runs `rtl_sdr ... -` and reads its stdout (local radio, no extra deps)
+  * FileSource   - replays a .cu8 file, optionally paced to real time
+Sinks take uint8 grey frames:
+  * TkSink       - a Tk window on the local display (default)
+  * FfplaySink   - pipes raw frames into ffplay
+  * PngSink      - rewrites one PNG every refresh (view it from anywhere)
+"""
+
+from __future__ import annotations
+
+import queue
+import shutil
+import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import numpy as np
+
+
+class RtlSdrSource:
+    def __init__(self, freq_hz: float, rate_sps: float, gain_db: float, device: int = 0,
+                 ppm: int = 0) -> None:
+        exe = shutil.which("rtl_sdr")
+        if exe is None:
+            raise FileNotFoundError("rtl_sdr not found (apt install rtl-sdr)")
+        self.cmd = [exe, "-d", str(device), "-f", str(int(freq_hz)), "-s", str(int(rate_sps)),
+                    "-g", str(gain_db), "-p", str(ppm), "-"]
+        self.proc: subprocess.Popen | None = None
+        self.rate_sps = float(rate_sps)
+        self.backlog = 2  # chunks; more only adds delay
+        self.realtime = True
+        self.last_gap_bytes = 0
+        self.dropped_s = 0.0
+
+    def chunks(self, nbytes: int) -> Iterator[bytes]:
+        """Chunks of exactly `nbytes`. A reader thread keeps rtl_sdr's pipe drained; if we fall
+        behind by more than `backlog` chunks, whole chunks are dropped here and the bytes lost
+        before each delivered chunk are in `last_gap_bytes` (so the lock can step over them)."""
+        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     bufsize=0)
+        assert self.proc.stdout is not None
+        out = self.proc.stdout
+        q: queue.Queue = queue.Queue(maxsize=self.backlog)
+
+        def reader() -> None:
+            gap = 0
+            while True:
+                buf = bytearray()
+                while len(buf) < nbytes:
+                    b = out.read(nbytes - len(buf))
+                    if not b:
+                        q.put(None)
+                        return
+                    buf += b
+                try:
+                    q.put_nowait((gap, bytes(buf)))
+                    gap = 0
+                except queue.Full:
+                    gap += nbytes
+
+        threading.Thread(target=reader, daemon=True).start()
+        while True:
+            item = q.get()
+            if item is None:
+                return
+            self.last_gap_bytes, data = item
+            self.dropped_s += self.last_gap_bytes / 2 / self.rate_sps
+            yield data
+
+    def close(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+class FileSource:
+    def __init__(self, path: str | Path, rate_sps: float, realtime: bool = True,
+                 loop: bool = False) -> None:
+        self.path = Path(path)
+        if not self.path.exists():
+            raise FileNotFoundError(self.path)
+        self.rate = rate_sps
+        self.realtime = realtime
+        self.loop = loop
+
+    def chunks(self, nbytes: int) -> Iterator[bytes]:
+        t0, sent = time.monotonic(), 0
+        while True:
+            with self.path.open("rb") as f:
+                while b := f.read(nbytes):
+                    if len(b) < nbytes:
+                        break
+                    if self.realtime:
+                        ahead = sent / (2 * self.rate) - (time.monotonic() - t0)
+                        if ahead > 0:
+                            time.sleep(ahead)
+                    sent += len(b)
+                    yield b
+            if not self.loop:
+                return
+
+    def close(self) -> None:
+        pass
+
+
+class TkSink:
+    """Window via Tk (ships with Python). Call poll() often so the window stays responsive."""
+
+    def __init__(self, scale_w: int, scale_h: int, title: str = "rephos live") -> None:
+        import tkinter as tk
+
+        self._tk = tk
+        self.root = tk.Tk()
+        self.root.title(title)
+        self.root.configure(background="black")
+        self.size = (scale_w, scale_h)
+        self.label = tk.Label(self.root, background="black")
+        self.label.pack()
+        self.alive = True
+        self.root.protocol("WM_DELETE_WINDOW", self._closed)
+        self.root.bind("<Escape>", lambda _e: self._closed())
+        self._photo = None
+        self.poll()
+
+    def _closed(self) -> None:
+        self.alive = False
+
+    def poll(self) -> bool:
+        if self.alive:
+            try:
+                self.root.update()
+            except self._tk.TclError:
+                self.alive = False
+        return self.alive
+
+    def show(self, frame: np.ndarray) -> bool:
+        if not self.alive:
+            return False
+        from PIL import Image, ImageTk
+
+        im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
+        im = im.resize(self.size, Image.BOX)   # BOX: shrinking 1080 lines keeps them all
+        self._photo = ImageTk.PhotoImage(im)
+        self.label.configure(image=self._photo)
+        return self.poll()
+
+    def close(self) -> None:
+        try:
+            self.root.destroy()
+        except self._tk.TclError:
+            pass
+
+
+class FfplaySink:
+    """Window via ffplay. It starts on the first frame, so the frame size (which depends on how
+    finely the fold can bin, known only once the line rate is measured) needn't be known."""
+
+    def __init__(self, scale_w: int, scale_h: int, title: str = "rephos live") -> None:
+        self.exe = shutil.which("ffplay")
+        if self.exe is None:
+            raise FileNotFoundError("ffplay not found (apt install ffmpeg)")
+        self.scale = (scale_w, scale_h)
+        self.title = title
+        self.size: tuple[int, int] | None = None
+        self.proc: subprocess.Popen | None = None
+
+    def _start(self, width: int, height: int) -> None:
+        self.size = (width, height)
+        sw, sh = self.scale
+        self.proc = subprocess.Popen(
+            [self.exe, "-loglevel", "error", "-window_title", self.title,
+             "-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo",
+             "-pixel_format", "gray", "-video_size", f"{width}x{height}", "-framerate", "25",
+             "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop",
+             "-vf", f"scale={sw}:{sh}:flags=neighbor,setsar=1", "-i", "-"],
+            stdin=subprocess.PIPE)
+
+    def show(self, frame: np.ndarray) -> bool:
+        if self.proc is None:
+            self._start(frame.shape[1], frame.shape[0])
+        assert self.proc is not None
+        if frame.shape[::-1] != self.size or self.proc.poll() is not None:
+            return self.proc.poll() is None
+        try:
+            assert self.proc.stdin is not None
+            self.proc.stdin.write(np.ascontiguousarray(frame, np.uint8).tobytes())
+            self.proc.stdin.flush()
+        except BrokenPipeError:
+            return False
+        return True
+
+    def close(self) -> None:
+        if self.proc is None:
+            return
+        if self.proc.stdin:
+            try:
+                self.proc.stdin.close()
+            except BrokenPipeError:
+                pass
+        if self.proc.poll() is None:
+            self.proc.terminate()
+
+
+class PngSink:
+    def __init__(self, path: str | Path, scale_w: int | None = None,
+                 scale_h: int | None = None) -> None:
+        self.path = Path(path)
+        self.scale_w = scale_w
+        self.scale_h = scale_h
+
+    def show(self, frame: np.ndarray) -> bool:
+        from PIL import Image
+
+        im = Image.fromarray(frame, mode="L")
+        if self.scale_w:
+            im = im.resize((self.scale_w, self.scale_h or frame.shape[0]), Image.BOX)
+        tmp = self.path.with_suffix(".tmp.png")
+        im.save(tmp, compress_level=1)   # speed over size: this file is rewritten every view
+        try:
+            tmp.replace(self.path)
+        except PermissionError:          # Windows: a viewer has it open; skip this view
+            pass
+        return True
+
+    def close(self) -> None:
+        pass
+
+
+class Mp4Sink:
+    """Writes every view to an H.264 .mp4 through ffmpeg, one view per 1/fps seconds of
+    video (fps = 1 / the view refresh, so replays play back at the recording's speed)."""
+
+    def __init__(self, path: str | Path, fps: float, scale_w: int | None = None,
+                 scale_h: int | None = None) -> None:
+        self.exe = shutil.which("ffmpeg")
+        if self.exe is None:
+            raise FileNotFoundError("ffmpeg not found (apt install ffmpeg)")
+        self.path = Path(path)
+        self.fps = fps
+        self.scale = (scale_w, scale_h)
+        self.size: tuple[int, int] | None = None
+        self.proc: subprocess.Popen | None = None
+
+    def show(self, frame: np.ndarray) -> bool:
+        h, w = frame.shape
+        if self.proc is None:
+            self.size = (w, h)
+            sw, sh = self.scale
+            # even sizes for yuv420p; nearest keeps the fold's bins honest
+            vf = (f"scale={(sw or w) // 2 * 2}:{(sh or h) // 2 * 2}:flags=neighbor,"
+                  "setsar=1,format=yuv420p")
+            self.proc = subprocess.Popen(
+                [self.exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "gray",
+                 "-video_size", f"{w}x{h}", "-framerate", f"{self.fps:g}", "-i", "-",
+                 "-vf", vf, "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
+                 "-r", "30", str(self.path)], stdin=subprocess.PIPE)
+        if (w, h) != self.size:
+            return True                  # a size change mid-stream (rare): skip the view
+        try:
+            assert self.proc.stdin is not None
+            self.proc.stdin.write(np.ascontiguousarray(frame, np.uint8).tobytes())
+        except BrokenPipeError:
+            return False
+        return True
+
+    def close(self) -> None:
+        if self.proc is not None and self.proc.stdin:
+            self.proc.stdin.close()
+            self.proc.wait()

@@ -22,3 +22,5 @@ external/
 
 # Local dev notes (never committed)
 vault/
+*.so
+*.pyd
