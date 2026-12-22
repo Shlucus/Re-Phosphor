@@ -26,6 +26,7 @@ from numpy.lib.stride_tricks import as_strided
 from scipy.ndimage import uniform_filter1d
 
 from rephos.colorize.forward import lane_basis
+from rephos.colorize.palette import srgb_to_lab
 
 try:  # optional, see setup.py
     from rephos.colorize._merge import merge_tiles
@@ -629,6 +630,8 @@ def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray, no
     ids of an earlier `segment_boxes` call instead of cutting the frame again."""
     theme = np.unique(np.asarray(theme, np.uint8).reshape(-1, 3), axis=0)
     neu = is_neutral(theme)
+    if not neu.any():  # a page tinted all over still has a background: its least colourful entry
+        neu[np.hypot(*srgb_to_lab(theme)[:, 1:].T).argmin()] = True
     ni, ai = np.where(neu)[0], np.where(~neu)[0]
     noise = np.asarray(noise, np.float64)
     r = np.asarray(rasters, np.float64)

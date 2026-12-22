@@ -105,6 +105,18 @@ def test_screens_use_only_theme_colours():
     assert card.shape == (600, 800, 3) and len(np.unique(card.reshape(-1, 3), axis=0)) > 50
 
 
+def test_region_map_takes_a_theme_without_any_grey():
+    cal = _truth()
+    theme = np.array([[0, 43, 54], [181, 137, 0], [38, 139, 210]], np.uint8)  # tinted page
+    img = np.zeros((120, 40), int)
+    img[32:44, 4:12] = 2
+    rng = np.random.default_rng(0)
+    ras = np.moveaxis(cal.predict(theme)[img], -1, 0) * (1 + rng.normal(0, 0.05, (2, 120, 40)))
+    rm = region_map(ras, cal, theme, np.array([0.05, 0.05]))
+    assert rm.dark and tuple(rm.theme[rm.background]) == (0, 43, 54)
+    assert np.all(rm.rgb()[32:44, 4:12] == theme[2])
+
+
 def test_region_map_is_conservative_and_finds_accent_boxes():
     cal = _truth()
     t = THEMES[2]
