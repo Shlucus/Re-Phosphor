@@ -311,35 +311,34 @@ class ClearFolder:
         known = self._tile(self.known)
         best: np.ndarray | float = 0.0
         since = np.zeros(known.shape, np.int8)
-        now = w * b
-        recent, weight = now, w
-        total = self.sum + now         # b itself is not in the sum yet
-        kept = []
+        recent, weight = w * b, w
+        total = self.sum + recent      # b itself is not in the sum yet
         for n in self.SPANS:
             # a longer look back changes slowly, so it is looked at less often
             if n > len(self.ring) + 1 or self.beats % max(1, n // 2):
                 break
             for x, v in (self.ring[-i] for i in range(n // 2, n) if i):
-                recent = recent + v * x
+                add(recent, x, v)
                 weight += v
             before = known - (weight - w)
             old = before > 0.5 * w
             before = np.maximum(before, 0.5 * w)
-            kept.append((recent, weight))
             # recent / weight - (total - recent) / before, on tiles of equal age
             d = self._differ(recent, total, 1 / weight + 1 / before, 1 / before)
             sure = self._surprise(d, old / (1 / weight + 1 / before + own)) * old
-            since = np.where((sure > 1.3) & (sure > best), len(kept), since)
+            since = np.where((sure > 1.3) & (sure > best), n, since)
             best = np.maximum(best, sure)
         self.resets = float((since > 0).mean())
         self.calm += 0.3 * ((since == 0)[self.tile_of] - self.calm)
         if not self.resets:
             return
         since = since[self.tile_of]
-        for i, (total, known) in enumerate(kept, 1):
-            hit = since == i
-            self.sum[hit] = (total - now)[hit]
-            self.known[hit] = known - w
+        for n in self.SPANS:
+            hit = since == n
+            if hit.any():              # only the beats since then, b still to come
+                past = [self.ring[-i] for i in range(1, n)]
+                self.sum[hit] = sum(v * x[hit] for x, v in past)
+                self.known[hit] = sum(v for _, v in past)
 
     def _tile(self, x: np.ndarray) -> np.ndarray:
         """Mean over each few rows."""
@@ -397,6 +396,14 @@ def _smooth_below(n: int) -> int:
 
 def power(x: np.ndarray) -> np.ndarray:
     return x.real ** 2 + x.imag ** 2
+
+
+def add(total: np.ndarray, x: np.ndarray, by: float) -> None:
+    """total += by * x"""
+    if compiled is not None and total.dtype == x.dtype == np.complex64:
+        compiled.lean(total, np.ascontiguousarray(x), by)
+    else:
+        total += by * x
 
 
 def box(x: np.ndarray, size: tuple[int, int]) -> np.ndarray:

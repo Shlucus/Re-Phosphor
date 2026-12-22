@@ -294,6 +294,27 @@ static PyObject *fold(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* lean(total, x, by): total += x * by */
+static PyObject *lean(PyObject *self, PyObject *args) {
+    Py_buffer total, x;
+    double by;
+    N i;
+    int ok;
+    if (!PyArg_ParseTuple(args, "w*y*d", &total, &x, &by)) return NULL;
+    ok = total.len == x.len;
+    if (ok) {
+        Py_BEGIN_ALLOW_THREADS
+        float *ONLY o = total.buf;
+        const float *ONLY v = x.buf;
+        float f = (float)by;
+        for (i = 0; i < x.len / 4; i++) o[i] += f * v[i];
+        Py_END_ALLOW_THREADS
+    } else PyErr_SetString(PyExc_ValueError, "lean: sizes do not fit");
+    PyBuffer_Release(&total); PyBuffer_Release(&x);
+    if (!ok) return NULL;
+    Py_RETURN_NONE;
+}
+
 /* differ(recent, total, out, a, b, rows, bins, rows per tile): recent * a - total * b, with one a and
  * b for each bin of a tile */
 static PyObject *differ(PyObject *self, PyObject *args) {
@@ -324,6 +345,7 @@ static PyObject *differ(PyObject *self, PyObject *args) {
 }
 
 static PyMethodDef methods[] = {
+    {"lean", lean, METH_VARARGS, "lean(total, x, by)"},
     {"differ", differ, METH_VARARGS, "differ(recent, total, out, a, b, rows, bins, tile)"},
     {"fold", fold, METH_VARARGS, "fold(x, out, start, step)"},
     {"clean", clean, METH_VARARGS, "clean(x, var, out, rows, bins, levels)"},

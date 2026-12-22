@@ -200,8 +200,10 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
     piece = still.Piece(signal, 12345, 77.7, 1e-5)
 
     def run():
+        total = x.copy()
+        clear.add(total, y, 0.37)
         return (clear.clean(x, var), folder._differ(x, y, a, b), folder._surprise(x, a),
-                folder.start.raster(piece, 0.6, -2.5))
+                folder.start.raster(piece, 0.6, -2.5), total)
 
     fast = run()
     monkeypatch.setattr(clear, "compiled", None)
