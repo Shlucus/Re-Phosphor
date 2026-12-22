@@ -26,7 +26,7 @@ def held_out(app: str, share: float = 0.2) -> bool:
     return int(hashlib.md5(app.encode()).hexdigest(), 16) % 1000 < 1000 * share
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=32)     # per worker: a 4K screenshot is 25 MB
 def _read(path: str) -> np.ndarray:
     from PIL import Image
 
