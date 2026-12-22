@@ -379,25 +379,42 @@ def _smooth(a: np.ndarray, sigma: float) -> np.ndarray:
     return gaussian_filter1d(a.real, sigma) + 1j * gaussian_filter1d(a.imag, sigma)
 
 
+class BlankingFinder:
+    """Where the picture starts in the raster: the blanking is the L-shaped area that keeps one
+    complex level, whatever is on the screen. One plain page can have a larger even area than that,
+    but it does not stay, so the evidence of the last looks is added up."""
+
+    KEEP = 0.8                         # of the evidence so far, per look
+
+    def __init__(self, shape: tuple[int, int], h_blank: float, v_blank: int) -> None:
+        vt, nc = shape
+        mask = np.ones(shape)
+        mask[:vt - v_blank, :nc - max(1, round(h_blank * nc))] = 0
+        self.inside = mask.sum()
+        self.mask = np.conj(fft2(mask))
+        self.origin: tuple[int, int] | None = None
+        self.against: np.ndarray | float = 0.0
+
+    def look(self, raster: np.ndarray) -> tuple[int, int]:
+        """(row, bin) where the active picture starts, from this raster and the ones before."""
+        power = raster.real ** 2 + raster.imag ** 2
+        s, p = (ifft2(fft2(x.astype(np.complex128)) * self.mask) for x in (raster, power))
+        inside, out = self.inside, raster.size - self.inside
+        var = np.maximum(p.real / inside - np.abs(s / inside) ** 2, 1e-30)
+        rest = np.maximum((power.sum(dtype=float) - p.real) / out
+                          - np.abs((raster.sum(dtype=complex) - s) / out) ** 2, 1e-30)
+        against = inside * np.log(var) + out * np.log(rest)
+        self.against = self.KEEP * self.against + (against - against.min())
+        y, x = np.unravel_index(int(self.against.argmin()), raster.shape)
+        near = max(2, raster.shape[0] // 300), max(1, round(0.02 * raster.shape[1]))
+        if self.origin is None or abs(y - self.origin[0]) > near[0] or abs(x - self.origin[1]) > near[1]:
+            self.origin = int(y), int(x)       # else it is the same place, and should not tremble
+        return self.origin
+
+
 def find_steady_blanking(raster: np.ndarray, h_blank: float, v_blank: int) -> tuple[int, int]:
-    """(row, bin) where the active picture starts: the blanking is the L-shaped area that keeps one
-    complex level, whatever is on the screen."""
-    vt, nc = raster.shape
-    mask = np.ones((vt, nc))
-    mask[:vt - v_blank, :nc - max(1, round(h_blank * nc))] = 0
-    inside = mask.sum()
-    fm = np.conj(fft2(mask))
-
-    def total(x: np.ndarray) -> np.ndarray:
-        return ifft2(fft2(x) * fm)
-
-    power = raster.real ** 2 + raster.imag ** 2
-    s, p = total(raster), total(power).real
-    out = raster.size - inside
-    var = np.maximum(p / inside - np.abs(s / inside) ** 2, 1e-30)
-    rest = np.maximum((power.sum() - p) / out - np.abs((raster.sum() - s) / out) ** 2, 1e-30)
-    y, x = np.unravel_index(int((inside * np.log(var) + out * np.log(rest)).argmin()), raster.shape)
-    return int(y), int(x)
+    """(row, bin) where the active picture starts, from one raster."""
+    return BlankingFinder(raster.shape, h_blank, v_blank).look(raster)
 
 
 class Notch:
