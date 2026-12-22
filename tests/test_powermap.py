@@ -8,10 +8,13 @@ from rephos.colorize.palette import delta_e
 from rephos.colorize.powermap import (
     PowerCalibration,
     ThemeDecoder,
+    blanking_lock,
+    blanking_mask,
     box_mean,
     grey_distance,
     is_neutral,
     region_map,
+    segment_boxes,
     theme_map,
 )
 from rephos.colorize.screens import THEMES, calibration_patches, patch_card, ui_screen
@@ -105,8 +108,9 @@ def test_region_map_is_conservative_and_finds_accent_boxes():
     u, inv = np.unique(img.reshape(-1, 3), axis=0, return_inverse=True)
     mu = cal.predict(u)[inv.ravel()].reshape(480, 640 // px, px, 2).mean(2)
     rng = np.random.default_rng(2)
-    ras = np.moveaxis(mu, -1, 0) + rng.normal(0, 3.0, (2, 480, 640 // px))
-    rm = region_map(ras, cal, t.colours, bin_noise=np.array([3.0, 3.0]), px_per_bin=px)
+    ras = np.moveaxis(mu, -1, 0) * (1 + rng.normal(0, 0.05, (2, 480, 640 // px)))
+    drift = np.array([0.1, -0.1]) * ras.mean((1, 2))  # receiver level moved since calibration
+    rm = region_map(ras + drift[:, None, None], cal, t.colours, np.array([0.05, 0.05]), drift)
     assert rm.dark and is_neutral(rm.theme[rm.background]) and rm.theme[rm.background][0] < 64
     truth = img[:, px // 2::px]
     uni = np.all(img.reshape(480, 640 // px, px, 3) == truth[:, :, None], axis=(2, 3))
@@ -115,3 +119,25 @@ def test_region_map_is_conservative_and_finds_accent_boxes():
     assert np.mean(~is_neutral(p[~acc])) < 0.03  # few greys painted
     assert np.mean(np.all(p[acc] == g[acc], 1)) > 0.5
     assert rm.regions and all(0 < r.confidence <= 1 for r in rm.regions)
+
+
+def test_blanking_lock_finds_origin_and_drift_whatever_the_picture():
+    rng = np.random.default_rng(3)
+    mask = blanking_mask(120, 40, 100, 30)
+    blank = rng.normal(100, 15, (120, 40))
+    template = np.where(mask, blank, rng.normal(100, 30, (120, 40)))
+    frame = np.where(mask, blank, rng.normal(130, 30, (120, 40))) + 12
+    seen = np.roll(frame, (77, 9), (0, 1)) + rng.normal(0, 5, (120, 40))
+    origin, drift = blanking_lock(seen, template, mask)
+    assert origin == (77, 9) and abs(drift - 12) < 1
+
+
+def test_segment_boxes_keeps_boxes_whole():
+    rng = np.random.default_rng(4)
+    clean = np.full((2, 80, 40), 100.0)
+    clean[0, 20:40, 5:15] = 130
+    clean[1, 48:68, 20:35] = 70  # visible in one harmonic only
+    lab = segment_boxes(clean * (1 + rng.normal(0, 0.05, clean.shape)), np.array([0.05, 0.05]))
+    a, b, bg = lab[30, 10], lab[60, 25], lab[5, 30]
+    assert len({a, b, bg}) == 3
+    assert np.mean(lab[20:40, 5:15] == a) > 0.95 and np.mean(lab[48:68, 20:35] == b) > 0.95

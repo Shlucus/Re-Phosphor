@@ -250,54 +250,147 @@ class RegionMap:
         return self.theme[self.labels]
 
 
-def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray,
-               bin_noise: np.ndarray, evidence: float = 2.5, margin: float = 1.0,
-               smooth: tuple[int, int] = (8, 2), min_rows: int = 10, min_bins: int = 2,
-               max_area: float = 0.3, min_fill: float = 0.5, max_aspect: float = 3.0,
-               px_per_bin: float = 1.0) -> RegionMap:
+def blanking_mask(v_total: int, bins: int, height: int, width_bins: int, guard: int = 1
+                  ) -> np.ndarray:
+    """(v_total, bins) True where a raster with its active area at the origin is pure blanking.
+    `guard` rows/bins next to the active area are left out (receiver filter smear)."""
+    m = np.zeros((v_total, bins), bool)
+    m[height + guard:] = True
+    m[:, width_bins + guard:bins - guard] = True
+    return m
+
+
+def blanking_lock(raster: np.ndarray, template: np.ndarray, mask: np.ndarray
+                  ) -> tuple[tuple[int, int], float]:
+    """Origin (row, bin) of the active area and the level drift of this capture.
+
+    Blanking carries the same bytes on every screen, so its folded pattern from a calibration
+    capture finds the origin whatever the picture shows. The mean over it is also a free power
+    reference: receiver gain and interference move from capture to capture, and that shift
+    (returned as the drift, to be subtracted from the raster) would otherwise turn greys into
+    accents. `template` is a raster of the same link and harmonic, origin at (0, 0)."""
+    fa, n = np.fft.rfft2, int(mask.sum())
+    fm = np.conj(fa(mask.astype(np.float64)))
+    ref = float(template[mask].mean())
+    ft = np.conj(fa(np.where(mask, template - ref, 0.0)))
+    fr = fa(raster)
+    s1 = np.fft.irfft2(fr * fm, raster.shape)
+    s2 = np.fft.irfft2(fa(raster * raster) * fm, raster.shape)
+    st = np.fft.irfft2(fr * ft, raster.shape)
+    i, j = np.unravel_index(int(np.argmin(s2 - s1 * s1 / n - 2 * st)), raster.shape)
+    return (int(i), int(j)), float(s1[i, j] / n - ref)
+
+
+def segment_boxes(rasters: np.ndarray, noise: np.ndarray, merge: float = 80.0, tile: int = 4
+                  ) -> np.ndarray:
+    """(K, H, W) power -> (H, W) region ids: find the flat areas before asking for their colour.
+
+    Greedy (Ward) merging of neighbouring tiles of `tile` rows x 1 bin on log power, where
+    `noise` is the relative noise of one bin per harmonic. Two areas stay apart when their
+    difference is worth more than `merge` in chi-square units, using every harmonic at once, so
+    edges seen in any harmonic count."""
+    import heapq
+
+    k_, h, w = rasters.shape
+    rows = h // tile
+    x = np.log(np.maximum(rasters[:, :rows * tile], 1e-9)) / np.asarray(noise)[:, None, None]
+    x = x.reshape(k_, rows, tile, w).mean(2).reshape(k_, -1)
+    count = rows * w
+    ids = np.arange(count).reshape(rows, w)
+    pairs = np.concatenate([np.stack([ids[:, :-1].ravel(), ids[:, 1:].ravel()], 1),
+                            np.stack([ids[:-1].ravel(), ids[1:].ravel()], 1)])
+    first = tile / 2 * ((x[:, pairs[:, 0]] - x[:, pairs[:, 1]]) ** 2).sum(0)
+    near: list[set[int]] = [set() for _ in range(count)]
+    for a, b in pairs.tolist():
+        near[a].add(b)
+        near[b].add(a)
+    heap = [(c, a, b, 0, 0) for c, (a, b) in zip(first.tolist(), pairs.tolist(), strict=True)
+            if c <= merge]
+    heapq.heapify(heap)
+    mean, size = [tuple(v) for v in x.T.tolist()], [float(tile)] * count
+    parent, version = list(range(count)), [0] * count
+    while heap:
+        _, a, b, va, vb = heapq.heappop(heap)
+        if parent[a] != a or parent[b] != b or version[a] != va or version[b] != vb:
+            continue
+        if len(near[a]) < len(near[b]):
+            a, b = b, a
+        na, nb = size[a], size[b]
+        ma = tuple((p * na + q * nb) / (na + nb) for p, q in zip(mean[a], mean[b], strict=True))
+        mean[a], size[a], parent[b] = ma, na + nb, a
+        version[a] += 1
+        for c in near[b]:
+            near[c].discard(b)
+            if c != a:
+                near[a].add(c)
+                near[c].add(a)
+        near[a].discard(b)
+        near[b] = set()
+        for c in near[a]:
+            d = size[a] * size[c] / (size[a] + size[c]) * sum(
+                (p - q) ** 2 for p, q in zip(ma, mean[c], strict=True))
+            if d <= merge:
+                heapq.heappush(heap, (d, a, c, version[a], version[c]))
+    root = np.array(parent)
+    while not np.array_equal(root, root[root]):
+        root = root[root]
+    lab = np.unique(root, return_inverse=True)[1].reshape(rows, w)
+    lab = np.repeat(lab, tile, 0)
+    return np.concatenate([lab, np.repeat(lab[-1:], h - len(lab), 0)]) if len(lab) < h else lab
+
+
+def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray, noise: np.ndarray,
+               drift: np.ndarray | None = None, merge: float = 80.0, margin: float = 2.0,
+               model_error: float = 0.02, max_misfit: float = 9.0, max_spread: float = 2.5,
+               min_rows: int = 10, min_bins: int = 2, max_area: float = 0.3,
+               min_fill: float = 0.5) -> RegionMap:
     """(K, H, W) folded power rasters (one per harmonic, active area) -> RegionMap.
 
-    1. Background: the theme neutral that best explains the median bin (UI frames are mostly
-       one neutral), which also says dark or light mode.
-    2. Per bin, accent evidence = best neutral chi-square - best accent chi-square, box-smoothed;
-       connected areas above `evidence` are candidate boxes.
-    3. A candidate is kept only if it is box-like (fill of its bounding box >= min_fill, not a
-       thin sliver, at most max_area of the frame) and its pooled chi-square prefers one accent
-       over every neutral by more than `margin` per bin. Its whole bounding box gets that accent.
+    1. `segment_boxes` cuts the frame into flat areas, without looking at colour.
+    2. Each area is judged once, on its mean power: chi-square against every theme colour.
+    3. Background = the neutral that explains the most area; it also says dark or light mode.
+    4. An area gets an accent only if it is box-like (fills >= min_fill of its bounding box, at
+       most max_area of the frame), flat (spread <= max_spread x noise, so text is left alone),
+       close to the accent's predicted power (max_misfit), and further from every neutral by
+       more than `margin`.
     Everything else stays background: a missed accent costs less than a painted grey.
-    `bin_noise` is the per-bin noise of each harmonic (e.g. std inside calibration patches)."""
-    from scipy import ndimage
-
+    `noise` is the relative noise of one bin per harmonic (std / mean inside a calibration
+    patch); `drift` the per-harmonic level shift from `blanking_lock`."""
     theme = np.unique(np.asarray(theme, np.uint8).reshape(-1, 3), axis=0)
     neu = is_neutral(theme)
-    mu = cal.predict(theme)  # (M, K)
-    sig = np.sqrt(np.asarray(bin_noise, np.float64) ** 2 + cal.sigma ** 2)
-    K, h, w = rasters.shape
-    cost = np.zeros((h, w, len(theme)))
-    for k in range(K):
-        cost += ((rasters[k][..., None] - mu[None, None, :, k]) / sig[k]) ** 2
     ni, ai = np.where(neu)[0], np.where(~neu)[0]
-    bg = int(ni[np.argmin(np.median(cost[..., ni].reshape(-1, len(ni)), 0))])
-    labels = np.full((h, w), bg)
-    conf = np.zeros((h, w))
-    regions: list[Region] = []
-    if len(ai) and len(ni):
-        ev = box_mean(cost[..., ni].min(-1) - cost[..., ai].min(-1), *smooth)
-        lab, _ = ndimage.label(ev > evidence)
-        for i, sl in enumerate(ndimage.find_objects(lab), 1):
-            m = lab[sl] == i
-            area, hh, ww = int(m.sum()), sl[0].stop - sl[0].start, sl[1].stop - sl[1].start
-            if (hh < min_rows or ww < min_bins or area > max_area * h * w
-                    or area < min_fill * hh * ww or hh > max_aspect * ww * px_per_bin):
-                continue
-            c = cost[sl][m].sum(0)
-            a = int(ai[np.argmin(c[ai])])
-            g = float(c[ni].min() - c[a]) / area
-            if g <= margin:
-                continue
-            labels[sl] = a
-            conf[sl] = 1.0 - np.exp(-g)
-            regions.append(Region((sl[0].start, sl[0].stop), (sl[1].start, sl[1].stop), a,
-                                  1.0 - float(np.exp(-g))))
+    noise = np.asarray(noise, np.float64)
+    r = np.asarray(rasters, np.float64)
+    lab = segment_boxes(r, noise, merge)
+    if drift is not None:
+        r = r - np.asarray(drift)[:, None, None]
+    h, w = lab.shape
+    flat = lab.ravel()
+    area = np.bincount(flat).astype(np.float64)
+    mean = np.stack([np.bincount(flat, x.ravel()) for x in r], 1) / area[:, None]
+    var = np.stack([np.bincount(flat, x.ravel() ** 2) for x in r], 1) / area[:, None] - mean ** 2
+    spread = (np.sqrt(np.maximum(var, 0)) / np.maximum(mean, 1e-9) / noise).max(1)
+    mu = cal.predict(theme)  # (M, K)
+    s2 = cal.sigma ** 2 + (model_error * mu) ** 2 + (noise * mu) ** 2 / area[:, None, None]
+    chi = ((mean[:, None] - mu) ** 2 / s2).sum(2)  # (regions, M)
+    bg = int(ni[np.argmax(np.bincount(chi[:, ni].argmin(1), area, len(ni)))])
+    n = len(area)
+    y, x = np.divmod(np.arange(h * w), w)
+    y0, y1, x0, x1 = np.full(n, h), np.zeros(n, int), np.full(n, w), np.zeros(n, int)
+    np.minimum.at(y0, flat, y)
+    np.maximum.at(y1, flat, y + 1)
+    np.minimum.at(x0, flat, x)
+    np.maximum.at(x1, flat, x + 1)
+    colour, conf, regions = np.full(n, bg), np.zeros(n), []
+    if len(ai):
+        best = ai[chi[:, ai].argmin(1)]
+        gain = chi[:, ni].min(1) - chi[np.arange(n), best]
+        keep = ((y1 - y0 >= min_rows) & (x1 - x0 >= min_bins) & (area <= max_area * h * w)
+                & (area >= min_fill * (y1 - y0) * (x1 - x0)) & (spread <= max_spread)
+                & (chi[np.arange(n), best] <= max_misfit) & (gain > margin))
+        colour[keep] = best[keep]
+        conf[keep] = 1.0 - np.exp(-gain[keep] / 4)
+        regions = [Region((int(y0[i]), int(y1[i])), (int(x0[i]), int(x1[i])), int(best[i]),
+                          float(conf[i])) for i in np.where(keep)[0]]
     luma = float(theme[bg].astype(np.float64) @ np.array([0.2126, 0.7152, 0.0722]))
-    return RegionMap(theme, bg, luma < 128, labels, conf, regions)
+    return RegionMap(theme, bg, luma < 128, colour[lab], conf[lab], regions)
