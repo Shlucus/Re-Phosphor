@@ -143,7 +143,7 @@ class ClearFolder:
             first, last = sum(self.held[:beat // 2]), sum(self.held[beat // 2:])
             d = first - last
             self._beat((first + last) / beat,
-                       float(np.median(power(d)[::2])) / np.log(2) / beat ** 2, lock)
+                       float(np.median(power(d)[::2]) / np.log(2)) / beat ** 2, lock)
             self.held = []
 
     def _beat(self, b: np.ndarray, noise: float, lock: bool) -> None:
