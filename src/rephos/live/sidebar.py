@@ -25,7 +25,7 @@ CLEAR_S = 10.0                  # a picture that takes longer than this counts a
 
 BACK, FIELD, LINE = "#101214", "#1a1d20", "#33383d"
 TEXT, FAINT, OFF = "#e6e8ea", "#8f979e", "#50565c"
-LOCKED, CLEAR, DIM = "#3ddc84", "#b4bcc4", "#5f676e"
+LOCKED, CLEAR, DIM = "#a5e10e", "#b4bcc4", "#5f676e"
 
 
 @dataclass(frozen=True)
