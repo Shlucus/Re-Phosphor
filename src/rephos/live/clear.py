@@ -317,7 +317,7 @@ class ClearFolder:
             d = recent / weight - (self.sum - (recent - w * b)) / before
             d = d * old / np.sqrt(1 / weight + 1 / before + own)
             sure = self._surprise(d) * (self._tile(old) > 0.5)
-            since = np.where((sure > 1) & (sure > best), len(kept), since)
+            since = np.where((sure > 1.3) & (sure > best), len(kept), since)
             best = np.maximum(best, sure)
         self.resets = float((since > 0).mean())
         self.calm += 0.3 * ((since == 0)[self.tile_of] - self.calm)
