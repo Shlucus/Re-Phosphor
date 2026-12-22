@@ -405,6 +405,14 @@ def _fold(x: np.ndarray, fs: float, s: Sighting, t: Timing) -> StillFolder | Non
     if len(folder.z) < 8:
         return None
     folder.solve()
+    # a screen spreads over many terms. One that holds most of the rest is a tone of another device
+    a, b = folder.half
+    both = (a * np.conj(b)).real * (folder.k % folder.vt != 0)
+    for _ in range(3):
+        i = np.unravel_index(int(both.argmax()), both.shape)
+        if both[i] < 0.4 * both.sum():
+            break
+        both[i] = a[i] = b[i] = folder.sum[i] = 0
     return folder
 
 
