@@ -206,7 +206,7 @@ def cmd_hash(args) -> int:
 
 
 def cmd_live(args) -> int:
-    from rephos.live import LiveConfig, run_live
+    from rephos.live import LiveConfig, run_live, run_still
     from rephos.live.io import FfplaySink, FileSource, Mp4Sink, PngSink, RtlSdrSource, TkSink
     from rephos.live.mode import lookup
 
@@ -228,6 +228,10 @@ def cmd_live(args) -> int:
                      refresh_s=args.every, crop=not args.no_crop,
                      adaptive=not args.no_adaptive, smooth_rows=args.smooth, ets=args.ets,
                      fold_budget=args.fold_budget, deinterfere=args.deinterfere)
+    if args.still is not None and args.freq is None:
+        raise ValueError("--still needs --freq: the frequency the radio is (or was) tuned to")
+    if args.still is not None and args.restore:
+        raise ValueError("--still and --restore can't be combined yet")
     if args.file:
         source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
     else:
@@ -248,12 +252,16 @@ def cmd_live(args) -> int:
     if args.png:
         sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
     if args.mp4:
-        sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
+        fps = 1.0 if args.still is not None else 1.0 / args.every
+        sinks.append(Mp4Sink(args.mp4, fps=fps, scale_w=vw, scale_h=vh))
     print(f"live: {cfg.width}x{cfg.height} ({cfg.h_total}x{cfg.v_total}) "
           f"px clock {px / 1e6:.4f} MHz, {args.rate / 1e6:.3f} MS/s, "
           f"view every {cfg.refresh_s:g} s. Ctrl+C to stop.")
     try:
-        run_live(cfg, source, sinks, max_seconds=args.seconds, restore=restore)
+        if args.still is not None:
+            run_still(cfg, source, sinks, args.freq, args.still, max_seconds=args.seconds)
+        else:
+            run_live(cfg, source, sinks, max_seconds=args.seconds, restore=restore)
     except KeyboardInterrupt:
         pass
     finally:
@@ -384,9 +392,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=cmd_eval_hint)
 
     sp = sub.add_parser("live", help="live view: lock to the line rate, show a rolling average")
-    src = sp.add_mutually_exclusive_group()
-    src.add_argument("--freq", type=float, help="tune frequency in Hz (rtl_sdr), e.g. 320.2e6")
-    src.add_argument("--file", help="replay a .cu8 recording instead of the radio")
+    sp.add_argument("--freq", type=float, help="tune frequency in Hz (rtl_sdr), e.g. 320.2e6. "
+                                               "With --file: what the recording was tuned to")
+    sp.add_argument("--file", help="replay a .cu8 recording instead of the radio")
+    sp.add_argument("--still", type=float, nargs="?", const=20.0, metavar="SECONDS",
+                    help="for a weak leak (antenna farther away) from a screen that stays still: "
+                         "add up waves in step over this long (default 20)")
     sp.add_argument("--rate", type=float, default=2.5e6, help="sample rate (S/s)")
     sp.add_argument("--gain", type=float, default=40.0)
     sp.add_argument("--device", type=int, default=0, help="rtl_sdr device index")

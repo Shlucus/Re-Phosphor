@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -13,6 +14,7 @@ from rephos.live.folder import (
     LiveFolder,
     active_view,
     cu8_envelope,
+    cu8_to_complex,
     deinterfere,
     ets_factor,
     find_blanking,
@@ -20,6 +22,7 @@ from rephos.live.folder import (
     search_line_rate,
     to_gray8,
 )
+from rephos.live.still import CarrierFinder, StillFolder, find_steady_blanking
 
 
 @dataclass
@@ -206,6 +209,75 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
                 refresh = max(cfg.refresh_s, refresh / 1.25)
         if max_seconds is not None and now - t_start >= max_seconds:
             break
+    sys.stderr.write("\n")
+    return folder
+
+
+def run_still(cfg: LiveConfig, source, sinks: list, freq_hz: float, window_s: float = 20.0,
+              max_seconds: float | None = None, log=None) -> StillFolder | None:
+    """Live view for a weak leak from a screen that stays still: see rephos.live.still. The
+    picture is worked out again about once a second, beside the radio, from the last window_s."""
+    log = log or (lambda m: print(m, flush=True))
+    finder = CarrierFinder(cfg.rate_sps, freq_hz, cfg.pixel_clock_hz, cfg.h_total)
+    chunks = source.chunks(2 * int(round(cfg.rate_sps * cfg.chunk_s)))
+    block, first = [], []
+    for b in chunks:
+        if getattr(source, "last_gap_bytes", 0):
+            block = []                # a look at the spectrum needs unbroken samples
+        block.append(cu8_to_complex(b))
+        if len(block) * cfg.chunk_s >= 1.0:
+            first = block
+            finder.push(np.concatenate(block))
+            block = []
+            if finder.count * cfg.chunk_s * len(first) >= cfg.acquire_s:
+                break
+    if finder.power is None:
+        log("no samples from source")
+        return None
+    tone, score = finder.find()
+    clock = (freq_hz + tone) / finder.harmonic
+    log(f"tone at {(freq_hz + tone) / 1e6:.6f} MHz, {finder.harmonic} x the pixel clock "
+        f"({(clock / cfg.pixel_clock_hz - 1) * 1e6:+.1f} ppm), stands out {score:.0f}x")
+    if score < 12:
+        log("WARNING: no clear leak here. Check the frequency, the antenna and the screen mode.")
+    folder = StillFolder(cfg.rate_sps, freq_hz, tone, finder.harmonic, cfg.h_total, cfg.v_total,
+                         window_s)
+    h_blank = 1 - cfg.width / cfg.h_total
+    paced = getattr(source, "realtime", False)
+
+    def work(pieces) -> tuple[np.ndarray, float]:
+        t0 = time.monotonic()
+        folder.solve(pieces)
+        img = folder.picture()
+        if cfg.crop:
+            o = find_steady_blanking(img, h_blank, cfg.v_total - cfg.height)
+            img = active_view(img, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=o)
+        return to_gray8(np.abs(img)), time.monotonic() - t0
+
+    signal_t = due = 0.0
+    job = None
+    with ThreadPoolExecutor(1) as pool:
+        for b in chunks:
+            gap = getattr(source, "last_gap_bytes", 0)
+            if gap:
+                folder.skip(gap // 2)
+            folder.push(cu8_to_complex(b))
+            signal_t += (len(b) + gap) / (2 * cfg.rate_sps)
+            alive = all(not hasattr(s, "poll") or s.poll() for s in sinks)
+            if job is not None and (job.done() or not paced):
+                g, spent = job.result()
+                alive = all([s.show(g) for s in sinks]) and alive
+                sys.stderr.write(f"\r[{signal_t:6.1f}s] averaging {folder.seconds:4.0f} s  "
+                                 f"halves agree {100 * folder.agreement():3.0f}%  "
+                                 f"dropped {getattr(source, 'dropped_s', 0.0):.1f}s  "
+                                 f"{spent:.2f} s per picture   ")
+                sys.stderr.flush()
+                job = None
+            if job is None and signal_t >= due and folder.seconds >= 2:
+                job = pool.submit(work, folder.pieces())
+                due = signal_t + 1.0
+            if not alive or (max_seconds is not None and signal_t >= max_seconds):
+                break
     sys.stderr.write("\n")
     return folder
 
