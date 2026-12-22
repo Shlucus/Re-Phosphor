@@ -245,9 +245,15 @@ class RegionMap:
     labels: np.ndarray  # (H, W) theme index per raster bin
     confidence: np.ndarray  # (H, W) 0 where neutral
     regions: list[Region]
+    layout: np.ndarray  # (H, W) labels, with every other area as its most likely theme neutral
 
     def rgb(self) -> np.ndarray:
+        """Accents on a flat background."""
         return self.theme[self.labels]
+
+    def layout_rgb(self) -> np.ndarray:
+        """Accents plus the page structure (panels, cards, text) in theme greys."""
+        return self.theme[self.layout]
 
 
 def blanking_mask(v_total: int, bins: int, height: int, width_bins: int, guard: int = 1
@@ -341,9 +347,9 @@ def segment_boxes(rasters: np.ndarray, noise: np.ndarray, merge: float = 80.0, t
 
 def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray, noise: np.ndarray,
                drift: np.ndarray | None = None, merge: float = 80.0, margin: float = 2.0,
-               model_error: float = 0.02, max_misfit: float = 9.0, max_spread: float = 2.5,
-               min_rows: int = 10, min_bins: int = 2, max_area: float = 0.3,
-               min_fill: float = 0.5) -> RegionMap:
+               box_margin: float = -5.0, model_error: float = 0.02, max_misfit: float = 16.0,
+               max_spread: float = 2.5, min_rows: int = 10, min_bins: int = 2,
+               max_area: float = 0.3, min_fill: float = 0.5) -> RegionMap:
     """(K, H, W) folded power rasters (one per harmonic, active area) -> RegionMap.
 
     1. `segment_boxes` cuts the frame into flat areas, without looking at colour.
@@ -352,8 +358,11 @@ def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray, no
     4. An area gets an accent only if it is box-like (fills >= min_fill of its bounding box, at
        most max_area of the frame), flat (spread <= max_spread x noise, so text is left alone),
        close to the accent's predicted power (max_misfit), and further from every neutral by
-       more than `margin`.
-    Everything else stays background: a missed accent costs less than a painted grey.
+       more than `margin`. A clean button-sized box (filled, 2-10 % of the height, at most 35 %
+       of the width) is usually an accent, so it only has to clear `box_margin`: below zero, a
+       tie or a slightly better grey still goes to the accent. Raise it to `margin` for pages
+       with many grey buttons.
+    Everything else is background in `labels`, and its most likely grey in `layout`.
     `noise` is the relative noise of one bin per harmonic (std / mean inside a calibration
     patch); `drift` the per-harmonic level shift from `blanking_lock`."""
     theme = np.unique(np.asarray(theme, np.uint8).reshape(-1, 3), axis=0)
@@ -383,14 +392,29 @@ def region_map(rasters: np.ndarray, cal: PowerCalibration, theme: np.ndarray, no
     np.maximum.at(x1, flat, x + 1)
     colour, conf, regions = np.full(n, bg), np.zeros(n), []
     if len(ai):
+        fill = area / ((y1 - y0) * (x1 - x0))
+        button = ((fill >= 0.7) & (y1 - y0 >= 0.02 * h) & (y1 - y0 <= 0.1 * h)
+                  & (x1 - x0 <= 0.35 * w))
         best = ai[chi[:, ai].argmin(1)]
         gain = chi[:, ni].min(1) - chi[np.arange(n), best]
         keep = ((y1 - y0 >= min_rows) & (x1 - x0 >= min_bins) & (area <= max_area * h * w)
                 & (area >= min_fill * (y1 - y0) * (x1 - x0)) & (spread <= max_spread)
-                & (chi[np.arange(n), best] <= max_misfit) & (gain > margin))
+                & (chi[np.arange(n), best] <= max_misfit)
+                & (gain > np.where(button, box_margin, margin)))
         colour[keep] = best[keep]
-        conf[keep] = 1.0 - np.exp(-gain[keep] / 4)
+        # a button-shaped box starts from box_margin: ties get a low but non-zero confidence
+        conf[keep] = 1.0 - np.exp(-(gain - np.where(button, min(box_margin, 0.0), 0.0))[keep] / 4)
         regions = [Region((int(y0[i]), int(y1[i])), (int(x0[i]), int(x1[i])), int(best[i]),
                           float(conf[i])) for i in np.where(keep)[0]]
     luma = float(theme[bg].astype(np.float64) @ np.array([0.2126, 0.7152, 0.0722]))
-    return RegionMap(theme, bg, luma < 128, colour[lab], conf[lab], regions)
+    grey = ni[chi[:, ni].argmin(1)]
+    labels, confidence = colour[lab], conf[lab]
+    layout = np.where(conf > 0, colour, grey)[lab]
+    for g in regions:  # square off ragged edges: accents are boxes
+        box = np.s_[g.rows[0]:g.rows[1], g.bins[0]:g.bins[1]]
+        i = labels[box] == g.colour
+        if i.mean() >= 0.7:
+            gap = confidence[box] == 0
+            labels[box][gap] = layout[box][gap] = g.colour
+            confidence[box][gap] = g.confidence
+    return RegionMap(theme, bg, luma < 128, labels, confidence, regions, layout)

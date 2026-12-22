@@ -119,6 +119,10 @@ def test_region_map_is_conservative_and_finds_accent_boxes():
     assert np.mean(~is_neutral(p[~acc])) < 0.03  # few greys painted
     assert np.mean(np.all(p[acc] == g[acc], 1)) > 0.5
     assert rm.regions and all(0 < r.confidence <= 1 for r in rm.regions)
+    q = rm.layout_rgb()[uni]
+    assert np.array_equal(q[~is_neutral(p)], p[~is_neutral(p)])  # same accents
+    exact = [np.mean(np.all(v[~acc] == g[~acc], 1)) for v in (p, q)]
+    assert exact[1] > exact[0] + 0.1  # panels and cards come out as their own greys
 
 
 def test_blanking_lock_finds_origin_and_drift_whatever_the_picture():
