@@ -142,6 +142,17 @@ def test_a_weak_copy_beside_a_strong_screen_is_not_a_screen() -> None:
     assert f.confirmed() == [strong, copy]
 
 
+def test_the_frame_around_a_picture_is_not_a_picture() -> None:
+    # strong blanking, nothing of the content: 1. Content: 2
+    room = Room([("800x600@60", 5.0, {14: (2.0, 0.0), 16: (0.5, 1.0)})], high_hz=700e6)
+    finder = Finder(room, {"800x600@60": T["800x600@60"]}, low_hz=550e6, high_hz=650e6)
+    found = finder.sweep()
+    assert len(found) == 1 and finder.survey(found[0])
+    seen = found[0].sightings
+    assert found[0].best.harmonic == 16
+    assert seen[14].detail is None or seen[14].detail < 0.1 * seen[16].detail
+
+
 class Window:
     def __init__(self) -> None:
         self.frames = 0
