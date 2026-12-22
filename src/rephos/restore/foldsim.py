@@ -179,13 +179,14 @@ OUT_UP = 4      # the network outputs this many columns per fold bin
 def make_frame(rng: np.random.Generator, spec: FoldSimSpec | None = None,
                bins: tuple[int, int] = (128, 320), glyphs: bool = False,
                small_text: float = 32.0, screens: ScreenLibrary | None = None,
-               screens_share: float = 0.6) -> Frame:
+               screens_share: float = 0.6, simple: float = 0.35) -> Frame:
     """A whole random desktop -> its clean fold on the bin grid + the target.
 
     Screen width 480-1280 px, 4:3 or 16:9; bins per line drawn from `bins`, so a bin is
     1.5-10 px (RTL-SDR at 800x600 with 4 sub-sample bins: 4 px; HackRF 20 MS/s: ~2 px).
     With `screens`, that share of the frames shows a real screenshot instead of a drawn
-    desktop; those have no character list, only the pixel target."""
+    desktop; those have no character list, only the pixel target. `simple` is the share of
+    the drawn ones that are plain patterns or big text."""
     from rephos.restore.desktop import random_desktop
 
     spec = spec or FoldSimSpec()
@@ -199,9 +200,9 @@ def make_frame(rng: np.random.Generator, spec: FoldSimSpec | None = None,
         rgb = screens.draw(rng, h, w)
         chars, stroke_size = np.zeros((0, 6), np.float32), np.zeros((h, w), np.float32)
     elif glyphs:
-        rgb, chars, stroke_size = random_desktop(rng, h, w, glyphs=True)
+        rgb, chars, stroke_size = random_desktop(rng, h, w, glyphs=True, simple=simple)
     else:
-        rgb = random_desktop(rng, h, w)
+        rgb = random_desktop(rng, h, w, simple=simple)
     grey = rgb.astype(np.float32).mean(axis=2)
     vals, counts = np.unique(grey.astype(np.uint8), return_counts=True)
     bg = float(vals[np.argmax(counts)])               # the screen's dominant grey
