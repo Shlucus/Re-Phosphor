@@ -107,6 +107,9 @@ def test_visible_glyphs_skip_covered_text():
     g, size = d.visible_glyphs()
     assert [READER_CHARS[int(c)] for c in g[:, 0]] == ["A"]
     assert size.max() == 30 and (size > 0).sum() > 20
+    d.text((5, 40), "...", fill=(255, 255, 255), font=_font(font_paths()[0], 12))
+    g, size = d.visible_glyphs()          # text without letters or digits drawn last
+    assert len(g) == 1 and size.max() == 30
 
 
 def test_glyph_crops_read_mirrored_images_back_unmirrored():

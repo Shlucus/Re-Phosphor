@@ -69,6 +69,7 @@ class _Draw:
             self.o, self.e = ImageDraw.Draw(self.owner), ImageDraw.Draw(self.ever)
             self.o.fontmode = self.e.fontmode = "1"
             self.glyphs: list[tuple[float, ...]] = []    # label, x0, y0, x1, y1, size, string
+            self.sizes = [0.0]                           # font size per string id
 
     @property
     def fontmode(self):
@@ -88,11 +89,12 @@ class _Draw:
         self.d.text(xy, s, fill=fill, font=font)
         if not self.track:
             return
-        sid = len(self.glyphs) + 1
+        sid = len(self.sizes)
+        size = float(getattr(font, "size", 10))
+        self.sizes.append(size)
         self.o.text(xy, s, fill=sid, font=font)
         self.e.text(xy, s, fill=sid, font=font)
         x, y0 = float(xy[0]), float(xy[1])
-        size = float(getattr(font, "size", 10))
         for c in s:                    # advances without kerning: boxes are a little loose
             adv, bb = _metrics(font, c)
             if c in READER_CHARS and bb[2] > bb[0] and bb[3] > bb[1]:
@@ -106,7 +108,7 @@ class _Draw:
         own = np.asarray(self.owner, np.int32)
         ever = np.asarray(self.ever, np.int32)
         if not self.glyphs:
-            return np.zeros((0, 6), np.float32), np.zeros(own.shape, np.float32)
+            return np.zeros((0, 6), np.float32), np.asarray(self.sizes, np.float32)[own]
         g = np.asarray(self.glyphs, np.float64)
         h, w = own.shape
         keep = np.zeros(len(g), bool)
@@ -117,9 +119,7 @@ class _Draw:
                 continue
             tot = np.count_nonzero(ever[ya:yb, xa:xb] == sid)
             keep[i] = tot > 0 and np.count_nonzero(own[ya:yb, xa:xb] == sid) >= min_visible * tot
-        size_of = np.zeros(int(g[:, 6].max()) + 1, np.float32)
-        size_of[g[:, 6].astype(np.int64)] = g[:, 5]
-        return g[keep, :6].astype(np.float32), size_of[own]
+        return g[keep, :6].astype(np.float32), np.asarray(self.sizes, np.float32)[own]
 
 
 _METRICS: dict = {}

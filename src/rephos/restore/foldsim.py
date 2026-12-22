@@ -37,6 +37,17 @@ _FONT_DIRS = ("/usr/share/fonts", "/usr/local/share/fonts", str(Path.home() / ".
               "C:/Windows/Fonts")
 
 
+def _draws_latin(path: str) -> bool:
+    """The font loads, renders, and has real Latin glyphs (fonts for other scripts draw the
+    same placeholder box for every letter, and a few Windows fonts fail to render at all)."""
+    try:
+        f = _font(path, 16)
+        a, b = f.getmask("A"), f.getmask("B")
+        return a.size != (0, 0) and (a.size != b.size or bytes(a) != bytes(b))
+    except (OSError, ValueError):
+        return False
+
+
 @lru_cache(maxsize=1)
 def font_paths() -> tuple[str, ...]:
     """Latin TrueType/OpenType fonts on this host (sorted, so a seed picks the same ones)."""
@@ -48,7 +59,8 @@ def font_paths() -> tuple[str, ...]:
         if not p.is_dir():
             continue
         for f in p.rglob("*"):
-            if f.suffix.lower() in (".ttf", ".otf") and not any(s in f.name.lower() for s in skip):
+            if (f.suffix.lower() in (".ttf", ".otf") and not any(s in f.name.lower() for s in skip)
+                    and _draws_latin(str(f))):
                 out.append(str(f))
     if not out:
         raise RuntimeError("no TrueType fonts found; install e.g. fonts-dejavu or fonts-liberation")
