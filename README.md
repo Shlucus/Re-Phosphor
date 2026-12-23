@@ -49,7 +49,8 @@ cat runs/poc_rtlsdr_480p/01_raster/sync_meta.json   # measured refresh rate, car
 ## Live view
 
 ```bash
-rephos live                    # find the screens in reach, pick one, show it and follow it
+rephos live                    # find a screen, show it and follow it
+rephos live --full-search      # list every screen in reach first, then pick one
 rephos scan --pictures found/  # just list them, with a small picture of each
 ```
 
@@ -58,7 +59,8 @@ their pixel clocks for the steady tone every HDMI link leaks, which is much easi
 picture. Screens of the same kind are told apart by the few ppm their clocks differ. The chosen one
 is then shown at the frequency where its picture (not just its tone) stands out most, with as much
 gain as the radio takes. When the antenna moves and the signal fades, frequency and gain are picked
-again for the same screen. With several screens, type a number and Enter to change.
+again for the same screen. The first screen with a picture is shown at once; `--full-search` lists every
+screen first (about half a minute more). Then type a number and Enter to choose or change.
 
 | Radio | `--radio` | Needs |
 |---|---|---|

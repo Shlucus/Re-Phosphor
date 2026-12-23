@@ -280,10 +280,10 @@ class Finder:
     # -- which screens are there -------------------------------------------------------------------
 
     def sweep(self, seconds: float = 0.3, each: int = 4,
-              found: Callable[[Screen], None] | None = None, everything: bool = False
-              ) -> list[Screen]:
+              found: Callable[[Screen], None] | None = None, everything: bool = False,
+              first: bool = False) -> list[Screen]:
         """The screens in reach. The rarer modes are only looked for when no common one is there,
-        or with `everything`."""
+        or with `everything`. first: no further than the first screen."""
         common = {n: t for n, t in self.timings.items() if n in COMMON_MODES or "-rb" not in n}
         rest = {n: t for n, t in self.timings.items() if n not in common}
         told: set[int] = set()
@@ -305,14 +305,17 @@ class Finder:
                     if job is not None:
                         job.result()
                         tell()
+                        if first and self.confirmed():
+                            break
                     if len(x) == 0:
                         return self.confirmed()
                     job = beside.submit(self.look, x, self.radio.freq_hz, gain, hop.targets)
                 if job is not None:
                     job.result()
                     tell()
-            self._again()
-            tell()
+            if not (first and self.confirmed()):
+                self._again()
+                tell()
             if self.confirmed() and not everything:
                 break
         self.screens = self.confirmed()

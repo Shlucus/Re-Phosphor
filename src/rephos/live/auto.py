@@ -147,8 +147,9 @@ def fit(sinks: list, s: Screen) -> None:
 
 def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s: float = 30.0,
              max_seconds: float | None = None, pick: int | None = None, log=None,
-             everything: bool = False) -> Screen | None:
-    """pick: number of the screen in the list, from 1 (default: ask, or take the strongest)."""
+             everything: bool = False, first: bool = False) -> Screen | None:
+    """pick: number of the screen in the list, from 1 (default: ask, or take the first one with a
+    picture). first: show the first screen found at once, without a search for the others."""
     log = log or (lambda m: print(m, flush=True))
     radio, base, keys = finder.radio, base or LiveConfig(), Keys()
 
@@ -162,17 +163,33 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             raise KeyboardInterrupt          # window closed while looking around
 
     finder.log = progress
-    log("looking for screens...")
-    screens = finder.sweep(everything=everything,
+
+    def search(first: bool = False) -> list[Screen]:
+        log("looking for screens...")
+        finder.screens = []
+        out = finder.sweep(everything=everything, first=first,
                            found=lambda s: log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)"))
-    sys.stderr.write("\n")
+        sys.stderr.write("\n")
+        return out
+
+    first = first and not pick and not everything
+    screens = search(first)
+    known = first and len(screens) > 0
+    if known:
+        screens = screens[:1]
+        if finder.survey(screens[0]) and (screens[0].best.detail or 0.0) >= PICTURE:
+            log("\nthere may be more screens: --full-search lists them all first")
+        else:
+            log(f"\nno clear picture on {screens[0].name}, looking for all screens")
+            known, screens = False, search()
     if not screens:
         log("no screen found. Move the antenna closer to the screen's cable, or say what it is "
             "with --mode and where it leaks with --freq.")
         return None
-    at = min(pick, len(screens)) - 1 if pick else choose(screens, keys, log)
-    known = at is None and len(screens) > 1
-    at = with_a_picture(finder, screens, log) if known else at or 0
+    at = 0 if known else min(pick, len(screens)) - 1 if pick else choose(screens, keys, log)
+    if at is None and len(screens) > 1:
+        at, known = with_a_picture(finder, screens, log), True
+    at = at or 0
 
     end = None if max_seconds is None else time.monotonic() + max_seconds
     watch = Watch()

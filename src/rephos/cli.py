@@ -281,7 +281,7 @@ def _live_auto(args) -> int:
             sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
         base = LiveConfig(refresh_s=args.every, crop=not args.no_crop)
         run_auto(finder, sinks, base, max_s=args.max_memory or 30.0, max_seconds=args.seconds,
-                 pick=args.screen, everything=args.all)
+                 pick=args.screen, everything=args.all, first=not args.full_search)
     except KeyboardInterrupt:
         pass
     finally:
@@ -508,7 +508,10 @@ def build_parser() -> argparse.ArgumentParser:
                                      "the best frequency by itself, and follows it")
     with_radio(sp)
     sp.add_argument("--screen", type=int, metavar="N",
-                    help="which screen of the list to show (default: ask, or the strongest)")
+                    help="which screen of the full list to show")
+    sp.add_argument("--full-search", action="store_true",
+                    help="list every screen in reach before showing one (default: show the first one "
+                         "that has a picture)")
     sp.add_argument("--freq", type=float, help="stay on this frequency (Hz), e.g. 320.2e6; needs "
                                                "--mode. With --file: what it was tuned to")
     sp.add_argument("--file", help="replay a .cu8 recording instead of the radio")
