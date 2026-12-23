@@ -16,12 +16,13 @@ Everything is a running update on one raster, so it costs far less than solving 
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 
 import numpy as np
 from scipy.fft import fft2, ifft, ifft2, next_fast_len
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
 
-from rephos.live.still import Piece, StillFolder, compiled
+from rephos.live.still import Piece, StillFolder, compiled, inside
 
 
 class ClearFolder:
@@ -49,6 +50,7 @@ class ClearFolder:
         self.noise = self.usual = 0.0
         self.beats = 0
         self.resets = 0.0
+        self.clearness: float | None = None     # detail() over the last looks, kept by the viewer
 
     @property
     def seconds(self) -> float:
@@ -65,6 +67,18 @@ class ClearFolder:
             return self.start.agreement() if self.start.half else 0.0
         detail = float(np.var(self.shown))
         return detail / (detail + float(np.mean(1 / self.known)) / 12)
+
+    def detail(self, view: Callable[[np.ndarray], np.ndarray]) -> float | None:
+        """Picture against noise after one second, on the scale of scan.measure, from the last few
+        beats. The halves share no noise, so an empty picture gives about 0. view: cuts the active
+        area out of a raster."""
+        if not self.locked or len(self.ring) < self.ring.maxlen:
+            return None
+        beats = [b for b, _ in self.ring]
+        a, b = (inside(view(sum(beats[i::2]))) for i in (0, 1))
+        noise = float((np.abs(a - b) ** 2).mean()) / 4 * len(beats) * self.beat_s
+        # all of the noise is in here, scan.measure keeps to the terms that a picture has
+        return float(np.vdot(a, b).real) / a.size / (noise + 1e-30) * self.n / self.start.k.size
 
     # ---- lock
 

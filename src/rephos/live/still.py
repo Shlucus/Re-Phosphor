@@ -458,3 +458,11 @@ class Notch:
             turn = np.angle((np.conj(level[:-size]) * level[size:]).sum(0))
             self.tones = list(f + 0.5 * turn * self.fs / (2 * np.pi * size * m))
         return x
+
+
+def inside(img: np.ndarray) -> np.ndarray:
+    """What an active view shows that only the picture can. The steady frame around it is far stronger
+    and rings into it: leaves the border out, and stripes that run straight across."""
+    dy, dx = img.shape[0] // 16, max(2, img.shape[1] // 16)
+    img = img[dy:-dy, dx:-dx]
+    return img - img.mean(0) - img.mean(1)[:, None] + img.mean()

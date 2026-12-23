@@ -19,7 +19,7 @@ import numpy as np
 
 from rephos.live.mode import Timing
 from rephos.live.run import LiveConfig, run_clear, sidebar_of
-from rephos.live.scan import BESIDE, CLEAR, SAME_PPM, SURE, Finder, Screen, Sighting, multiples
+from rephos.live.scan import BESIDE, SAME_PPM, SURE, Finder, Screen, Sighting, multiples
 from rephos.live.sidebar import Mark, Request, Tuning
 
 
@@ -168,6 +168,7 @@ class Shown:
         self.finder, self.screen = finder, screen
         self.by_hand: Sighting | None = None     # harmonic and gain set by the user: no picking then
         self.heard: dict[int, Sighting] = {}     # at each multiple, when it was last measured
+        self.old: dict[int, Sighting] = {}       # the same from before the signal changed
         self.silent: set[int] = set()            # listened there, nothing
         self.checked: list[int] = []             # multiples, those checked last at the end
 
@@ -189,12 +190,14 @@ class Shown:
         """Picks the best frequency. moved: what was heard before no longer counts. everything:
         listens at every multiple, also where a good one makes it needless. few: at some of them."""
         s = self.screen
+        if moved:
+            self.old, self.heard = {**self.old, **self.heard}, {}
         clock, before = s.timing.pixel_clock_hz, {} if moved else {**s.sightings, **self.heard}
         ok = self.finder.survey(s, everything, self.a_few() if few else None)
         if s.timing.pixel_clock_hz != clock:     # another mode after all: its multiples differ
-            before, self.silent, self.by_hand = {}, set(), None
+            before, self.old, self.silent, self.by_hand = {}, {}, set(), None
         if ok and everything:
-            before = {}
+            before, self.old = {}, {}
         self.heard = {**before, **s.sightings} if ok else before
         self.silent = set() if moved else self.silent - set(self.heard)
         if ok and everything:
@@ -202,12 +205,18 @@ class Shown:
         return ok
 
     def go(self, harmonic: int, gain_db: float | None = None) -> None:
-        known = self.heard.get(harmonic)
+        known = self.heard.get(harmonic) or self.old.get(harmonic)
         if known is None:
             fs = self.finder.radio.rate_sps
             known = Sighting(harmonic, harmonic * self.screen.pixel_clock_hz + BESIDE * fs, -BESIDE * fs,
                              0.0, gain_db=self.finder.gain)
         self.by_hand = known if gain_db is None else replace(known, gain_db=gain_db)
+
+    def learn(self, detail: float) -> None:
+        """The picture on show tells how clear it is far better than a short listen."""
+        h = self.at.harmonic
+        self.heard[h] = replace(self.heard.get(h) or self.at, detail=detail)
+        self.silent.discard(h)
 
     def multiples(self) -> list[int]:
         return multiples(self.screen.timing, self.finder.low, self.finder.high)
@@ -215,12 +224,12 @@ class Shown:
     def marks(self) -> list[Mark]:
         out = []
         for h in sorted({*self.multiples(), self.at.harmonic}):
-            s, freq = self.heard.get(h), h * self.screen.pixel_clock_hz
+            s, freq = self.heard.get(h) or self.old.get(h), h * self.screen.pixel_clock_hz
             if s is None:
                 out.append(Mark(h, freq, 0.0 if h in self.silent else None))
             else:
-                clear = None if s.detail is None else CLEAR / max(s.detail, 1e-6)
-                out.append(Mark(h, freq, max(0.0, 10 / math.log(10) * s.power), clear))
+                out.append(Mark(h, freq, max(0.0, 10 / math.log(10) * s.power), s.detail,
+                                h not in self.heard))
         return out
 
 
@@ -399,10 +408,15 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         finder.last = None
         tell()
         why: list[Request | str | bool] = []
+        learnt: list[float | None] = [None]
 
-        def stop(folder, why=why, watch=watch, by_hand=shown.by_hand is not None) -> bool:
+        def stop(folder, why=why, learnt=learnt, watch=watch, by_hand=shown.by_hand is not None) -> bool:
             asked = wish()
             folder.max_n = max_s / folder.beat_s
+            if folder.clearness not in (None, learnt[0]):
+                learnt[0] = folder.clearness
+                shown.learn(folder.clearness)
+                tell()
             reason = asked or ("" if by_hand else watch.again(folder))
             if reason:
                 why[:] = [reason, folder.locked]
@@ -428,6 +442,7 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
     sidebar, clock = sidebar_of(sinks), cfg.pixel_clock_hz
     timing = Timing(cfg.width, cfg.height, cfg.h_total, cfg.v_total, clock / cfg.h_total / cfg.v_total)
     low, high = min(100e6, freq_hz), max(1000e6, freq_hz)
+    clear: dict[int, float] = {}         # detail of the picture at each multiple shown so far
     end = None if max_seconds is None else time.monotonic() + max_seconds
     while True:
         harmonic = max(1, round(freq_hz / clock))
@@ -435,14 +450,18 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
         def tell(harmonic=harmonic, freq_hz=freq_hz, gain_db=gain_db) -> None:
             if sidebar is not None:
                 every = sorted({*multiples(timing, low, high), harmonic})
-                sidebar.tuned(Tuning(freq_hz, harmonic, gain_db, [Mark(h, h * clock) for h in every],
+                marks = [Mark(h, h * clock, detail=clear.get(h)) for h in every]
+                sidebar.tuned(Tuning(freq_hz, harmonic, gain_db, marks,
                                      low, high, longest_s=max_s,
                                      screens=[f"{cfg.width}x{cfg.height}@{timing.refresh_hz:.0f}"]))
 
         asked: list[Request] = []
 
-        def stop(folder, asked=asked, tell=tell) -> bool:
+        def stop(folder, asked=asked, tell=tell, harmonic=harmonic) -> bool:
             nonlocal max_s
+            if folder.clearness not in (None, clear.get(harmonic)):
+                clear[harmonic] = folder.clearness
+                tell()
             wish = sidebar.take() if sidebar is not None else None
             if wish and wish.what == "average":
                 max_s = wish.value

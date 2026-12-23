@@ -29,7 +29,14 @@ from scipy.ndimage import convolve1d
 
 from rephos.live.folder import active_view, cu8_to_complex
 from rephos.live.mode import COMMON_MODES, Timing, known_timings
-from rephos.live.still import CarrierFinder, Notch, StillFolder, find_steady_blanking, hann
+from rephos.live.still import (
+    CarrierFinder,
+    Notch,
+    StillFolder,
+    find_steady_blanking,
+    hann,
+    inside,
+)
 
 COPIES = 4              # line-rate copies looked at on either side of the tone
 SURE = 8.0              # tone scores: chance and other devices nearly always stay below this
@@ -675,11 +682,7 @@ def measure(x: np.ndarray, fs: float, s: Sighting, screen: Screen,
         full[folder.k % folder.n] = h
         img = active_view(ifft(full).reshape(folder.vt, folder.nc), size.width, size.height,
                           t.h_total, t.v_total, origin=where)
-        # the steady frame around the picture is far stronger than the picture and rings into it:
-        # leave the border out, and stripes that run straight across
-        dy, dx = img.shape[0] // 16, max(2, img.shape[1] // 16)
-        img = img[dy:-dy, dx:-dx]
-        halves.append(img - img.mean(0) - img.mean(1)[:, None] + img.mean())
+        halves.append(inside(img))
     a, b = halves
     noise = float((np.abs(a - b) ** 2).mean()) / 4 * folder.used * folder.PIECE_S
     return float(np.vdot(a, b).real / a.size / (noise + 1e-30)), name

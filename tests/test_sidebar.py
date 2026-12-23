@@ -9,9 +9,10 @@ import numpy as np
 import pytest
 from test_scan import FS, Room, T
 
-from rephos.live.auto import Watch, run_auto, run_fixed
-from rephos.live.run import LiveConfig
-from rephos.live.scan import Finder
+from rephos.live.auto import Shown, Watch, run_auto, run_fixed
+from rephos.live.folder import cu8_to_complex
+from rephos.live.run import LiveConfig, run_clear
+from rephos.live.scan import Finder, Screen, Sighting, measure
 from rephos.live.sidebar import (
     BINS,
     PIECES,
@@ -19,7 +20,9 @@ from rephos.live.sidebar import (
     Request,
     Status,
     Tuning,
+    about,
     beside,
+    length,
     spectrum,
     step_average,
 )
@@ -83,6 +86,73 @@ def test_steps_stay_inside_what_there_is() -> None:
     marks = [Mark(h, h * 40e6) for h in (3, 9, 11)]
     assert (beside(marks, 9, True).harmonic, beside(marks, 9, False).harmonic) == (11, 3)
     assert beside(marks, 11, True) is None
+
+
+def test_a_bar_is_as_long_as_its_picture_is_clear() -> None:
+    assert length(None) == length(0.0) == length(0.05) == length(-1.0) == 0.0
+    assert 0 < length(0.1) < length(1.0) < length(10.0) == length(100.0) == 1.0
+    assert abs((length(2.0) - length(1.0)) - (length(0.4) - length(0.2))) < 1e-9
+    assert "no picture" in about(Mark(4, 160e6, 40.0, 0.01))
+    assert "clear in 8 s" in about(Mark(4, 160e6, 10.0, 0.1))
+    assert "before" in about(Mark(4, 160e6, 10.0, 0.1, old=True))
+    assert "not measured" in about(Mark(4, 160e6)) and "nothing" in about(Mark(4, 160e6, 0.0))
+
+
+def test_bars_from_before_a_move_look_old_until_measured_again() -> None:
+    def sighting(h: int, detail: float) -> Sighting:
+        return Sighting(h, h * 40e6, 0.0, 20.0, 2.0, detail=detail)
+
+    screen = Screen("800x600@60", T["800x600@60"], 0.0, {h: sighting(h, 1.0) for h in (3, 4, 6)})
+
+    def survey(s: Screen, everything: bool = False, only=None) -> bool:
+        s.sightings = {h: sighting(h, 0.5) for h in heard}
+        return bool(heard)
+
+    shown = Shown(SimpleNamespace(survey=survey, low=100e6, high=290e6), screen)
+    old = lambda: {m.harmonic for m in shown.marks() if m.old}               # noqa: E731
+    heard = [3, 4, 6]
+    assert shown.survey() and not old()
+    heard = [4]
+    assert shown.survey(moved=True, few=True) and old() == {3, 6}
+    shown.learn(2.0)                         # the picture on show knows better
+    assert [m.detail for m in shown.marks() if m.harmonic in (4, 6)] == [2.0, 0.5]
+    heard = [3, 4]
+    assert shown.survey(everything=True) and not old()
+    assert {m.harmonic: m.signal for m in shown.marks()}[6] == 0.0
+
+
+def test_the_picture_on_show_tells_how_clear_it_is() -> None:
+    """On the same scale as the short listen, and next to nothing for an empty page."""
+    t = T["800x600@60"]
+    for contrast, low, high in ((0.3, 0.6, 1.7), (0.0, -0.1, 0.1)):
+        room = Room([("800x600@60", 0.0, {4: (0.2, contrast)})])
+        room.tune(160.2e6, 0.0)
+        folder = run_clear(LiveConfig(pixel_clock_hz=t.pixel_clock_hz), room,
+                           [Window(Strip([], pictures=10**6))], 160.2e6, max_seconds=8.0,
+                           log=lambda m: None)
+        s = Sighting(4, 160.2e6, -0.2e6, 20.0)
+        x = cu8_to_complex(room.read(0.5))
+        short = measure(x, FS, s, Screen("800x600@60", t, 0.0))[0]
+        if contrast:
+            assert low < folder.clearness / short < high, (folder.clearness, short)
+        else:
+            assert low < folder.clearness < high
+
+
+def test_loss_is_what_this_picture_misses_now() -> None:
+    """Not what went by while the program was busy with something else."""
+    class Slow(Room):
+        def chunks(self, nbytes: int):
+            for i, b in enumerate(super().chunks(nbytes)):
+                self.last_gap_bytes = 0 if 0 < i < 40 else nbytes
+                yield b
+
+    strip, room = Strip([], pictures=10**6), Slow([("800x600@60", 0.0, ROOM)])
+    room.tune(160.2e6, 0.0)
+    run_clear(LiveConfig(pixel_clock_hz=T["800x600@60"].pixel_clock_hz), room, [Window(strip)], 160.2e6,
+              max_seconds=20.0, log=lambda m: None)
+    lost = [s.lost for s in strip.seen]
+    assert lost[0] == lost[2] == 0.0 and 0.2 < lost[-1] < 0.5
 
 
 def test_the_radio_follows_the_sidebar() -> None:
@@ -227,7 +297,8 @@ def window():
 
 
 def tuning(**kw) -> Tuning:
-    marks = [Mark(3, 120e6, 30.0, 0.5), Mark(4, 160e6, 0.0), Mark(6, 240e6)]
+    marks = [Mark(3, 120e6, 30.0, 0.5), Mark(4, 160e6, 0.0), Mark(6, 240e6),
+             Mark(7, 280e6, 40.0, 0.01), Mark(8, 320e6, 20.0, 2.0, old=True)]
     return Tuning(**{"freq_hz": 120.2e6, "harmonic": 3, "gain_db": 40.0, "marks": marks,
                      "automatic": True, "screens": ["a", "b"], **kw})
 
@@ -267,7 +338,7 @@ def test_window_shows_and_saves(window, tmp_path, monkeypatch) -> None:
     assert window.save() == "no picture yet"
     window.sidebar.tuned(tuning())
     x = np.random.default_rng(0).standard_normal((PIECES * BINS, 2)).astype(np.float32)
-    window.sidebar.status(Status(True, 0.9, 3.0, 0.0, FS, -0.2e6, x.view(np.complex64).ravel()))
+    window.sidebar.status(Status(True, 0.9, 3.0, 0.1, FS, -0.2e6, x.view(np.complex64).ravel()))
     assert window.show(np.zeros((600, 50), np.uint8))
     assert window.save().startswith("saved") and len(list(tmp_path.glob("rephos_*.png"))) == 1
     window.sidebar.toggle()

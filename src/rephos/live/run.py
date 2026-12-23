@@ -27,6 +27,8 @@ from rephos.live.folder import (
 from rephos.live.sidebar import BINS, PIECES, Status
 from rephos.live.still import BlankingFinder, CarrierFinder, Notch
 
+DETAIL_S = 1.5                  # between two looks at how clear the picture is
+
 
 @dataclass
 class LiveConfig:
@@ -268,6 +270,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     crop, crop_locked = None, False
     signal_t = due = due_crop = sum(map(len, heard)) / cfg.rate_sps
     busy, frames, wall = 0.0, 0, time.monotonic()
+    lost, due_detail = 0.0, 0.0
 
     def ridden():
         """Everything up to the picture: read, decode, take out other devices, follow the tone."""
@@ -279,12 +282,15 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             x = cu8_to_complex(b)
             if sidebar is not None:
                 newest = x[:PIECES * BINS].copy()
-            yield folder.ride(notch.clean(x)), (len(b) + gap) / (2 * cfg.rate_sps)
+            yield (folder.ride(notch.clean(x)), (len(b) + gap) / (2 * cfg.rate_sps),
+                   gap / (2 * cfg.rate_sps))
 
-    for pieces, took in _ahead(ridden(), lambda: folder.locked):
+    for pieces, took, gone in _ahead(ridden(), lambda: folder.locked):
         t0 = time.monotonic()
         folder.take(pieces)
         signal_t += took
+        # as a share of the last ten seconds. What was missed before the first piece is no loss
+        lost += (gone / took - lost) * min(1.0, took / 10) if frames else 0.0
         alive = all([not hasattr(s, "poll") or s.poll() for s in sinks])
         img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
         if img is not None:
@@ -299,8 +305,15 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                                   origin=crop.origin)
             g = to_gray8(np.abs(img))
             if sidebar is not None:
-                sidebar.status(Status(folder.locked, folder.quality, folder.seconds,
-                                      getattr(source, "dropped_s", 0.0), cfg.rate_sps, tone, newest))
+                sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost,
+                                      cfg.rate_sps, tone, newest))
+                if crop_locked and signal_t >= due_detail:
+                    due_detail = signal_t + DETAIL_S
+                    seen = folder.detail(lambda r, at=crop.origin: active_view(
+                        r, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at))
+                    if seen is not None:
+                        now = seen if folder.clearness is None else folder.clearness
+                        folder.clearness = now + 0.3 * (seen - now)
             alive = all([s.show(g) for s in sinks]) and alive
             frames += 1
             due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)

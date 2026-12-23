@@ -2,8 +2,10 @@
 
 The graph has two parts. The upper one is live: the few MHz the radio hears right now, with the tone
 the picture is locked on. The lower one is the whole range from bottom to top, with a bar at every
-multiple of the screen's pixel clock, as long as its signal was strong when it was last measured. A
-radio hears one of them at a time, so the others are not live. Click one to go there.
+multiple of the screen's pixel clock, as long as its picture is clear, in an outline as long as its
+signal is strong: a strong signal can carry no picture at all. A radio hears one of them at a time, so
+the others are as they were when last measured, and dark once the signal has changed since. Click one
+to go there.
 
 The strip only shows what it is told and collects what the user asks for: take() hands that over, and
 whoever runs the radio acts on it. Everything is drawn once and then moved, a few times a second, so
@@ -17,11 +19,13 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.fft import fft
 
+from rephos.live.scan import CLEAR as CLEAR_AT
+
 BINS = 1024                     # of the live graph
 PIECES = 16                     # averaged for one look
 AVERAGES_S = (1, 2, 3, 5, 10, 20, 30, 60, 120)
 GAIN_STEP_DB = 4.0
-CLEAR_S = 10.0                  # a picture that takes longer than this counts as weak
+LEAST, MOST = 0.05, 10.0        # detail of the shortest and the longest bar
 
 BACK, FIELD, LINE = "#101214", "#1a1d20", "#33383d"
 TEXT, FAINT, OFF = "#e6e8ea", "#8f979e", "#50565c"
@@ -35,7 +39,8 @@ class Mark:
     harmonic: int
     freq_hz: float
     signal: float | None = None     # of its tone over the noise in dB; None: not measured
-    clear_s: float | None = None    # averaging until its picture is clear; None: not measured
+    detail: float | None = None     # picture against noise after one second; None: not measured
+    old: bool = False               # measured before the signal changed
 
 
 @dataclass(frozen=True)
@@ -63,7 +68,7 @@ class Status:
     locked: bool
     quality: float                  # 0..1
     seconds: float
-    dropped_s: float
+    lost: float                     # share of the last seconds the computer was too slow for
     rate_sps: float
     tone_hz: float                  # from the tuned frequency
     samples: np.ndarray = field(repr=False)     # the newest few, for the live graph
@@ -99,15 +104,22 @@ def beside(marks: Sequence[Mark], harmonic: int, up: bool) -> Mark | None:
     return min(side, key=lambda m: abs(m.harmonic - harmonic), default=None)
 
 
+def length(detail: float | None) -> float:
+    """Of the bar, 0..1: twice the detail is always the same step, as the eye takes it."""
+    if detail is None or detail <= LEAST:
+        return 0.0
+    return min(1.0, float(np.log(detail / LEAST) / np.log(MOST / LEAST)))
+
+
 def about(m: Mark) -> str:
     text = f"{m.freq_hz / 1e6:.1f} MHz  \u00d7{m.harmonic}\n"
-    if not m.signal:
+    if m.detail is None and not m.signal:
         return text + ("not measured yet" if m.signal is None else "nothing heard here")
-    text += f"signal {m.signal:.0f} dB"
-    if m.clear_s is None:
-        return text
-    return text + (f", clear in {max(1, m.clear_s):.0f} s" if m.clear_s <= CLEAR_S
-                   else ", weak picture")
+    parts = ["before"] if m.old else [f"signal {m.signal:.0f} dB"] if m.signal else []
+    if m.detail is not None:
+        parts.append(f"clear in {max(1, CLEAR_AT / m.detail):.0f} s" if length(m.detail) else
+                     "no picture")
+    return text + ", ".join(parts)
 
 
 class Sidebar:
@@ -293,7 +305,7 @@ class Sidebar:
         if not self.visible:
             return
         self.say(f"{'locked' if s.locked else 'searching'}, {100 * s.quality:.0f}% sure\n"
-                 f"averaging {s.seconds:.1f} s, lost {s.dropped_s:.1f} s")
+                 f"averaging {s.seconds:.1f} s, lost {100 * s.lost:.0f}%")
         new = spectrum(s.samples)
         self.level = new if self.level is None else self.level + 0.3 * (new - self.level)
         h = self.live.winfo_height()
@@ -335,12 +347,17 @@ class Sidebar:
         room = self.w - left - 2 * self.unit
         for m in t.marks:
             y, here = self._y(m.freq_hz), m.harmonic == t.harmonic
-            end = left + (max(3.0, room * m.signal / most) if m.signal else 3)
-            clear = m.clear_s is not None and m.clear_s <= CLEAR_S
-            colour = LOCKED if here else CLEAR if clear else DIM if m.signal else OFF
             if here:
                 c.create_rectangle(left + 1, y - 4, self.w, y + 4, fill=LINE, width=0)
-            c.create_line(left + 1, y, end, y, fill=colour, width=5 if here else 3)
+            if m.signal:
+                c.create_rectangle(left + 1, y - 2, left + max(4.0, room * m.signal / most), y + 2,
+                                   outline=LOCKED if here else OFF)
+            elif m.signal is None and m.detail is None or here:
+                c.create_rectangle(left + 2, y - 1, left + 4, y + 1, width=0,
+                                   fill=LOCKED if here else OFF)
+            if length(m.detail):
+                c.create_line(left + 1, y, left + 1 + max(3.0, room * length(m.detail)), y, width=5,
+                              fill=DIM if m.old else LOCKED if here else CLEAR)
         if self.pointed in t.marks:
             y = self._y(self.pointed.freq_hz)
             c.create_rectangle(left, y - 4, self.w - 1, y + 4, outline=TEXT)
@@ -350,8 +367,8 @@ class Sidebar:
         """The line under the graph: the bar the mouse is on, or else what the colours mean."""
         t = self.now
         self.hint.configure(text=about(self.pointed) if self.pointed else
-                            "" if t is None or not any(m.signal for m in t.marks) else
-                            "light: clear picture\ndark: weak or not checked")
+                            "" if t is None or not any(m.signal or m.detail for m in t.marks) else
+                            "bar: how clear the picture is\noutline: how strong the signal")
 
     def _nearest(self, y: float) -> Mark | None:
         if self.now is None:
