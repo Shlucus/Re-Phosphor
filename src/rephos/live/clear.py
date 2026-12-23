@@ -224,11 +224,13 @@ class ClearFolder:
                 todo = [by / n, (by - speed * (n - 1) / 2) / ((n + 1) / 2)]
             if sure < 7:
                 break
+        if best < 7:
+            return self._rest(b)
         # a first guess of the speed may be well off, but not the direction
-        off = np.abs(np.array(shift) - self.speed * n * (1 + self.lost)) if best else 0
+        off = np.abs(np.array(shift) - self.speed * n * (1 + self.lost))
         astray = self.layer is not None and np.any(off > (12, 3)) and not (
             self.followed < 3 and self.speed @ np.array(shift) > 0)
-        if best < 7 or astray:
+        if astray:
             return self._rest(b)
         if self.layer is None:
             self.layer = self.sum, self.known

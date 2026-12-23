@@ -164,6 +164,21 @@ def test_scrolling_text_stays_sharp():
     assert moving > 0.85 * still
 
 
+def test_what_moved_can_vanish_without_a_match(monkeypatch):
+    page = (np.random.default_rng(5).random((50, 20)) < 0.4).repeat(30, 0).repeat(40, 1).astype(float)
+    find, lost = clear.ClearFolder._shift, []
+
+    def shift(self, *a):
+        if self.layer is not None and self.followed > 2:
+            lost.append(self.beats)
+            return (0, 0), 0.0
+        return find(self, *a)
+
+    monkeypatch.setattr(clear.ClearFolder, "_shift", shift)
+    folder, _ = run(leak(5, 0, shows=lambda t: page[int(max(0.0, t - 3.0) * 180):][:HGT]))
+    assert lost and folder.beats > lost[0] + 5
+
+
 def test_a_run_can_be_ended_from_outside():
     x = leak(5, -5)
     source, keep = Source(x), Keep()
