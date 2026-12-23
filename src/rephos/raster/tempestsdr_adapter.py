@@ -5,7 +5,7 @@ without the radio). Three methods:
 
 * builtin       - naive numpy rasterizer driven purely by the pinned timing in config. No sync
                   tracking, so it only works when timing is exact (synthetic sample, short
-                  captures). It exists so Phase A runs with zero external deps. It is NOT a
+                  captures). It exists so tests need no other program. It is NOT a
                   replacement for gr-tempest's frame sync.
 * gr_tempest    - offline port of deep-tempest's gr-tempest chain (raster/gr_tempest.py): measured
                   frame period, carrier-drift de-rotation, band-limited resampling, blanking lock.
@@ -183,7 +183,7 @@ def _gr_tempest(ctx: StageContext, fs: float):
     r = ctx.cfg.raster
     if not r.gr_tempest_cmd:
         raise NotImplementedError(
-            "raster.method=gr_tempest is not wired in Phase A: install deep-tempest's gr-tempest "
+            "raster.gr_tempest_cmd is not set: install deep-tempest's gr-tempest "
             "fork and set raster.gr_tempest_cmd (argv with {iq} and {out} placeholders), or use "
             "method=builtin / import_frames."
         )

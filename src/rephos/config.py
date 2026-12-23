@@ -151,7 +151,7 @@ class RestoreConfig(_Strict):
     tile_overlap: int = Field(32, ge=0)
 
 
-# ---- Reserved sections (Phase D+). Parsed + validated now so configs do not churn later. ----
+# ---- Reserved: stages not built yet. Parsed + validated now so configs do not churn later. ----
 
 
 class ClassifyConfig(_Strict):

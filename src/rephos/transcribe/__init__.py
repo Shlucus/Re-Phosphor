@@ -1,6 +1,6 @@
-"""RESERVED post-G1 hook: signal/frame -> text with per-character confidence.
+"""Reserved: signal/frame -> text with per-character confidence.
 
-NOT built for the PoC. Only the output contract is defined here so REPORT can accept it later
+Not built yet. Only the output contract is defined here so REPORT can accept it later
 without a refactor. Guardrail bound to the interface: every re-rendered character carries its
 confidence to the pixels, and any composite is watermarked as reconstructed.
 """

@@ -1,6 +1,6 @@
 """Frame alignment: ECC (preferred, ITAT 2026) or FFT phase correlation.
 
-Translation-only for the PoC (residual clock drift + sync jitter). Shifts are estimated on the
+Translation only (residual clock drift + sync jitter). Shifts are estimated on the
 MAGNITUDE frame; this is not phase-coherent, which is why complex frames are never averaged.
 
 Convention: shift (dx, dy) means `mov(x + dx, y + dy) ~= ref(x, y)`; `apply_shift` undoes it.

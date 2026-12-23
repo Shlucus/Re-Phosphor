@@ -1,6 +1,6 @@
 """Deterministic synthetic IQ generator for the tiny bundled sample + tests.
 
-This is a TEST FIXTURE, not the Phase B forward model (`restore/degrade.py` + deep-tempest's
+This is a TEST FIXTURE, not the HDMI forward model (`restore/degrade.py` + deep-tempest's
 simulator, with domain randomization). It only models: pixel stream with blanking -> box-filter
 to the SDR sample rate (the anisotropic horizontal smear) -> random carrier phase/offset ->
 complex AWGN. Enough to exercise raster/stack contracts end to end with no radio.
@@ -53,7 +53,7 @@ def synth_iq(
     start_offset: int = 0,
 ) -> SynthResult:
     """blank_level: emission during blanking. Real HDMI control periods are high-transition TMDS
-    words, so blanking reads as a distinct (often brighter) band; 0 keeps the Phase A fixture.
+    words, so blanking reads as a distinct (often brighter) band; 0 makes it silent.
     start_offset: drop this many samples so the capture does not start on a frame boundary."""
     rng = np.random.default_rng(seed)
     w, h = target.resolution

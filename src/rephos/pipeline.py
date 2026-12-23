@@ -67,11 +67,11 @@ class Stage(Protocol):
 
 
 _PLANNED = {
-    "transcribe": "post-G1 (reserved hook; never in the PoC)",
-    "classify": "Phase D",
-    "colorize": "Phase D",
-    "upscale": "Phase D",
-    "report": "Phase D",
+    "transcribe": "reserved, not built yet",
+    "classify": "not built yet",
+    "colorize": "not built yet",
+    "upscale": "not built yet",
+    "report": "not built yet",
 }
 
 

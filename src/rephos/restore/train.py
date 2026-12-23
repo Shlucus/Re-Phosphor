@@ -1,4 +1,4 @@
-"""Fine-tune DRUNet on simulated captures, with or without the colour-map input (gate G1c A/B).
+"""Fine-tune DRUNet on simulated captures, with or without the colour-map input.
 
 Both arms start from the same weights, see the same samples in the same order and train for the
 same steps; the only difference is the third input channel (zeros for the no-map arm). The
@@ -134,7 +134,7 @@ def train(spec: TrainSpec, sim: HintSimSpec, out: Path, log=print) -> Path:
     return path
 
 
-# ------------------------------------------------------------------ evaluation (G1c)
+# ------------------------------------------------------------------ evaluation
 def levenshtein(a: str, b: str) -> int:
     prev = list(range(len(b) + 1))
     for i, ca in enumerate(a, 1):

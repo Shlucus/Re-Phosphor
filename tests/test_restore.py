@@ -1,4 +1,4 @@
-"""Restore stage: DRUNet inference on the stack output (minimal G1 path). Needs torch."""
+"""Restore stage: DRUNet inference on the stack output. Needs torch."""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ def test_clear_errors(tmp_path, make_cfg):
 
 
 def test_deep_tempest_png_through_restore(tmp_path, make_cfg):
-    """No-radio G1 path: a deep-tempest RG capture PNG -> 1-frame stack -> DRUNet."""
+    """Without a radio: a deep-tempest RG capture PNG -> 1-frame stack -> DRUNet."""
     from PIL import Image
 
     d = tmp_path / "dt"

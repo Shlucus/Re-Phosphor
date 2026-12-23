@@ -11,7 +11,7 @@ STAGES: tuple[str, ...] = (
     "raster",
     "stack",
     "restore",
-    "transcribe",  # RESERVED post-G1 hook; never runs in the PoC
+    "transcribe",  # reserved: only its output format is defined
     "classify",
     "colorize",
     "upscale",

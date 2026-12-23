@@ -1,1 +1,1 @@
-"""Screenshot collection + synthetic training pairs. PHASE B (screenshots.py, synth.py)."""
+"""Screenshot collection + synthetic training pairs. Not built yet."""

@@ -1,8 +1,7 @@
 """SoapyBackend: one backend, many radios (RTL-SDR, HackRF, USRP, ...) via SoapySDR.
 
-PHASE C. Written against the SoapySDR Python API but NOT yet exercised on hardware; treat as
-untested until the Phase A physical reality check. Install: `python3-soapysdr` + modules (Linux)
-or PothosSDR on PATH (Windows) or conda-forge `soapysdr`.
+Written against the SoapySDR Python API, not tested on hardware yet.
+Install: `python3-soapysdr` + modules (Linux) or PothosSDR on PATH (Windows) or conda-forge `soapysdr`.
 """
 
 from __future__ import annotations

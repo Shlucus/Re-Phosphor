@@ -1,4 +1,4 @@
-# No-radio vertical slice (Phase A exit): rephos make-sample && rephos run -c configs/file_replay.yaml
+# Whole pipeline without a radio: rephos make-sample && rephos run -c configs/file_replay.yaml
 # Tiny synthetic 64x48 raster so CI runs in seconds. Keep in sync with
 # rephos.capture.synthetic.TINY_* constants.
 run:

@@ -1,4 +1,4 @@
-"""Full no-radio pipeline on the tiny synthetic capture (Phase A exit) + stack behaviour."""
+"""Full no-radio pipeline on the tiny synthetic capture + stack behaviour."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def corr(a, b):
 
 
 def test_end_to_end_stack_beats_single_frame(make_cfg, tiny_sample):
-    """G2 groundwork: stacked frame is measurably cleaner than one frame."""
+    """The stacked frame is measurably cleaner than one frame."""
     p = Pipeline(make_cfg(), log=quiet)
     p.run()
     gt = np.load(tiny_sample.with_suffix(".gt.npy"))[0]

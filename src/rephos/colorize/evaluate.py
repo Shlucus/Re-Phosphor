@@ -143,7 +143,7 @@ def capture_stacks(img: np.ndarray, spec: ColourSimSpec, lanes: LaneModel, seed:
         ref = blanking_reference(st, w, h)
         stacks.append(st[:h, :w] / ref)
         infos.append(info | {"blanking_ref": ref})
-        if i == 0:  # magnitude path (CM0): mean |frame|, scaled by the blanking magnitude
+        if i == 0:  # magnitude path (baseline): mean |frame|, scaled by the blanking magnitude
             mag = np.mean([np.abs(as_complex(f)) for f in frames], 0)
             mag = mag[:h, :w] / float(np.mean(np.abs(st[h + 2 : -2])) or 1.0)
     return stacks, mag, infos
@@ -226,7 +226,7 @@ def montage(res: dict, path) -> None:
     tinted = grey3 * (1 - soft) + (0.35 * grey3 + 0.65 * guess) * soft
     panels = [("true screen", screen / 255.0),
               ("radio, greyscale stack (what restore sees)", grey3),
-              ("brightness lookup, 1 harmonic (CM0)", up(res["_lut_rgb"] / 255.0)),
+              ("brightness lookup, 1 harmonic", up(res["_lut_rgb"] / 255.0)),
               ("colour map, 2 harmonics (vibrance)", heat / 255.0),
               ("2-harmonic colour guess per tile", guess),
               ("greyscale + map tint", tinted)]

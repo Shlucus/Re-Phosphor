@@ -1,5 +1,5 @@
-"""Stage 7: raw | restored | rendered report panel with hashes + legal footer. PHASE D.
+"""Stage 7, not built yet: raw | restored | rendered report panel with hashes + legal footer.
 
-Reserved input (post-G1): optional semantic.json from `transcribe` for crisp re-render. The
+Reserved input: optional semantic.json from `transcribe` for crisp re-render. The
 re-render path must honour rephos.transcribe.RECONSTRUCTED_WATERMARK and per-char confidence.
 """

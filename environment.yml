@@ -1,7 +1,6 @@
 # Conda env + editable pyproject install.
 #   conda env create -f environment.yml && conda activate rephosphor
-# Versions are lower bounds for Phase A. Pin exact versions (conda env export) once the
-# Phase B torch/CUDA stack is chosen.
+# Versions are lower bounds. PyTorch is left out: install the build that fits your GPU.
 name: rephosphor
 channels:
   - conda-forge
@@ -13,7 +12,7 @@ dependencies:
   - pyyaml>=6.0
   - pillow>=10.0
   - pytest>=7.4
-  - soapysdr             # HAL for RTL-SDR / HackRF / USRP (Phase C); radio modules below
+  - soapysdr             # HAL for RTL-SDR / HackRF / USRP; radio modules below
   - soapysdr-module-rtlsdr
   - soapysdr-module-hackrf
   - pip
