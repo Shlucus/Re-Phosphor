@@ -167,6 +167,9 @@ def test_a_strong_signal_without_a_picture_is_not_promised() -> None:
 
     assert "picture clear in about 1 s" in text(50.0)
     assert "picture maybe clear" in text(0.07)
+    some = Screen("800x600@60", T["800x600@60"], 0.0, {h: Sighting(h, h * 40e6, 0.0, 14.0, detail=d)
+                                                       for h, d in {17: 0.03, 19: -0.07}.items()})
+    assert "copy-protected" in auto.describe(some)          # no more than chance
     assert "copy-protected" in text(0.0) and "too weak here" in text(0.0, 7.0)
 
 

@@ -76,8 +76,11 @@ class Screen:
 
     @property
     def seconds_to_clear(self) -> float:
-        d = self.best.detail
-        return CLEAR / d if d and d > 0 else math.inf
+        """Infinite where the detail is no more than chance: with no picture it falls on either side
+        of zero, so the lowest one shows how far chance goes."""
+        d = self.best.detail or 0.0
+        chance = -min((s.detail for s in self.sightings.values() if s.detail is not None), default=0.0)
+        return CLEAR / d if d > max(0.0, 2 * chance) else math.inf
 
 
 class Tone(NamedTuple):
