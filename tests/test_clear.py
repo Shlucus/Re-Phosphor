@@ -256,7 +256,7 @@ def test_blanking_is_not_lost_on_a_plain_page():
 def test_following_ends_when_nothing_matches_at_all(monkeypatch):
     folder, _ = run(leak(3, 0))
     folder.layer, folder.speed = (folder.sum, folder.known), np.array([5.0, 0.0])
-    folder.held = [folder.mean] * folder.BEAT
+    folder.held, folder.followed = [folder.mean] * folder.BEAT, 5
     monkeypatch.setattr(folder, "_shift", lambda *a: ((0, 0), 0.0))
     for _ in range(3):
         assert folder._carry(folder.mean, 1.0) is folder.mean
