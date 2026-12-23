@@ -316,6 +316,17 @@ def test_a_faint_picture_gets_a_longer_look() -> None:
     assert screen.sightings[3].power > screen.best.power
 
 
+@pytest.mark.parametrize("through", [(7, 13, 17), (3, 6, 7)])
+def test_a_screen_far_away_that_few_multiples_reach(through) -> None:
+    """One clear tone is followed up at once; without one, the whole range is looked at."""
+    name = "800x600@60"
+    for only in (SOME, {name: T[name]}):
+        room = Room([(name, -11.0, {h: (0.1, 0.5) for h in through})], high_hz=1000e6)
+        first = Finder(room, only).another()
+        assert first is not None and first.name == name and set(first.sightings) <= set(through)
+        assert len(room.tuned) < 60
+
+
 def test_a_search_goes_on_where_it_stopped() -> None:
     room = Room([("1280x720@60", 5.0, {2: (0.3, 1.0), 3: (0.3, 1.0)}),
                  ("800x600@60", -12.0, {3: (0.2, 1.0), 4: (0.2, 1.0)})])

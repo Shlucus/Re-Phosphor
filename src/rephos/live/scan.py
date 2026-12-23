@@ -46,6 +46,7 @@ EDGE = 0.46             # part of the sample rate, either side, that radios pass
 GHOST = 4.6             # nepers of power (20 dB): so much weaker right beside a tone is its own skirt
 PLENTY = 4.0            # detail that makes a better frequency not worth looking for
 BESIDE = 0.08           # radios are noisy at their exact centre: tune this far next to a tone
+MIDDLE_HZ = 420e6       # a leak is most likely to carry far around here
 CLEAR = 0.8             # detail x seconds of averaging at which big text reads well
 TONE_S = 0.3            # a tone and its copies stand out in this much signal
 LOOK_S = 0.5            # and the detail of the picture is known to about 0.05 in this much
@@ -76,6 +77,7 @@ class Screen:
     sightings: dict[int, Sighting] = field(default_factory=dict)
     others: list[str] = field(default_factory=list)     # modes with the same totals
     twice: bool = False             # still there on a second listen
+    chased: bool = False            # looked for at other multiples after one clear tone
 
     @property
     def pixel_clock_hz(self) -> float:
@@ -229,6 +231,14 @@ def multiples(timing: Timing, low_hz: float, high_hz: float) -> list[int]:
     return [h for h in range(max(1, math.ceil(low_hz / clock)), int(high_hz / clock) + 1) if h % 10]
 
 
+def _by_promise(timing: Timing, low_hz: float, high_hz: float) -> list[int]:
+    """The multiples to look at first. Low ones leak little and need a long antenna, high ones fade
+    in cables and walls; every fifth has a tone at best."""
+    clock = timing.pixel_clock_hz
+    return sorted(multiples(timing, low_hz, high_hz),
+                  key=lambda h: (h % 5 == 0, abs(math.log(h * clock / MIDDLE_HZ))))
+
+
 def plan(timings: dict[str, Timing], fs: float, low_hz: float, high_hz: float, each: int = 4
          ) -> list[Hop]:
     """Few frequencies that together show every timing at `each` of its multiples."""
@@ -236,7 +246,7 @@ def plan(timings: dict[str, Timing], fs: float, low_hz: float, high_hz: float, e
     for name, t in timings.items():
         if reach(t, fs) <= 0:
             continue
-        for h in multiples(t, low_hz, high_hz)[:3 * each]:
+        for h in _by_promise(t, low_hz, high_hz)[:3 * each]:
             want[name, h] = (h * t.pixel_clock_hz, reach(t, fs))
     left = {n: each for n, _ in want}
     hops: list[Hop] = []
@@ -311,6 +321,7 @@ class Finder:
         self.last: tuple[Sighting, np.ndarray] | None = None    # the newest look at a best frequency
         self._going: Iterator[None] | None = None       # a sweep that stopped at a screen
         self._offered: list[Screen] = []
+        self._duds: list[Screen] = []       # offered, but no picture
         self.roots = {n: self._root(t) for n, t in self.timings.items()}
         # Kept, not opened where it is used: a sweep that stopped half way may be thrown away at any
         # moment, and must not wait for threads then
@@ -337,7 +348,7 @@ class Finder:
               found: Callable[[Screen], None] | None = None, everything: bool = False) -> list[Screen]:
         """The screens in reach, from a new search. The rarer modes are only looked for when no
         common one is there, or with `everything`."""
-        self.screens, self._going = [], self._hops(seconds, each, everything)
+        self.screens, self._duds, self._going = [], [], self._hops(seconds, each, everything)
         while self._going is not None:
             self.more(found, thorough=True)
         self.screens = self.confirmed()
@@ -376,6 +387,7 @@ class Finder:
         """The next screen, sweeping no further than it takes to find one. None: that was all."""
         if self._going is None:
             self._going, self._offered = self._hops(TONE_S, 4, False), []
+        self._duds = list(self._offered)
         while True:
             swept = self._next() is None
             new = [s for s in self.confirmed()
@@ -397,9 +409,16 @@ class Finder:
         `screens`. The radio may be used for something else before going on. See _next()."""
         common = {n: t for n, t in self.timings.items() if n in COMMON_MODES or "-rb" not in n}
         rest = {n: t for n, t in self.timings.items() if n not in common}
-        for group, times in ((common, each), (rest, max(2, each // 2))):
+        been: set[float] = set()
+        # far away only a few multiples get through: all the others too, before giving up
+        for group, times in ((common, each), (common, 1000), (rest, max(2, each // 2))):
             hops = plan(group, self.radio.rate_sps, self.low, self.high, times) if group else []
-            new = _new_looks(hops)
+            new = _new_looks(hops) if times == each else [0] * len(hops)
+            if times == 1000:
+                seen = {s.name for s in sorted(self.screens, key=lambda s: -s.score)[:3]}
+                hops = sorted((h for h in hops if h.freq_hz not in been),      # may be real: first
+                              key=lambda h: (not any(n in seen for n, _ in h.targets),
+                                             abs(math.log(h.freq_hz / MIDDLE_HZ)) > math.log(1.7)))
             job = None
             for i, hop in enumerate(hops):
                 self.log(f"looking at {hop.freq_hz / 1e6:.1f} MHz ({i + 1} of {len(hops)})")
@@ -407,16 +426,19 @@ class Finder:
                 freq = self.radio.freq_hz
                 if job is not None:
                     self._wait(job)
+                    self._chase(been)
                     yield new[i - 1]
                 if len(x) == 0:
                     return
+                been.add(hop.freq_hz)
                 job = self._beside.submit(self.look, x, freq, gain, hop.targets)
             if job is not None:
                 self._wait(job)
+                self._chase(been)
                 yield new[-1]
             self._again()
             yield 0
-            if self.confirmed() and not everything:
+            if not everything and any(all(s is not o for o in self._duds) for s in self.confirmed()):
                 return
 
     def confirmed(self) -> list[Screen]:
@@ -425,6 +447,19 @@ class Finder:
               len(s.sightings) > 1 and _total(s) > 2.4 * SURE]
         return sorted((s for s in ok if not any(_echo(s, o) or _double(s, o) for o in ok)),
                       key=lambda s: -s.score)
+
+    def _chase(self, been: set[float]) -> None:
+        """A clear tone seen only once so far: the likeliest other multiples of its clock tell
+        right away whether it is a screen. Far away few get through, and the plan has them late."""
+        clear = {id(s) for s in self.confirmed()}
+        for s in [s for s in self.screens if s.score > SURE and not s.chased and id(s) not in clear]:
+            s.chased = True
+            new = [h for h in _by_promise(s.timing, self.low, self.high) if h not in s.sightings and
+                   not any(abs(h * s.pixel_clock_hz - f) < self.radio.rate_sps / 2 for f in been)]
+            for h in new[:6]:
+                self._hear(h, s, s.sightings)
+                if any(s is o for o in self.confirmed()):
+                    break
 
     def _again(self) -> None:
         """A second listen for what one sweep leaves open: chance does not come back at the same
@@ -606,6 +641,8 @@ class Finder:
                 if all(s is not o for o in looked):     # luck in a short look must not win now
                     s.detail = min(s.detail, best - rough)
             rough = ROUGH / seconds
+            if best < 2 * rough:
+                return                          # nothing to see at any of them
 
     def visit(self, screen: Screen, s: Sighting) -> Sighting:
         """Goes there, with that gain, and finds the tone again."""
