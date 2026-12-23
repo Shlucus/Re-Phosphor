@@ -140,6 +140,8 @@ class TkSink:
         self.alive = True
         self.root.protocol("WM_DELETE_WINDOW", self._closed)
         self.root.bind("<Escape>", lambda _e: self._closed())
+        # over the picture: says why it stands still
+        self._note = tk.Label(self.root, background="#101214", foreground="#e8eaeb", padx=12, pady=6)
         self._photo = self._picture = None
         if sidebar:
             # a black picture, so the window doesn't jump when the first real one comes
@@ -171,7 +173,14 @@ class TkSink:
         else:
             self._photo = ImageTk.PhotoImage(im)
             self.label.configure(image=self._photo)
+        self._note.place_forget()
         return self.poll()
+
+    def note(self, text: str) -> None:
+        """Shown over the picture until the next one comes."""
+        if self.alive:
+            self._note.configure(text=text)
+            self._note.place(in_=self.label, relx=0.5, rely=0.03, anchor="n")
 
     def save(self) -> str:
         """The picture on show as a .png in the current folder; returns what to tell the user."""

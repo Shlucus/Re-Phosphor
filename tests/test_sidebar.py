@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from test_scan import FS, Room, T
 
-from rephos.live.auto import run_auto, run_fixed
+from rephos.live.auto import Watch, run_auto, run_fixed
 from rephos.live.run import LiveConfig
 from rephos.live.scan import Finder
 from rephos.live.sidebar import (
@@ -130,6 +131,55 @@ def test_nothing_found_can_be_looked_for_again() -> None:
     run_auto(Finder(room, ONE), [Window(strip)], LiveConfig())
     assert len(said) == 1
     assert strip.told[0].harmonic == 4
+
+
+def test_a_click_ends_a_long_measurement() -> None:
+    room = Room([("800x600@60", -12.0, ROOM)], high_hz=500e6)
+    strip = Strip([Request("measure")])
+    strip.asked = None
+    take = strip.take
+
+    def take_click() -> Request | None:
+        asked, strip.asked = strip.asked or take(), None
+        return asked
+
+    def looking(text: str, freq_hz: float) -> None:
+        if len(strip.told) == 1 and "(3 of" in text:         # busy with "measure" by now
+            strip.asked = Request("harmonic", 6)
+            tuned.append(len(room.tuned))
+
+    tuned: list[int] = []
+    strip.take, strip.looking = take_click, looking
+    run_auto(Finder(room, ONE), [Window(strip)], LiveConfig())
+    assert [t.harmonic for t in strip.told] == [4, 6]
+    assert len(tuned) == 1 and len(room.tuned) == tuned[0] + 1       # straight there
+
+
+def test_a_fainter_signal_with_a_good_picture_is_left_alone() -> None:
+    now = [0.0]
+
+    class Folder:
+        locked, quality = True, 0.8
+        start = SimpleNamespace(rider=SimpleNamespace(level=10.0, noise=1.0))
+
+    def watch(seconds: float) -> str:
+        for _ in range(int(seconds)):
+            now[0] += 1
+            if why := w.again(Folder):
+                return why
+        return ""
+
+    w = Watch(clock=lambda: now[0])
+    assert watch(20) == ""
+    Folder.start.rider.level = 2.0
+    assert watch(60) == ""                   # looking elsewhere would only make it stand still
+    Folder.quality = 0.3
+    assert watch(10) == Watch.FADED
+    w.start()
+    Folder.quality, Folder.start.rider.level = 0.8, 10.0
+    assert watch(20) == ""
+    Folder.start.rider.level = 0.5           # only the average is still good
+    assert watch(10) == Watch.FADED
 
 
 def test_no_command_is_the_live_view(monkeypatch) -> None:

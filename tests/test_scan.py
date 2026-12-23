@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -393,6 +394,30 @@ def test_a_slow_reader_is_told_what_it_missed() -> None:
     room.set()
     assert set(next(chunks)) == {11}
     assert radio.last_gap_bytes == 6 * radio.block
+    radio.close()
+
+
+def test_a_read_leaves_room_for_the_window() -> None:
+    radio, count, idled = Radio(1e6), [0], [0]
+
+    def read(n: int) -> bytes:
+        time.sleep(n / 2 / radio.rate_sps)
+        count[0] += 1
+        return bytes([count[0] % 256]) * n
+
+    def idle() -> None:
+        idled[0] += 1
+        if idled[0] > 20:
+            raise InterruptedError
+
+    radio.idle = idle
+    threading.Thread(target=radio._pump, args=(read, 0), daemon=True).start()
+    b = radio.read(0.3)
+    assert len(b) == 600_000 and b == b"".join(bytes([b[0] + i]) * radio.block
+                                               for i in range(len(b) // radio.block + 1))[:len(b)]
+    assert idled[0] >= 5
+    with pytest.raises(InterruptedError):
+        radio.read(5.0)
     radio.close()
 
 

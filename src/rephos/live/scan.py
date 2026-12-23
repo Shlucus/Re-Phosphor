@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
@@ -290,6 +290,13 @@ class Finder:
         # moment, and must not wait for threads then
         self._beside = ThreadPoolExecutor(2)
 
+    def _wait(self, job: Future):
+        """Its result. Whoever set the radio's idle() hears from us meanwhile."""
+        while self.radio.idle is not None and not job.done():
+            self.radio.idle()
+            wait([job], 0.03)
+        return job.result()
+
     def _root(self, t: Timing) -> str | None:
         """The mode with the same lines and a clock 2 to 4 times slower. Every tone of `t` is one
         of its tones too, so that one is assumed until its own tones turn out to be missing."""
@@ -347,13 +354,13 @@ class Finder:
                 x, gain = _listen(self.radio, hop.freq_hz, self.gain, seconds)
                 freq = self.radio.freq_hz
                 if job is not None:
-                    job.result()
+                    self._wait(job)
                     yield
                 if len(x) == 0:
                     return
                 job = self._beside.submit(self.look, x, freq, gain, hop.targets)
             if job is not None:
-                job.result()
+                self._wait(job)
                 yield
             self._again()
             yield
@@ -443,22 +450,22 @@ class Finder:
 
     # -- where a screen is best seen ---------------------------------------------------------------
 
-    def survey(self, screen: Screen, everything: bool = False) -> bool:
+    def survey(self, screen: Screen, everything: bool = False, only: list[int] | None = None) -> bool:
         """Measures the picture itself at the multiples of the screen's clock. Also the way to pick
         again after moving: only this screen's own multiples, near its own clock. False if it is
-        gone. everything: also those that a good one makes needless."""
+        gone. everything: also those that a good one makes needless. only: just these multiples."""
         every = multiples(screen.timing, self.low, self.high)
         # the strongest ones known so far first: up close one of them is good enough
         known = [s.harmonic for s in sorted(screen.sightings.values(), key=_promise)
                  if s.harmonic in every and s.harmonic % 5][:3]
-        order = known + sorted((h for h in every if h not in known), key=lambda h: h % 5 == 0)
+        order = only or known + sorted((h for h in every if h not in known), key=lambda h: h % 5 == 0)
         found: dict[int, Sighting] = {}
         clearest = np.zeros(0, np.complex64)
         done = 0
 
         def take(job: Future) -> None:
             nonlocal clearest
-            s, x = job.result()
+            s, x = self._wait(job)
             if s is not None:
                 self.log(f"{s.freq_hz / 1e6:.1f} MHz: tone {s.score:.0f}, picture {s.detail:.2f}")
                 if s.score > max((o.score for o in found.values()), default=0.0):
@@ -467,27 +474,30 @@ class Finder:
 
         # the sums take longer than the listening on a small computer, and it has cores to spare
         jobs: deque[Future] = deque()
-        for h in order:
-            f = h * screen.pixel_clock_hz
-            self.log(f"measuring {screen.name} near {f / 1e6:.0f} MHz")
-            x, gain = _listen(self.radio, f + BESIDE * self.radio.rate_sps, self.gain, LOOK_S)
-            freq = self.radio.freq_hz
-            while jobs and (jobs[0].done() or len(jobs) > 1):
+        try:
+            for i, h in enumerate(order, 1):
+                f = h * screen.pixel_clock_hz
+                self.log(f"measuring {screen.name} near {f / 1e6:.0f} MHz ({i} of {len(order)})")
+                x, gain = _listen(self.radio, f + BESIDE * self.radio.rate_sps, self.gain, LOOK_S)
+                freq = self.radio.freq_hz
+                while jobs and (jobs[0].done() or len(jobs) > 1):
+                    take(jobs.popleft())
+                    done += 1
+                best = max(s.detail for s in found.values()) if found else 0.0
+                if not everything and (best > 3 * PLENTY or done >= max(2, len(known))
+                                       and self._enough(best, len(order) - done - len(jobs))):
+                    break
+                if len(x):
+                    jobs.append(self._beside.submit(self._probe, x, h, freq, gain, screen))
+            while jobs:
                 take(jobs.popleft())
-                done += 1
-            best = max(s.detail for s in found.values()) if found else 0.0
-            if not everything and (best > 3 * PLENTY or done >= max(2, len(known))
-                                   and self._enough(best, len(order) - done - len(jobs))):
-                break
-            if len(x):
-                jobs.append(self._beside.submit(self._probe, x, h, freq, gain, screen))
-        for job in jobs:
-            take(job)
+        finally:
+            wait([j for j in jobs if not j.cancel()])       # stopped half way: they work on `screen`
         if not found or max(s.score for s in found.values()) < SURE:
             return False
         screen.sightings = found
         if self._faster(screen, clearest):
-            return self.survey(screen, everything)
+            return self.survey(screen, everything)      # other multiples now: `only` is of no use
         # a burst from something else can look like a picture once: the winner has to win twice
         checked: set[int] = set()
         while screen.best.harmonic not in checked:
@@ -496,17 +506,29 @@ class Finder:
             self.radio.tune(s.freq_hz, s.gain_db)
             x, before = cu8_to_complex(self.radio.read(LOOK_S)), s.detail
             self.last = s, x
-            self._judge(x, s, screen)
+            self._wait(self._beside.submit(self._judge, x, s, screen))
             s.detail = min(s.detail, before)
         best = screen.best
         screen.ppm = ((best.freq_hz + best.tone_hz) / best.harmonic
                       / screen.timing.pixel_clock_hz - 1) * 1e6
         return True
 
+    def visit(self, screen: Screen, s: Sighting) -> Sighting:
+        """Goes there, with that gain, and finds the tone again."""
+        self.log(f"going to {s.freq_hz / 1e6:.1f} MHz, gain {s.gain_db:.0f}")
+        self.radio.tune(s.freq_hz, s.gain_db)
+        x = cu8_to_complex(self.radio.read(LOOK_S))
+        fs, freq = self.radio.rate_sps, self.radio.freq_hz
+        for t in Spectrum(x[:int(TONE_S * fs)], fs).tones(freq, screen.timing, s.harmonic, screen.ppm,
+                                                       50.0, SAME_PPM) if len(x) else []:
+            s = replace(s, freq_hz=freq, tone_hz=t.hz, score=t.score, power=t.power)
+            self.last = s, x
+        return s
+
     def _enough(self, detail: float, left: int) -> bool:
         """Averaging at a frequency with this much detail gives a clear picture in less time than
         listening at those that are left would take, with some to spare for smaller print."""
-        return detail >= PLENTY or 4 * CLEAR < detail * left * (LOOK_S + self.radio.settle_s)
+        return detail >= PLENTY or 6 * CLEAR < detail * left * (LOOK_S + self.radio.settle_s)
 
     def _probe(self, x: np.ndarray, h: int, freq_hz: float, gain_db: float, screen: Screen
                ) -> tuple[Sighting | None, np.ndarray]:

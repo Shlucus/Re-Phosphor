@@ -12,6 +12,7 @@ dropped here and counted, so whoever folds them can step over the hole.
 
 from __future__ import annotations
 
+import math
 import queue
 import shutil
 import socket
@@ -34,6 +35,7 @@ class Radio:
     low_hz, high_hz = 24e6, 1766e6      # what it can tune to
     max_gain_db = 49.6
     settle_s = 0.1                      # signal that is still from before a change of frequency
+    idle: Callable[[], None] | None = None      # called often while read() waits. May raise to stop it
 
     def __init__(self, rate_sps: float, backlog_s: float = 0.6) -> None:
         self.rate_sps = float(rate_sps)
@@ -103,7 +105,20 @@ class Radio:
 
     def read(self, seconds: float) -> bytes:
         """One unbroken stretch, b"" when the radio has stopped."""
-        return next(self.chunks(2 * int(round(self.rate_sps * seconds))), b"")
+        n = 2 * int(round(self.rate_sps * seconds))
+        if self.idle is None or not self.realtime:
+            return next(self.chunks(n), b"")
+        self.idle()
+        parts = max(1, round(seconds / 0.05))
+        have = bytearray()
+        for b in self.chunks(2 * math.ceil(n / 2 / parts)):
+            if self.last_gap_bytes:
+                have = bytearray()
+            have += b
+            if len(have) >= n:
+                return bytes(have[:n])
+            self.idle()
+        return b""
 
 
 def _exactly(read: Callable[[int], bytes], n: int) -> bytes:
