@@ -164,24 +164,29 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
 
     finder.log = progress
 
-    def search(first: bool = False) -> list[Screen]:
+    def search() -> list[Screen]:
         log("looking for screens...")
         finder.screens = []
-        out = finder.sweep(everything=everything, first=first,
+        out = finder.sweep(everything=everything,
                            found=lambda s: log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)"))
         sys.stderr.write("\n")
         return out
 
-    first = first and not pick and not everything
-    screens = search(first)
-    known = first and len(screens) > 0
-    if known:
-        screens = screens[:1]
-        if finder.survey(screens[0]) and (screens[0].best.detail or 0.0) >= PICTURE:
-            log("\nthere may be more screens: --full-search lists them all first")
-        else:
-            log(f"\nno clear picture on {screens[0].name}, looking for all screens")
-            known, screens = False, search()
+    def nearest() -> list[Screen]:
+        """The first screen with a picture, or else all there are, the clearest first."""
+        log("looking for screens...")
+        seen: list[Screen] = []
+        while (s := finder.another()) is not None:
+            log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
+            if finder.survey(s) and (s.best.detail or 0.0) >= PICTURE:
+                log("\nthere may be more screens: --full-search lists them all first")
+                return [s]
+            seen.append(s)
+            log(f"\nno clear picture on {s.name}, looking further")
+        return sorted(seen, key=lambda s: s.seconds_to_clear)
+
+    known = first and not pick and not everything       # known: it was just measured
+    screens = nearest() if known else search()
     if not screens:
         log("no screen found. Move the antenna closer to the screen's cable, or say what it is "
             "with --mode and where it leaks with --freq.")
@@ -209,7 +214,12 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         before = now
         log(f"showing {describe(s)}, gain {s.best.gain_db:.0f}")
         fit(sinks, s)
-        radio.tune(s.best.freq_hz, s.best.gain_db)
+        start = None
+        if finder.last is not None and finder.last[0] is s.best and radio.freq_hz == s.best.freq_hz:
+            start = s.best.tone_hz, finder.last[1]      # still tuned in: carry on from there
+        else:
+            radio.tune(s.best.freq_hz, s.best.gain_db)
+        finder.last = None
         why: list[str] = []
 
         def stop(folder, why=why, at=at, watch=watch) -> bool:
@@ -224,7 +234,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
 
         left = None if end is None else max(0.0, end - time.monotonic())
         run_clear(config_for(s, base, radio.rate_sps), radio, sinks, radio.freq_hz, max_s=max_s,
-                  max_seconds=left, log=log, stop=stop)
+                  max_seconds=left, log=log, stop=stop, start=start)
         if not why:
             return s                         # window closed, time is up, or the radio stopped
         if why[0] == "other":

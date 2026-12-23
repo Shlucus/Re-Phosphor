@@ -27,14 +27,14 @@ if "live" in sys.argv[1:2]:
     # set up when numpy is first imported
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-import yaml  # noqa: E402
+from rephos import LEGAL_NOTICE, STAGES, __version__  # noqa: E402
 
-from rephos import __version__  # noqa: E402
-from rephos.config import STAGES, load_config  # noqa: E402
-from rephos.pipeline import LEGAL_NOTICE, Pipeline  # noqa: E402
+# what only one command needs is imported there: the live view should be up at once
 
 
 def _overrides(pairs: list[str]) -> dict:
+    import yaml
+
     out = {}
     for p in pairs or []:
         k, _, v = p.partition("=")
@@ -45,16 +45,22 @@ def _overrides(pairs: list[str]) -> dict:
 
 
 def _cfg(args):
+    from rephos.config import load_config
+
     return load_config(args.config, _overrides(args.set))
 
 
 def cmd_run(args) -> int:
+    from rephos.pipeline import Pipeline
+
     m = Pipeline(_cfg(args)).run(force=args.force)
     print(json.dumps({s["stage"]: s["status"] for s in m["stages"]}))
     return 0
 
 
 def cmd_stage(args) -> int:
+    from rephos.pipeline import Pipeline
+
     Pipeline(_cfg(args)).run(stages=[args.name], force=args.force)
     return 0
 

@@ -19,8 +19,8 @@ from typing import Protocol
 import numpy as np
 import yaml
 
-from rephos import __version__
-from rephos.config import STAGES, Config, dump_config
+from rephos import LEGAL_NOTICE, STAGES, __version__
+from rephos.config import Config, dump_config
 from rephos.io_utils import (
     git_sha,
     read_json,
@@ -29,11 +29,6 @@ from rephos.io_utils import (
     sidecar_path,
     write_json,
     write_sidecar,
-)
-
-LEGAL_NOTICE = (
-    "Capture only on equipment you own or under an explicit, written-authorized engagement. "
-    "Capturing any other screen's emanations is interception."
 )
 
 

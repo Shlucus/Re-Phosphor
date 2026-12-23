@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from rephos.live import auto
+from rephos.live.folder import cu8_to_complex
 from rephos.live.mode import cvt_reduced, known_timings, lookup
 from rephos.live.radio import HackRfRadio, Radio, Recordings, RtlTcpRadio, open_radio
 from rephos.live.scan import Finder, Screen, Sighting, multiples, plan, reach
@@ -205,7 +206,8 @@ def test_a_radio_that_drifts_does_not_see_detail_on_an_empty_screen() -> None:
     finder = Finder(Room([(mode, 0.0, {14: (0.5, 0.0)})]), {mode: T[mode]})
     freq = 14 * T[mode].pixel_clock_hz
     s = Sighting(14, freq + 2e5, -2e5 + 70.0, 15.0, 9.0, 40.0)      # 70 Hz ago
-    finder._measure(s, 1.2, Screen(mode, T[mode], 0.0))
+    finder.radio.tune(s.freq_hz, s.gain_db)
+    finder._judge(cu8_to_complex(finder.radio.read(0.5)), s, Screen(mode, T[mode], 0.0))
     assert abs(s.tone_hz + 2e5) < 5
     assert s.detail < 0.1
 
@@ -273,24 +275,42 @@ def test_live_shows_the_screen_with_a_picture_not_the_strongest() -> None:
     assert shown.name == "1280x720@60"
 
 
-def test_live_shows_the_first_screen_without_searching_on() -> None:
-    def show(contrast: float) -> tuple[str, int, list[str]]:
+def test_live_shows_the_first_screen_without_searching_on(monkeypatch) -> None:
+    began = []
+    real = auto.run_clear
+    monkeypatch.setattr(auto, "run_clear", lambda *a, **kw: began.append(kw["start"]) or real(*a, **kw))
+
+    def show(contrast: float) -> tuple[str, list[float], list[str]]:
         room = Room([("1280x720@60", 5.0, {2: (0.3, contrast), 3: (0.3, contrast)}),
                      ("800x600@60", -12.0, {3: (0.12, 1.0), 4: (0.12, 1.0)})], high_hz=250e6)
         finder = Finder(room, {m: T[m] for m in ("800x600@60", "1280x720@60")})
         said: list[str] = []
         looked = []
-        sweep = finder.sweep
-        finder.sweep = lambda **kw: looked.append(kw["first"]) or sweep(**kw)
+        look = finder.look
+        finder.look = lambda x, freq, *a: looked.append(freq) or look(x, freq, *a)
         shown = auto.run_auto(finder, [Window()], max_seconds=3, log=said.append, first=True)
-        return shown.name, len(looked), said
+        return shown.name, looked, said
 
-    name, searches, said = show(1.0)
-    assert name == "1280x720@60" and searches == 1
+    name, looked, said = show(1.0)
+    assert name == "1280x720@60"
     assert any("--full-search" in m for m in said)
-    # nothing to see on the first one found: all of them after all
-    name, searches, _ = show(0.0)
-    assert name == "800x600@60" and searches == 2
+    assert began[0] is not None              # what the last look heard starts the picture
+    # nothing to see on the first one found: on to the next, without starting over
+    name, more, _ = show(0.0)
+    assert name == "800x600@60"
+    assert len(looked) < len(more) == len(set(more))
+
+
+def test_a_mode_with_twice_the_lines_waits_for_the_other_reading() -> None:
+    fast, slow = "1920x1080@120", "1920x1080@60"
+    finder = Finder(None, {m: T[m] for m in (fast, slow)}, gain_db=0.0)
+    at = 2 * T[slow].pixel_clock_hz
+    twice = Screen(fast, T[fast], -4.0, {1: Sighting(1, at, 0.0, 13.6, 3.6)})
+    once = Screen(slow, T[slow], -3.3, {2: Sighting(2, at, 200.0, 11.1, 6.9)})
+    finder.screens = [twice, once]
+    assert finder.confirmed() == [twice] and finder._undecided(twice)
+    once.sightings[2].score = 6.0
+    assert not finder._undecided(twice)
 
 
 # ---- radios

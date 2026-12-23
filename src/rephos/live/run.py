@@ -216,10 +216,12 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
 
 
 def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float = 30.0,
-              max_seconds: float | None = None, log=None, stop=None) -> ClearFolder | None:
+              max_seconds: float | None = None, log=None, stop=None,
+              start: tuple[float, np.ndarray] | None = None) -> ClearFolder | None:
     """The live view for close and far, still and moving: see rephos.live.clear. It needs to know
     where the radio is tuned. stop: optional callable (folder) -> bool, asked after every
-    chunk, picture or not; the source is left open, so another run can carry on with it."""
+    chunk, picture or not; the source is left open, so another run can carry on with it.
+    start: (tone, samples) just heard at this frequency, to begin with instead of a new search."""
     log = log or (lambda m: print(m, flush=True))
     finder = CarrierFinder(cfg.rate_sps, freq_hz, cfg.pixel_clock_hz, cfg.h_total, cfg.v_total)
     chunk_s = min(cfg.chunk_s, cfg.refresh_s) if cfg.refresh_s > 0 else cfg.chunk_s
@@ -227,7 +229,10 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     block, heard = [], []
     need = max(1, round(1.0 / chunk_s))
     tone = score = 0.0
-    for b in chunks:
+    if start is not None:
+        tone, heard = start[0], [start[1]]
+        finder.push(start[1])
+    for b in chunks if start is None else ():
         if getattr(source, "last_gap_bytes", 0):
             block, heard = [], []     # a look at the spectrum needs unbroken samples
         block.append(cu8_to_complex(b))
@@ -243,8 +248,9 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         return None
     clock = (freq_hz + tone) / finder.harmonic
     log(f"tone at {(freq_hz + tone) / 1e6:.6f} MHz, {finder.harmonic} x the pixel clock "
-        f"({(clock / cfg.pixel_clock_hz - 1) * 1e6:+.1f} ppm), stands out {score:.0f}x")
-    if score < 12:
+        f"({(clock / cfg.pixel_clock_hz - 1) * 1e6:+.1f} ppm)"
+        + (f", stands out {score:.0f}x" if start is None else ""))
+    if start is None and score < 12:
         log("WARNING: no clear leak here. Check the frequency, the antenna and the screen mode.")
     notch = Notch(cfg.rate_sps, finder.others(tone))
     if notch.tones:
@@ -255,7 +261,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         folder.push(notch.clean(x))
     h_blank = 1 - cfg.width / cfg.h_total
     crop, crop_locked = None, False
-    signal_t = due = due_crop = len(heard) * chunk_s
+    signal_t = due = due_crop = sum(map(len, heard)) / cfg.rate_sps
     busy, frames, wall = 0.0, 0, time.monotonic()
 
     def ridden():
