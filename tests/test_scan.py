@@ -283,7 +283,7 @@ def test_live_shows_the_first_screen_without_searching_on(monkeypatch) -> None:
 
     def show(contrast: float) -> tuple[str, list[float], list[str]]:
         room = Room([("1280x720@60", 5.0, {2: (0.3, contrast), 3: (0.3, contrast)}),
-                     ("800x600@60", -12.0, {3: (0.12, 1.0), 4: (0.12, 1.0)})], high_hz=250e6)
+                     ("800x600@60", -12.0, {4: (0.12, 1.0), 6: (0.12, 1.0)})], high_hz=250e6)
         finder = Finder(room, {m: T[m] for m in ("800x600@60", "1280x720@60")})
         said: list[str] = []
         looked = []
@@ -325,6 +325,26 @@ def test_a_screen_far_away_that_few_multiples_reach(through) -> None:
         first = Finder(room, only).another()
         assert first is not None and first.name == name and set(first.sightings) <= set(through)
         assert len(room.tuned) < 60
+
+
+def test_a_picture_too_faint_for_a_short_look_counts_after_a_long_one() -> None:
+    s = Sighting(7, 280e6, 0.0, 9.0, 8.0, detail=0.02, looked_s=7.0)
+    screen = Screen("800x600@60", T["800x600@60"], 0.0, {7: s})
+    assert screen.has_picture
+    for s.detail, s.looked_s in ((0.02, 0.5), (0.005, 7.0), (0.0, 7.0)):
+        assert not screen.has_picture
+
+
+def test_rare_modes_wait_when_a_screen_is_there_without_a_clear_picture() -> None:
+    """Better to show the one that was found than to search on for minutes."""
+    room = Room([("800x600@60", 5.0, {7: (0.1, 0.0), 13: (0.1, 0.0)})], high_hz=1000e6)
+    finder = Finder(room, {**SOME, "2560x1080@50-rb2": T["2560x1080@50-rb2"]})
+    seen, looked = [], set()
+    look = finder.look
+    finder.look = lambda x, f, g, targets: looked.update(n for n, _ in targets) or look(x, f, g, targets)
+    while (s := finder.another()) is not None:
+        seen.append(s.name)
+    assert seen == ["800x600@60"] and "2560x1080@50-rb2" not in looked
 
 
 def test_a_search_goes_on_where_it_stopped() -> None:

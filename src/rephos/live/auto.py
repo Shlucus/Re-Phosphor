@@ -134,14 +134,11 @@ def choose(screens: list[Screen], keys: Keys, log, wait_s: float = 15.0) -> int 
     return None
 
 
-PICTURE = 0.12          # detail that says picture: other devices mostly stay under it
-
-
 def with_a_picture(finder: Finder, screens: list[Screen], log) -> int:
     """The first screen with a clear picture, or else the clearest. The strongest signal
     can be an empty page, a protected video or a device that is no screen at all."""
     for i, s in enumerate(screens):
-        if finder.survey(s) and (s.best.detail or 0.0) >= PICTURE:
+        if finder.survey(s) and s.has_picture:
             return i
         if i + 1 < len(screens):
             log(f"\nno clear picture on {s.name}, trying {screens[i + 1].name}")
@@ -311,7 +308,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         seen: list[Screen] = []
         while (s := finder.another()) is not None:
             log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
-            if finder.survey(s) and (s.best.detail or 0.0) >= PICTURE:
+            if finder.survey(s) and s.has_picture:
                 partial = True
                 log("\nthere may be more screens: "
                     + ("press More screens" if sidebar else "--full-search lists them all first"))

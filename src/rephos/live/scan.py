@@ -51,6 +51,7 @@ CLEAR = 0.8             # detail x seconds of averaging at which big text reads 
 TONE_S = 0.3            # a tone and its copies stand out in this much signal
 LOOK_S = 0.5            # and the detail of the picture is known to about 0.05 in this much
 ROUGH = 0.025           # / seconds of listening: how far chance moves the detail
+PICTURE = 0.12          # detail that says picture even after a short look
 FAINT = 1.0             # below this detail that is too rough to choose by, so the best ones get
 CLOSER = ((2.0, 6), (5.0, 2))       # (seconds, how many): longer looks, until one is clearly best
 
@@ -92,6 +93,12 @@ class Screen:
         """Most picture detail; where none was measured, the clearest tone."""
         return max(self.sightings.values(),
                    key=lambda s: (s.detail is not None, s.detail or 0.0, s.score))
+
+    @property
+    def has_picture(self) -> bool:
+        """Other devices and empty pages mostly stay under this, the more so the longer the look."""
+        s = self.best
+        return (s.detail or 0.0) >= min(PICTURE, 3 * ROUGH / (s.looked_s or LOOK_S))
 
     @property
     def seconds_to_clear(self) -> float:
@@ -438,8 +445,10 @@ class Finder:
                 yield new[-1]
             self._again()
             yield 0
-            if not everything and any(all(s is not o for o in self._duds) for s in self.confirmed()):
-                return
+            there = self.confirmed()
+            if not everything and (any(all(s is not o for o in self._duds) for s in there) or
+                                   there and times == 1000):    # a rare mode is less likely than a
+                return                                          # picture too faint to be sure of
 
     def confirmed(self) -> list[Screen]:
         """Seen at several multiples, once so clearly that chance is out, or twice in a row."""
@@ -592,7 +601,7 @@ class Finder:
             return self.survey(screen, everything)      # other multiples now: `only` is of no use
         faint = screen.best.detail < FAINT
         if faint:
-            self._closer(screen, everything)
+            self._closer(screen)
         # a burst from something else can look like a picture once: the winner has to win twice
         checked: set[int] = set()
         while screen.best.harmonic not in checked:
@@ -612,16 +621,17 @@ class Finder:
                       / screen.timing.pixel_clock_hz - 1) * 1e6
         return True
 
-    def _closer(self, screen: Screen, everything: bool) -> None:
+    def _closer(self, screen: Screen) -> None:
         """Listens longer at the frequencies that could be the best one. Far away the picture is
-        fainter than what chance adds to a short look. everything: at all that could be."""
+        fainter than what chance adds to a short look."""
         rough = ROUGH / LOOK_S
         for seconds, most in CLOSER:
             best = screen.best.detail
             close = sorted((s for s in screen.sightings.values() if s.detail > best - 3 * rough),
-                           key=lambda s: -s.detail)[:None if everything else most]
-            if len(close) < 2:
+                           key=lambda s: -s.detail)[:most]
+            if len(close) < 2 and screen.has_picture:
                 return
+            known = {s.harmonic: (s.detail, s.looked_s) for s in close if s.looked_s > LOOK_S}
             jobs = []
             try:
                 for i, s in enumerate(close, 1):
@@ -632,6 +642,9 @@ class Finder:
                         jobs.append((s, self._beside.submit(self._judge, x, s, screen)))
                 for s, job in jobs:
                     self._wait(job)
+                    if s.harmonic in known:                 # both looks together say the most
+                        (d, t), now = known[s.harmonic], s.looked_s
+                        s.detail, s.looked_s = (s.detail * now + d * t) / (now + t), now + t
                     self.log(f"{s.freq_hz / 1e6:.1f} MHz: picture {s.detail:.3f}")
             finally:
                 wait([j for _, j in jobs if not j.cancel()])
@@ -641,7 +654,7 @@ class Finder:
                 if all(s is not o for o in looked):     # luck in a short look must not win now
                     s.detail = min(s.detail, best - rough)
             rough = ROUGH / seconds
-            if best < 2 * rough:
+            if best < rough / 2:
                 return                          # nothing to see at any of them
 
     def visit(self, screen: Screen, s: Sighting) -> Sighting:
