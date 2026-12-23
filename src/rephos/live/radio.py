@@ -33,7 +33,7 @@ class Radio:
     realtime = True
     low_hz, high_hz = 24e6, 1766e6      # what it can tune to
     max_gain_db = 49.6
-    settle_s = 0.2                      # signal that is still from before a change of frequency
+    settle_s = 0.1                      # signal that is still from before a change of frequency
 
     def __init__(self, rate_sps: float, backlog_s: float = 0.6) -> None:
         self.rate_sps = float(rate_sps)

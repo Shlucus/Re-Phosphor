@@ -17,6 +17,7 @@ while the radio is already at the next, and nothing is listened to twice that wa
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -28,7 +29,7 @@ from scipy.ndimage import convolve1d
 
 from rephos.live.folder import active_view, cu8_to_complex
 from rephos.live.mode import COMMON_MODES, Timing, known_timings
-from rephos.live.still import CarrierFinder, Notch, StillFolder, find_steady_blanking
+from rephos.live.still import CarrierFinder, Notch, StillFolder, find_steady_blanking, hann
 
 COPIES = 4              # line-rate copies looked at on either side of the tone
 SURE = 8.0              # tone scores: chance and other devices nearly always stay below this
@@ -100,7 +101,7 @@ class Spectrum:
 
     def __init__(self, x: np.ndarray, fs: float) -> None:
         n = next_fast_len(len(x))
-        z = fft(x * np.hanning(len(x)).astype(np.float32), n)
+        z = fft(x * hann(len(x)), n)
         p = z.real ** 2 + z.imag ** 2
         self.fs, self.n, self.df = fs, n, fs / n
         wide = max(1, round(6 / self.df) | 1)      # a tone may wander a little while we listen
@@ -244,7 +245,16 @@ def plan(timings: dict[str, Timing], fs: float, low_hz: float, high_hz: float, e
         for name in {keys[j][0] for j in hit}:
             left[name] -= 1
         hops.append(Hop(float(centres[i]), tuple(keys[j] for j in np.flatnonzero(inside[i]))))
-    return hops
+    # the search may stop at the first screen: show every timing once before any of them often
+    out: list[Hop] = []
+    shown = dict.fromkeys(left, 0)
+    while hops:
+        best = max(hops, key=lambda hop: sum(0.2 ** shown[n] for n in {n for n, _ in hop.targets}))
+        hops.remove(best)
+        out.append(best)
+        for name in {n for n, _ in best.targets}:
+            shown[name] += 1
+    return out
 
 
 def _listen(radio, freq_hz: float, gain_db: float, seconds: float) -> tuple[np.ndarray, float]:
@@ -438,10 +448,11 @@ class Finder:
         every = multiples(screen.timing, self.low, self.high)
         # the strongest ones known so far first: up close one of them is good enough
         known = [s.harmonic for s in sorted(screen.sightings.values(), key=_promise)
-                 if s.harmonic in every][:3]
+                 if s.harmonic in every and s.harmonic % 5][:3]
         order = known + sorted((h for h in every if h not in known), key=lambda h: h % 5 == 0)
         found: dict[int, Sighting] = {}
         clearest = np.zeros(0, np.complex64)
+        done = 0
 
         def take(job: Future) -> None:
             nonlocal clearest
@@ -452,23 +463,24 @@ class Finder:
                     clearest = x
                 found[s.harmonic] = s
 
-        with ThreadPoolExecutor(1) as beside:
-            job = None
-            for i, h in enumerate(order):
+        # the sums take longer than the listening on a small computer, and it has cores to spare
+        with ThreadPoolExecutor(2) as beside:
+            jobs: deque[Future] = deque()
+            for h in order:
                 f = h * screen.pixel_clock_hz
                 self.log(f"measuring {screen.name} near {f / 1e6:.0f} MHz")
                 x, gain = _listen(self.radio, f + BESIDE * self.radio.rate_sps, self.gain, LOOK_S)
                 freq = self.radio.freq_hz
-                if job is not None:
-                    take(job)
-                    job = None
-                    best = max(s.detail for s in found.values()) if found else 0.0
-                    if not everything and (best > 3 * PLENTY or i >= max(2, len(known))
-                                           and self._enough(best, len(order) - i)):
-                        break
+                while jobs and (jobs[0].done() or len(jobs) > 1):
+                    take(jobs.popleft())
+                    done += 1
+                best = max(s.detail for s in found.values()) if found else 0.0
+                if not everything and (best > 3 * PLENTY or done >= max(2, len(known))
+                                       and self._enough(best, len(order) - done - len(jobs))):
+                    break
                 if len(x):
-                    job = beside.submit(self._probe, x, h, freq, gain, screen)
-            if job is not None:
+                    jobs.append(beside.submit(self._probe, x, h, freq, gain, screen))
+            for job in jobs:
                 take(job)
         if not found or max(s.score for s in found.values()) < SURE:
             return False
@@ -558,7 +570,7 @@ def _fold(x: np.ndarray, fs: float, s: Sighting, t: Timing) -> StillFolder | Non
     if len(x) < 0.4 * fs:
         return None
     finder = CarrierFinder(fs, s.freq_hz, (s.freq_hz + s.tone_hz) / s.harmonic, t.h_total, t.v_total)
-    finder.push(x)
+    finder.push(x[:int(TONE_S * fs)])
     folder = StillFolder(fs, s.freq_hz, s.tone_hz, s.harmonic, t.h_total, t.v_total, 60.0)
     folder.push(Notch(fs, finder.others(s.tone_hz)).clean(x))
     if len(folder.z) < 8:
