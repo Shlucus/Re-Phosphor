@@ -286,6 +286,9 @@ class Finder:
         self._going: Iterator[None] | None = None       # a sweep that stopped at a screen
         self._offered: list[Screen] = []
         self.roots = {n: self._root(t) for n, t in self.timings.items()}
+        # Kept, not opened where it is used: a sweep that stopped half way may be thrown away at any
+        # moment, and must not wait for threads then
+        self._beside = ThreadPoolExecutor(2)
 
     def _root(self, t: Timing) -> str | None:
         """The mode with the same lines and a clock 2 to 4 times slower. Every tone of `t` is one
@@ -338,21 +341,20 @@ class Finder:
         rest = {n: t for n, t in self.timings.items() if n not in common}
         for group, times in ((common, each), (rest, max(2, each // 2))):
             hops = plan(group, self.radio.rate_sps, self.low, self.high, times) if group else []
-            with ThreadPoolExecutor(1) as beside:
-                job = None
-                for i, hop in enumerate(hops):
-                    self.log(f"looking at {hop.freq_hz / 1e6:.1f} MHz ({i + 1} of {len(hops)})")
-                    x, gain = _listen(self.radio, hop.freq_hz, self.gain, seconds)
-                    freq = self.radio.freq_hz
-                    if job is not None:
-                        job.result()
-                        yield
-                    if len(x) == 0:
-                        return
-                    job = beside.submit(self.look, x, freq, gain, hop.targets)
+            job = None
+            for i, hop in enumerate(hops):
+                self.log(f"looking at {hop.freq_hz / 1e6:.1f} MHz ({i + 1} of {len(hops)})")
+                x, gain = _listen(self.radio, hop.freq_hz, self.gain, seconds)
+                freq = self.radio.freq_hz
                 if job is not None:
                     job.result()
                     yield
+                if len(x) == 0:
+                    return
+                job = self._beside.submit(self.look, x, freq, gain, hop.targets)
+            if job is not None:
+                job.result()
+                yield
             self._again()
             yield
             if self.confirmed() and not everything:
@@ -464,24 +466,23 @@ class Finder:
                 found[s.harmonic] = s
 
         # the sums take longer than the listening on a small computer, and it has cores to spare
-        with ThreadPoolExecutor(2) as beside:
-            jobs: deque[Future] = deque()
-            for h in order:
-                f = h * screen.pixel_clock_hz
-                self.log(f"measuring {screen.name} near {f / 1e6:.0f} MHz")
-                x, gain = _listen(self.radio, f + BESIDE * self.radio.rate_sps, self.gain, LOOK_S)
-                freq = self.radio.freq_hz
-                while jobs and (jobs[0].done() or len(jobs) > 1):
-                    take(jobs.popleft())
-                    done += 1
-                best = max(s.detail for s in found.values()) if found else 0.0
-                if not everything and (best > 3 * PLENTY or done >= max(2, len(known))
-                                       and self._enough(best, len(order) - done - len(jobs))):
-                    break
-                if len(x):
-                    jobs.append(beside.submit(self._probe, x, h, freq, gain, screen))
-            for job in jobs:
-                take(job)
+        jobs: deque[Future] = deque()
+        for h in order:
+            f = h * screen.pixel_clock_hz
+            self.log(f"measuring {screen.name} near {f / 1e6:.0f} MHz")
+            x, gain = _listen(self.radio, f + BESIDE * self.radio.rate_sps, self.gain, LOOK_S)
+            freq = self.radio.freq_hz
+            while jobs and (jobs[0].done() or len(jobs) > 1):
+                take(jobs.popleft())
+                done += 1
+            best = max(s.detail for s in found.values()) if found else 0.0
+            if not everything and (best > 3 * PLENTY or done >= max(2, len(known))
+                                   and self._enough(best, len(order) - done - len(jobs))):
+                break
+            if len(x):
+                jobs.append(self._beside.submit(self._probe, x, h, freq, gain, screen))
+        for job in jobs:
+            take(job)
         if not found or max(s.score for s in found.values()) < SURE:
             return False
         screen.sightings = found
@@ -503,9 +504,9 @@ class Finder:
         return True
 
     def _enough(self, detail: float, left: int) -> bool:
-        """Averaging at a frequency with this much detail makes even small print clear in less time
-        than listening at those that are left would take."""
-        return detail >= PLENTY or 10 * CLEAR < detail * left * (LOOK_S + self.radio.settle_s)
+        """Averaging at a frequency with this much detail gives a clear picture in less time than
+        listening at those that are left would take, with some to spare for smaller print."""
+        return detail >= PLENTY or 4 * CLEAR < detail * left * (LOOK_S + self.radio.settle_s)
 
     def _probe(self, x: np.ndarray, h: int, freq_hz: float, gain_db: float, screen: Screen
                ) -> tuple[Sighting | None, np.ndarray]:
