@@ -251,6 +251,18 @@ def test_live_picks_again_when_the_signal_fades(monkeypatch) -> None:
     assert window.frames > 10
 
 
+def test_live_shows_the_screen_with_a_picture_not_the_strongest() -> None:
+    room = Room([("1280x720@60", 5.0, {2: (0.3, 0.0), 3: (0.3, 0.0)}),           # an empty page
+                 ("800x600@60", -12.0, {3: (0.12, 1.0), 4: (0.12, 1.0)})], high_hz=250e6)
+    finder = Finder(room, {m: T[m] for m in ("1280x720@60", "800x600@60")})
+    said: list[str] = []
+    shown = auto.run_auto(finder, [Window()], max_seconds=3, log=said.append)
+    assert shown.name == "800x600@60"
+    # told which one, that one it is
+    shown = auto.run_auto(finder, [Window()], max_seconds=3, pick=1, log=said.append)
+    assert shown.name == "1280x720@60"
+
+
 # ---- radios
 
 

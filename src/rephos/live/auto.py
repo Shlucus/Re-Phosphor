@@ -101,18 +101,29 @@ class Keys:
         return int(line) if line.isdigit() else None
 
 
-def choose(screens: list[Screen], keys: Keys, log, wait_s: float = 15.0) -> int:
+def choose(screens: list[Screen], keys: Keys, log, wait_s: float = 15.0) -> int | None:
+    """The list, and the place in it that the user typed. None: nothing typed."""
     log(f"{len(screens)} screen{'s' if len(screens) > 1 else ''} in reach:")
     for i, s in enumerate(screens, 1):
         log(f"  {i}  {describe(s)}")
-    if len(screens) == 1:
-        return 0
-    if keys.typed:
-        log(f"type a number and Enter (1 in {wait_s:.0f} s). Later too, to change to another screen")
+    if keys.typed and len(screens) > 1:
+        log(f"type a number and Enter, or wait {wait_s:.0f} s for the first one with a picture. "
+            "Later too, to change to another screen")
         n = keys.number(wait_s)
         if n and n <= len(screens):
             return n - 1
-    return 0
+    return None
+
+
+def with_a_picture(finder: Finder, screens: list[Screen], log) -> int:
+    """The first screen with a clear picture, or else the clearest. The strongest signal
+    can be an empty page, a protected video or a device that is no screen at all."""
+    for i, s in enumerate(screens):
+        if finder.survey(s) and (s.best.detail or 0.0) >= 1:
+            return i
+        if i + 1 < len(screens):
+            log(f"\nno clear picture on {s.name}, trying {screens[i + 1].name}")
+    return min(range(len(screens)), key=lambda i: screens[i].seconds_to_clear)
 
 
 def config_for(s: Screen, base: LiveConfig, rate_sps: float) -> LiveConfig:
@@ -157,13 +168,16 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             "with --mode and where it leaks with --freq.")
         return None
     at = min(pick, len(screens)) - 1 if pick else choose(screens, keys, log)
+    known = at is None and len(screens) > 1
+    at = with_a_picture(finder, screens, log) if known else at or 0
 
     end = None if max_seconds is None else time.monotonic() + max_seconds
     watch = Watch()
     before: tuple[int, float] | None = None
     while True:
         s = screens[at]
-        heard = finder.survey(s)
+        heard = known or finder.survey(s)
+        known = False
         sys.stderr.write("\n")
         if not heard:
             log(f"can't hear {s.name} any more, looking again")
