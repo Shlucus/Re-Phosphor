@@ -169,6 +169,16 @@ def _echo(s: Screen, of: Screen) -> bool:
         for b in of.sightings.values()) for a in s.sightings.values())
 
 
+def _double(s: Screen, of: Screen) -> bool:
+    """The same tones at a whole fraction of the line rate, and that rate explains them too. A
+    screen with the fast lines would leave its slow reading without every second copy."""
+    if _whole(s.timing.line_rate / of.timing.line_rate) < 2:
+        return False
+    tones = [(b.freq_hz + b.tone_hz, b.score) for b in of.sightings.values()]
+    return all(any(abs(a.freq_hz + a.tone_hz - f) < SAME_PPM * 1e-6 * f and score > 0.8 * a.score
+                   for f, score in tones) for a in s.sightings.values())
+
+
 @dataclass(frozen=True)
 class Hop:
     freq_hz: float
@@ -303,7 +313,8 @@ class Finder:
         """Seen at several multiples, once so clearly that chance is out, or twice in a row."""
         ok = [s for s in self.screens if s.twice or s.score > 1.5 * SURE or
               len(s.sightings) > 1 and _total(s) > 2.4 * SURE]
-        return sorted((s for s in ok if not any(_echo(s, o) for o in ok)), key=lambda s: -s.score)
+        return sorted((s for s in ok if not any(_echo(s, o) or _double(s, o) for o in ok)),
+                      key=lambda s: -s.score)
 
     def _again(self) -> None:
         """A second listen for what one sweep leaves open: chance does not come back at the same

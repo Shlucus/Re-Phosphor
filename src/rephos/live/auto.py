@@ -16,7 +16,7 @@ from dataclasses import replace
 import numpy as np
 
 from rephos.live.run import LiveConfig, run_clear
-from rephos.live.scan import Finder, Screen
+from rephos.live.scan import SURE, Finder, Screen
 
 
 def describe(s: Screen) -> str:
@@ -26,7 +26,12 @@ def describe(s: Screen) -> str:
     text = f"{size}  {t.refresh_hz:.2f} Hz  clock {s.ppm:+.1f} ppm  signal {s.score:.0f}  at {where}"
     if s.best.detail is not None:
         wait = s.seconds_to_clear
-        clear = "too weak here" if wait > 120 else f"clear in about {max(1, wait):.0f} s"
+        clear = f"clear in about {max(1, wait):.0f} s"
+        if wait > 120:
+            clear = "too weak here" if s.score < SURE else \
+                "not found: too weak, an empty page or copy-protected video"
+        elif s.best.detail < 1:             # little enough to be the frame around an empty page
+            clear = "maybe " + clear
         text += f"  picture {clear}"
     return text
 

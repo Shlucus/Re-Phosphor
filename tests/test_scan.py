@@ -142,6 +142,34 @@ def test_a_weak_copy_beside_a_strong_screen_is_not_a_screen() -> None:
     assert f.confirmed() == [strong, copy]
 
 
+def test_one_screen_is_not_also_the_mode_with_twice_the_lines() -> None:
+    def screen(mode: str, ppm: float, at: dict[int, float]) -> Screen:
+        clock = T[mode].pixel_clock_hz * (1 + ppm * 1e-6)
+        return Screen(mode, T[mode], ppm, {h: Sighting(h, h * clock, 0.0, score)
+                                           for h, score in at.items()}, twice=True)
+
+    finder = Finder(Room([]))
+    slow, fast = "1920x1080@60", "1920x1080@120"
+    finder.screens = [screen(slow, -4.1, {2: 9.5, 4: 8.5}), screen(fast, -4.3, {1: 7.1, 2: 8.3})]
+    assert [s.name for s in finder.confirmed()] == [slow]
+    # really 120 Hz: every second copy of the slow reading is missing
+    finder.screens = [screen(slow, -4.1, {4: 5.0}), screen(fast, -4.3, {2: 10.0})]
+    assert fast in [s.name for s in finder.confirmed()]
+    # another screen, with a clock of its own
+    finder.screens = [screen(slow, -4.1, {4: 9.0}), screen(fast, 3.0, {2: 9.0})]
+    assert len(finder.confirmed()) == 2
+
+
+def test_a_strong_signal_without_a_picture_is_not_promised() -> None:
+    def text(detail: float, score: float = 14.0) -> str:
+        at = {4: Sighting(4, 594e6, 0.0, score, detail=detail)}
+        return auto.describe(Screen("1920x1080@60", T["1920x1080@60"], 0.0, at))
+
+    assert "picture clear in about 1 s" in text(50.0)
+    assert "picture maybe clear" in text(0.07)
+    assert "copy-protected" in text(0.0) and "too weak here" in text(0.0, 7.0)
+
+
 def test_the_frame_around_a_picture_is_not_a_picture() -> None:
     # strong blanking, nothing of the content: 1. Content: 2
     room = Room([("800x600@60", 5.0, {14: (2.0, 0.0), 16: (0.5, 1.0)})], high_hz=700e6)
