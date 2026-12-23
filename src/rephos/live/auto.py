@@ -21,7 +21,7 @@ from rephos.live.mode import Timing
 from rephos.live.run import LiveConfig, run_clear, sidebar_of
 from rephos.live.scan import (
     BESIDE,
-    LOOK_S,
+    FAINT,
     SAME_PPM,
     SURE,
     Finder,
@@ -133,6 +133,31 @@ def choose(screens: list[Screen], keys: Keys, log, wait_s: float = 15.0) -> int 
         if n and n <= len(screens):
             return n - 1
     return None
+
+
+def nearest(finder: Finder, log) -> tuple[list[Screen], bool]:
+    """The first screen with a clear picture. Where none is clear, the clearest of those that turn up
+    while every common mode gets its turn: the first one found may be a monitor further away or no
+    screen at all. Without any picture all there are, the likeliest first. And: is one chosen."""
+    seen: list[Screen] = []
+    while True:
+        faint: list[Screen] = []
+        while (s := finder.another(pause=bool(faint))) is not None:
+            log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
+            if finder.survey(s, hasty=True) and (s.best.detail or 0.0) >= FAINT:
+                return [s], True
+            faint.append(s)
+        for s in faint:
+            if len(faint) > 1 or not s.has_picture:
+                finder.closer(s)
+        good = [s for s in faint if s.has_picture]
+        if good:
+            return [max(good, key=lambda s: s.best.detail)], True
+        for s in faint:
+            log(f"\nno clear picture on {s.name}, looking further")
+        seen += faint
+        if not finder.unfinished:
+            return sorted(seen, key=lambda s: (s.seconds_to_clear, -(s.best.detail or 0.0))), False
 
 
 def with_a_picture(finder: Finder, screens: list[Screen], log) -> int:
@@ -302,37 +327,15 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         sys.stderr.write("\n")
         return out
 
-    def nearest() -> list[Screen]:
-        """The first screen with a picture, or else all there are, the clearest first."""
-        nonlocal partial
-        log("looking for screens...")
-        seen: list[Screen] = []
-        later: list[Screen] = []             # faint: a longer look, but first those near by
-        done = False
-        while not done or later:
-            s = None if done else finder.another(pause=bool(later))
-            done = s is None and not finder.unfinished
-            if s is not None:
-                log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
-                if finder.survey(s, hasty=True) and not s.has_picture and s.best.looked_s <= LOOK_S:
-                    later.append(s)
-                    continue
-            elif later:
-                s = later.pop(0)
-                finder.closer(s)
-            else:
-                continue
-            if s.has_picture:
-                partial = True
-                log("\nthere may be more screens: "
-                    + ("press More screens" if sidebar else "--full-search lists them all first"))
-                return [s]
-            seen.append(s)
-            log(f"\nno clear picture on {s.name}, looking further")
-        return sorted(seen, key=lambda s: (s.seconds_to_clear, -(s.best.detail or 0.0)))
-
     known = first and not pick and not everything       # known: it was just measured
-    screens = nearest() if known else search()
+    if known:
+        log("looking for screens...")
+        screens, partial = nearest(finder, log)
+        if partial:
+            log("\nthere may be more screens: "
+                + ("press More screens" if sidebar else "--full-search lists them all first"))
+    else:
+        screens = search()
     while not screens:
         known = False
         log("no screen found. Move the antenna closer to the screen's cable, or say what it is "

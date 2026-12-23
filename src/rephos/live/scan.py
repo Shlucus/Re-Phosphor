@@ -564,7 +564,7 @@ class Finder:
         """Measures the picture itself at the multiples of the screen's clock. Also the way to pick
         again after moving: only this screen's own multiples, near its own clock. False if it is
         gone. everything: also those that a good one makes needless. only: just these multiples.
-        hasty: leaves a faint picture seen at one or two of them to closer()."""
+        hasty: leaves a faint picture to closer()."""
         every = multiples(screen.timing, self.low, self.high)
         # the strongest ones known so far first: up close one of them is good enough
         known = [s.harmonic for s in sorted(screen.sightings.values(), key=_promise)
@@ -613,7 +613,7 @@ class Finder:
             for h, s in old.items():        # a weak tone is not heard every time
                 if h % 5 and s.detail is None and h not in found:
                     found[h] = replace(s, detail=0.0)
-            if hasty and len(found) < 3:
+            if hasty:
                 self._retime(screen)
             else:
                 self.closer(screen)

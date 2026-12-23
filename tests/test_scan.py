@@ -352,6 +352,24 @@ def test_a_faint_screen_waits_for_the_ones_near_by_but_not_for_ever() -> None:
     assert not first.has_picture and any("longer look" in m for m in said)
 
 
+@pytest.mark.parametrize("other, wanted, clear", [
+    ((0.15, 0.3), (0.12, 1.0), False),       # both faint: the clearer one, not the first
+    ((0.2, 0.3), (0.4, 1.0), True),          # close by: no longer look needed
+    ((0.3, 0.0), (0.12, 0.6), False),        # a strong one that shows nothing
+])
+def test_the_first_screen_found_does_not_win_by_being_first(other, wanted, clear) -> None:
+    room = Room([("1920x1080@60", -49.0, {2: other, 3: other}),
+                 ("800x600@60", -11.0, {9: wanted, 11: wanted, 12: wanted})])
+    said: list[str] = []
+    finder = Finder(room, SOME)
+    finder.log = said.append
+    screens, chosen = auto.nearest(finder, said.append)
+    found = [m for m in said if "found" in m]
+    assert "1920x1080" in found[0]
+    assert chosen and [s.name for s in screens] == ["800x600@60"]
+    assert clear != any("longer look" in m for m in said)
+
+
 def test_rare_modes_wait_when_a_screen_is_there_without_a_clear_picture() -> None:
     """Better to show the one that was found than to search on for minutes."""
     room = Room([("800x600@60", 5.0, {7: (0.1, 0.0), 13: (0.1, 0.0)})], high_hz=1000e6)
