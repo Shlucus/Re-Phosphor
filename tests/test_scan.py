@@ -273,6 +273,26 @@ def test_live_shows_the_screen_with_a_picture_not_the_strongest() -> None:
     assert shown.name == "1280x720@60"
 
 
+def test_live_shows_the_first_screen_without_searching_on() -> None:
+    def show(contrast: float) -> tuple[str, int, list[str]]:
+        room = Room([("1280x720@60", 5.0, {2: (0.3, contrast), 3: (0.3, contrast)}),
+                     ("800x600@60", -12.0, {3: (0.12, 1.0), 4: (0.12, 1.0)})], high_hz=250e6)
+        finder = Finder(room, {m: T[m] for m in ("800x600@60", "1280x720@60")})
+        said: list[str] = []
+        looked = []
+        sweep = finder.sweep
+        finder.sweep = lambda **kw: looked.append(kw["first"]) or sweep(**kw)
+        shown = auto.run_auto(finder, [Window()], max_seconds=3, log=said.append, first=True)
+        return shown.name, len(looked), said
+
+    name, searches, said = show(1.0)
+    assert name == "1280x720@60" and searches == 1
+    assert any("--full-search" in m for m in said)
+    # nothing to see on the first one found: all of them after all
+    name, searches, _ = show(0.0)
+    assert name == "800x600@60" and searches == 2
+
+
 # ---- radios
 
 

@@ -103,6 +103,19 @@ def test_the_radio_follows_the_sidebar() -> None:
     assert all(len(s.samples) == BINS * PIECES for s in strip.seen)
 
 
+def test_first_screen_comes_at_once_and_the_others_when_asked() -> None:
+    both = {n: T[n] for n in ("800x600@60", "1280x720@60")}
+    room = Room([("800x600@60", -12.0, {3: (0.2, 1.0), 4: (0.2, 1.0), 6: (0.2, 1.0)}),
+                 ("1280x720@60", 20.0, {2: (0.2, 1.0), 3: (0.2, 1.0)})], high_hz=290e6)
+    strip = Strip([Request("search"), Request("screen", 0), Request("screen", 1)], pictures=2)
+    run_auto(Finder(room, both), [Window(strip)], LiveConfig(), first=True)
+    quick, full = strip.told[:2]
+    assert quick.partial and len(quick.screens) == 1
+    assert not full.partial and sorted(full.screens) == sorted(both)
+    assert full.screens[full.screen] == quick.screens[0]         # still the same one on show
+    assert {t.screens[t.screen] for t in strip.told[2:]} == set(both)
+
+
 def test_nothing_found_can_be_looked_for_again() -> None:
     room, strip = Room([], high_hz=290e6), Strip([])
     said = []

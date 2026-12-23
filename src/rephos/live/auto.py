@@ -19,7 +19,7 @@ import numpy as np
 
 from rephos.live.mode import Timing
 from rephos.live.run import LiveConfig, run_clear, sidebar_of
-from rephos.live.scan import BESIDE, CLEAR, SURE, Finder, Screen, Sighting, multiples
+from rephos.live.scan import BESIDE, CLEAR, SAME_PPM, SURE, Finder, Screen, Sighting, multiples
 from rephos.live.sidebar import Mark, Request, Tuning
 
 
@@ -207,8 +207,9 @@ class Shown:
 
 def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s: float = 30.0,
              max_seconds: float | None = None, pick: int | None = None, log=None,
-             everything: bool = False) -> Screen | None:
-    """pick: number of the screen in the list, from 1 (default: ask, or take the strongest)."""
+             everything: bool = False, first: bool = False) -> Screen | None:
+    """pick: number of the screen in the list, from 1 (default: ask, or take the first one with a
+    picture). first: show the first screen found at once, without a search for the others."""
     log = log or (lambda m: print(m, flush=True))
     radio, base, keys = finder.radio, base or LiveConfig(), Keys()
     sidebar, mine = sidebar_of(sinks), threading.current_thread()
@@ -226,16 +227,29 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         if not alive():
             raise KeyboardInterrupt          # window closed while looking around
 
-    def search() -> list[Screen]:
+    def search(first: bool = False) -> list[Screen]:
+        nonlocal partial
+        partial = first
         log("looking for screens...")
         finder.screens = []
-        found = finder.sweep(everything=everything,
-                             found=lambda s: log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)"))
+        out = finder.sweep(everything=everything, first=first,
+                           found=lambda s: log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)"))
         sys.stderr.write("\n")
-        return found
+        return out
 
     finder.log = progress
-    screens = search()
+    partial = False                          # stopped at the first screen: there may be more
+    first = first and not pick and not everything
+    screens = search(first)
+    known = first and len(screens) > 0       # known: it was just measured
+    if known:
+        screens = screens[:1]
+        if finder.survey(screens[0]) and (screens[0].best.detail or 0.0) >= PICTURE:
+            log("\nthere may be more screens: "
+                + ("press More screens" if sidebar else "--full-search lists them all first"))
+        else:
+            log(f"\nno clear picture on {screens[0].name}, looking for all screens")
+            known, screens = False, search()
     while not screens:
         log("no screen found. Move the antenna closer to the screen's cable, or say what it is "
             "with --mode and where it leaks with --freq.")
@@ -247,24 +261,25 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
                 return None                  # window closed
             time.sleep(0.05)
         screens = search()
-    at = min(pick, len(screens)) - 1 if pick else choose(screens, keys, log)
-    picked = at is None and len(screens) > 1
-    at = with_a_picture(finder, screens, log) if picked else at or 0
+    at = 0 if known else min(pick, len(screens)) - 1 if pick else choose(screens, keys, log)
+    if at is None and len(screens) > 1:
+        at, known = with_a_picture(finder, screens, log), True
+    at = at or 0
     shown = Shown(finder, screens[at])
-    if picked:
+    if known:
         shown.heard = dict(shown.screen.sightings)
 
     end = None if max_seconds is None else time.monotonic() + max_seconds
     watch = Watch()
     before: tuple[int, float] | None = None
-    moved, known = False, picked             # known: it was just measured
+    moved = False
 
     def tell() -> None:
         if sidebar is not None:
             sidebar.tuned(Tuning(
                 radio.freq_hz, shown.at.harmonic, shown.at.gain_db, shown.marks(), finder.low,
                 finder.high, radio.max_gain_db, max_s, [s.name for s in screens], at,
-                automatic=shown.by_hand is None))
+                automatic=shown.by_hand is None, partial=partial))
 
     def act(asked: Request) -> None:
         """Does what the user wants, up to showing the picture again."""
@@ -279,9 +294,12 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         elif asked.what == "measure":
             shown.measure()
         elif asked.what in ("screen", "search"):
-            if asked.what == "search":
+            at = int(asked.value)
+            if asked.what == "search":       # stays with the screen on show, if it is still there
+                old = shown.screen
                 screens = search() or screens
-            at = min(int(asked.value), len(screens) - 1)
+                at = next((i for i, s in enumerate(screens) if s.name == old.name
+                           and abs(s.ppm - old.ppm) < SAME_PPM), 0)
             shown = Shown(finder, screens[at])
         watch, before = Watch(), None
 

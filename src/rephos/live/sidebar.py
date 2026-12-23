@@ -52,6 +52,7 @@ class Tuning:
     longest_s: float = 30.0
     screens: Sequence[str] = ()
     screen: int = 0
+    partial: bool = False           # the search stopped at the first screen: there may be more
     automatic: bool | None = None   # None: there is no automatic to go back to
 
 
@@ -283,6 +284,7 @@ class Sidebar:
                 b.configure(fg=TEXT if on else OFF)
         self.auto.configure(bg=LOCKED if t.automatic else LINE,
                             fg=BACK if t.automatic else OFF if t.automatic is None else TEXT)
+        self.search.configure(text="More screens" if t.partial else "Find screens")
         for b in (self.search, self.measure):
             b.configure(fg=OFF if t.automatic is None else TEXT)
         self._draw_range()

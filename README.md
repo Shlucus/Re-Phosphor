@@ -59,7 +59,8 @@ menu. `./install.sh` again updates it after a `git pull`, `./install.sh --remove
 Windows and macOS: `pipx install git+https://github.com/Shlucus/Re-Phosphor`.
 
 ```bash
-rephos                         # find the screens in reach, pick one, show it and follow it
+rephos                         # find a screen, show it and follow it
+rephos live --full-search      # list every screen in reach first, then pick one
 rephos scan --pictures found/  # just list them, with a small picture of each
 ```
 
@@ -68,7 +69,9 @@ their pixel clocks for the steady tone every HDMI link leaks, which is much easi
 picture. Screens of the same kind are told apart by the few ppm their clocks differ. The chosen one
 is then shown at the frequency where its picture (not just its tone) stands out most, with as much
 gain as the radio takes. When the antenna moves and the signal fades, frequency and gain are picked
-again for the same screen. With several screens, type a number and Enter to change.
+again for the same screen. The first screen with a picture is shown at once; `--full-search` lists every
+screen first (about half a minute more), and so does More screens in the window. Then step through
+them with Screen, or type a number and Enter.
 
 The strip beside the picture shows what the radio hears. On top is the band it is tuned to, live,
 with the tone the picture is locked on in green. Below is every multiple of the screen's pixel clock:
@@ -82,7 +85,8 @@ picture. A strong signal alone does not make one. Click a bar to go there.
 | Average | `[`, `]` | longest averaging: longer is cleaner, shorter follows faint changes sooner |
 | Automatic | `a` | back to picking band and gain by itself, after you set one by hand |
 | Measure all | | listen at every multiple once, which takes some seconds |
-| Find screens, Save picture | | search again; a `.png` in the current folder |
+| More screens / Find screens | | search for every screen in reach |
+| Save picture | | a `.png` in the current folder |
 
 Tab hides the strip, `--no-sidebar` leaves it out. With `--freq` there is no search, so only the band
 in use is measured, and a recording (`--file`) can only change its averaging.
