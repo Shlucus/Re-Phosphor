@@ -438,6 +438,7 @@ class Finder:
             s = max(screen.sightings.values(), key=lambda s: s.score)
             self.radio.tune(s.freq_hz, s.gain_db)
             x = cu8_to_complex(self.radio.read(seconds))
+            self._follow(x, s, screen)
             as_fast = replace(s, harmonic=s.harmonic // q)
             folder = _fold(x, self.radio.rate_sps, as_fast, self.timings[name])
             if folder is None:
@@ -453,9 +454,19 @@ class Finder:
                 screen.name, screen.timing, screen.others = name, self.timings[name], []
                 return
 
+    def _follow(self, x: np.ndarray, s: Sighting, screen: Screen) -> None:
+        """A radio that warms up moves by a frame-rate step within seconds, and one step beside the
+        tone an empty screen looks full of detail."""
+        fs = self.radio.rate_sps
+        ppm = ((s.freq_hz + s.tone_hz) / s.harmonic / screen.timing.pixel_clock_hz - 1) * 1e6
+        for t in Spectrum(x[:int(0.3 * fs)], fs).tones(s.freq_hz, screen.timing, s.harmonic, ppm,
+                                                       50.0, SAME_PPM) if len(x) else []:
+            s.tone_hz = t.hz
+
     def _measure(self, s: Sighting, seconds: float, screen: Screen) -> None:
         self.radio.tune(s.freq_hz, s.gain_db)
         x = cu8_to_complex(self.radio.read(seconds))
+        self._follow(x, s, screen)
         s.detail, name = measure(x, self.radio.rate_sps, s, screen,
                                  {n: self.timings[n] for n in (screen.name, *screen.others)})
         if s.detail > 0.1 and name != screen.name:       # same clock, other picture size

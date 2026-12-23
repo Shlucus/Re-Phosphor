@@ -153,6 +153,16 @@ def test_the_frame_around_a_picture_is_not_a_picture() -> None:
     assert seen[14].detail is None or seen[14].detail < 0.1 * seen[16].detail
 
 
+def test_a_radio_that_drifts_does_not_see_detail_on_an_empty_screen() -> None:
+    mode = "800x600@60"
+    finder = Finder(Room([(mode, 0.0, {14: (0.5, 0.0)})]), {mode: T[mode]})
+    freq = 14 * T[mode].pixel_clock_hz
+    s = Sighting(14, freq + 2e5, -2e5 + 70.0, 15.0, 9.0, 40.0)      # 70 Hz ago
+    finder._measure(s, 1.2, Screen(mode, T[mode], 0.0))
+    assert abs(s.tone_hz + 2e5) < 5
+    assert s.detail < 0.1
+
+
 class Window:
     def __init__(self) -> None:
         self.frames = 0
