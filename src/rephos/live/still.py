@@ -24,10 +24,10 @@ from functools import lru_cache
 from typing import NamedTuple
 
 import numpy as np
-from scipy.fft import fft, fft2, ifft, ifft2
+from scipy.fft import fft, ifft
 from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, uniform_filter1d
 
-C_VERSION = 3
+C_VERSION = 4
 try:
     from rephos.live import _clear as compiled
     if getattr(compiled, "VERSION", 0) != C_VERSION:
@@ -96,7 +96,7 @@ class CarrierFinder:
         df = self.fs / n
         near = max(1, round(20 / df) | 1)
         p = convolve1d(p, np.ones(near), mode="wrap")
-        total = float(np.median(self.power)) * n
+        total = float(np.median(self.power[::7])) * n        # of a million, more than enough
         frame = (self.freq + tone_hz) / self.harmonic / self.h_total / self.v_total
         out: list[float] = []
         while len(out) < most:
@@ -169,8 +169,7 @@ class Rider:
         turns = np.unwrap(np.angle(smooth[:used + 1])) / (2 * np.pi)
         if self.angle is not None:
             turns += round(self.angle - turns[0])
-        y = body[:used] * fine
-        y *= (steps[:used] * np.exp(-2j * np.pi * turns[:used])).astype(np.complex64)[:, None]
+        y = turned(body[:used], fine, steps[:used] * np.exp(-2j * np.pi * turns[:used]))
         out, k = [], self.steps
         ends = turns[np.minimum(np.arange(count + 1) * k, len(turns) - 1)]
         for i in range(count):
@@ -211,6 +210,7 @@ def _taps(parts: int = 128, wide: int = 8) -> np.ndarray:
 
 
 TAPS = _taps()
+TAPS_IQ = np.repeat(TAPS, 2, axis=1)         # the same, for I and Q beside each other
 
 
 def fold(x: np.ndarray, out: np.ndarray, start: float, step: float) -> None:
@@ -219,18 +219,32 @@ def fold(x: np.ndarray, out: np.ndarray, start: float, step: float) -> None:
     each sample in its nearest bin would move the picture to and fro by up to half a bin while the
     two drift past each other."""
     if compiled is not None:
-        compiled.fold(x, out, TAPS, start, step)
+        compiled.fold(x, out, TAPS_IQ, start, step)
         return
     parts, wide = TAPS.shape
     first = int(np.ceil(start - 0.5 * step - 0.5))
-    at = (np.arange(int(len(x) * step) + 2) + first + 0.5 - start) / step
-    at = at[at < len(x) - 0.5]
-    near = np.floor(at).astype(int)
+    # places as whole numbers of 2^-40 samples, as the C version has them, so both round alike
+    one = 1 << 40
+    here, go = int(((first + 0.5 - start) / step + 2) * one), int(1 / step * one)
+    at = here + go * np.arange(max(0, -((here - int((len(x) + 1.5) * one)) // go)))
+    near, part = (at >> 40) - 2, ((at & (one - 1)) * parts) >> 40
     read = np.clip(near[:, None] + np.arange(wide) - (wide // 2 - 1), 0, len(x) - 1)
-    y = (x[read] * TAPS[np.minimum(((at - near) * parts).astype(int), parts - 1)]).sum(1)
+    y = (x[read] * TAPS[part]).sum(1)
     b = (first + np.arange(len(at))) % len(out)
     count = np.maximum(np.bincount(b, minlength=len(out)), 1)
     out[:] = (np.bincount(b, y.real, len(out)) + 1j * np.bincount(b, y.imag, len(out))) / count
+
+
+def turned(x: np.ndarray, fine: np.ndarray, coarse: np.ndarray) -> np.ndarray:
+    """x * fine[sample in the row] * coarse[row]"""
+    coarse = coarse.astype(np.complex64)
+    if compiled is None:
+        y = x * fine
+        y *= coarse[:, None]
+        return y
+    y = np.empty(x.shape, np.complex64)
+    compiled.turn(np.ascontiguousarray(x, np.complex64), y, fine, coarse)
+    return y
 
 
 def _box(a: np.ndarray, size: int) -> np.ndarray:
@@ -417,6 +431,16 @@ def _smooth(a: np.ndarray, sigma: float) -> np.ndarray:
     return gaussian_filter1d(a.real, sigma) + 1j * gaussian_filter1d(a.imag, sigma)
 
 
+def _windows(a: np.ndarray, rows: int, cols: int) -> np.ndarray:
+    """Sum of the rows x cols window that starts at each place, wrapping around. Running sums: two
+    additions a place, however large the window."""
+    for axis, n in ((0, rows), (1, cols)):
+        a = np.moveaxis(a, axis, 0)
+        total = np.cumsum(np.concatenate([np.zeros_like(a[:1]), a, a[:n]]), 0)
+        a = np.moveaxis(total[n:n + len(a)] - total[:len(a)], 0, axis)
+    return a
+
+
 class BlankingFinder:
     """Where the picture starts in the raster: the blanking is the L-shaped area that keeps one
     complex level, whatever is on the screen. One plain page can have a larger even area than that,
@@ -426,21 +450,21 @@ class BlankingFinder:
 
     def __init__(self, shape: tuple[int, int], h_blank: float, v_blank: int) -> None:
         vt, nc = shape
-        mask = np.ones(shape)
-        mask[:vt - v_blank, :nc - max(1, round(h_blank * nc))] = 0
-        self.inside = mask.sum()
-        self.mask = np.conj(fft2(mask))
+        self.active = vt - v_blank, nc - max(1, round(h_blank * nc))
+        self.inside = vt * nc - self.active[0] * self.active[1]
         self.origin: tuple[int, int] | None = None
         self.against: np.ndarray | float = 0.0
 
     def look(self, raster: np.ndarray) -> tuple[int, int]:
         """(row, bin) where the active picture starts, from this raster and the ones before."""
-        power = raster.real ** 2 + raster.imag ** 2
-        s, p = (ifft2(fft2(x.astype(np.complex128)) * self.mask) for x in (raster, power))
+        power = raster.real.astype(float) ** 2 + raster.imag.astype(float) ** 2
+        # over the blanking, if the picture started at each row and bin: all but the picture
+        whole, all_power = raster.sum(dtype=complex), power.sum()
+        s = whole - _windows(raster.astype(np.complex128), *self.active)
+        p = all_power - _windows(power, *self.active)
         inside, out = self.inside, raster.size - self.inside
-        var = np.maximum(p.real / inside - np.abs(s / inside) ** 2, 1e-30)
-        rest = np.maximum((power.sum(dtype=float) - p.real) / out
-                          - np.abs((raster.sum(dtype=complex) - s) / out) ** 2, 1e-30)
+        var = np.maximum(p / inside - np.abs(s / inside) ** 2, 1e-30)
+        rest = np.maximum((all_power - p) / out - np.abs((whole - s) / out) ** 2, 1e-30)
         against = inside * np.log(var) + out * np.log(rest)
         self.against = self.KEEP * self.against + (against - against.min())
         y, x = np.unravel_index(int(self.against.argmin()), raster.shape)
@@ -464,7 +488,8 @@ class Notch:
     def __init__(self, fs: float, tones: list[float]) -> None:
         self.fs, self.tones = fs, list(tones)
 
-    def clean(self, x: np.ndarray) -> np.ndarray:
+    def clean(self, x: np.ndarray, keep: bool = True) -> np.ndarray:
+        """keep: False if nobody needs x as it was."""
         m = self.STEP
         n = len(x) // m
         if not self.tones or n < 8:
@@ -474,12 +499,18 @@ class Notch:
         # all tones in one go: (looks, samples) x (samples, tones) and back
         fine = np.exp(-2j * np.pi / self.fs * np.outer(np.arange(m), f)).astype(np.complex64)
         coarse = np.exp(-2j * np.pi * (np.outer(np.arange(n), f * m / self.fs) % 1))
-        x = x.copy()
+        if keep:
+            x = x.copy()
         body = x[:n * m].reshape(n, m)
         level = (body @ fine) / m * coarse
         level = (uniform_filter1d(level.real, size, axis=0, mode="reflect")
                  + 1j * uniform_filter1d(level.imag, size, axis=0, mode="reflect"))
-        body -= (level * np.conj(coarse)).astype(np.complex64) @ np.conj(fine).T
+        back = (level * np.conj(coarse)).astype(np.complex64)
+        if compiled is None or len(f) > 2:         # many at once are what BLAS is made for
+            body -= back @ np.conj(fine).T
+        else:
+            for i in range(len(f)):
+                compiled.less(body, fine[:, i].copy(), back[:, i].copy())
         if n > 2 * size:           # follow them when they wander
             turn = np.angle((np.conj(level[:-size]) * level[size:]).sum(0))
             self.tones = list(f + 0.5 * turn * self.fs / (2 * np.pi * size * m))

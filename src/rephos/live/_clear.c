@@ -38,14 +38,15 @@ static void box_rows(const float *ONLY x, float *ONLY out, N h, N w, N size, flo
     }
 }
 
-/* a row with `half` more bins at both ends */
-static void around(const float *ONLY x, float *ONLY line, N w, N half) {
+/* a row with `half` more bins at both ends; returns where the row itself starts in `line` */
+static const float *around(const float *ONLY x, float *ONLY line, N w, N half) {
     N c;
     for (c = 0; c < half; c++) {
         line[c] = x[wrap(c - half, w)];
         line[half + w + c] = x[wrap(c, w)];
     }
     memcpy(line + half, x, w * sizeof *x);
+    return line + half;
 }
 
 /* mean over `size` (odd) bins, in place; line: w + size floats */
@@ -125,7 +126,7 @@ static PyObject *clean(PyObject *self, PyObject *args) {
     Py_buffer x, var, out;
     PyObject *levels;
     N h, w, i, r, c, count;
-    float *a, *low, *mid, *p, *q, *line;
+    float *a, *low, *mid, *p, *q, *line, *wide;
     float *sum;
     if (!PyArg_ParseTuple(args, "y*y*w*nnO!", &x, &var, &out, &h, &w, &PyTuple_Type, &levels))
         return NULL;
@@ -139,8 +140,10 @@ static PyObject *clean(PyObject *self, PyObject *args) {
     a = malloc(8 * h * w); low = malloc(8 * h * w); mid = malloc(8 * h * w);
     p = malloc(4 * h * w); q = malloc(4 * h * w);
     line = malloc((w + 64) * sizeof *line); sum = malloc(w * sizeof *sum);
-    if (bad || !a || !low || !mid || !p || !q || !line || !sum) {
-        free(a); free(low); free(mid); free(p); free(q); free(line); free(sum);
+    for (i = 0, r = 0; i < count && !bad; i++) r = r > (N)lv[i][1] ? r : (N)lv[i][1];
+    wide = malloc((w + r + 1) * 2 * sizeof *wide);
+    if (bad || !wide || !a || !low || !mid || !p || !q || !line || !sum) {
+        free(a); free(low); free(mid); free(p); free(q); free(line); free(wide); free(sum);
         PyBuffer_Release(&x); PyBuffer_Release(&var); PyBuffer_Release(&out);
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "clean: sizes do not fit");
         return NULL;
@@ -161,14 +164,10 @@ static PyObject *clean(PyObject *self, PyObject *args) {
         }
         if (side)
             for (r = 0; r < h; r++) {
-                const float *m = mid + 2 * w * r;
+                const float *ONLY m = around(mid + 2 * w * r, wide, 2 * w, 2 * side);
                 float *ONLY l = low + 2 * w * r;
-                for (c = 0; c < w; c++) {
-                    N u = 2 * (c < side ? c - side + w : c - side);
-                    N d = 2 * (c + side < w ? c + side : c + side - w);
-                    l[2 * c] = 0.25f * (m[u] + m[d]) + 0.5f * m[2 * c];
-                    l[2 * c + 1] = 0.25f * (m[u + 1] + m[d + 1]) + 0.5f * m[2 * c + 1];
-                }
+                for (c = 0; c < 2 * w; c++)
+                    l[c] = 0.25f * (m[c - 2 * side] + m[c + 2 * side]) + 0.5f * m[c];
             }
         else { float *t = low; low = mid; mid = t; }
         take(a, low, p, h * w);
@@ -179,7 +178,7 @@ static PyObject *clean(PyObject *self, PyObject *args) {
     }
     for (c = 0; c < 2 * h * w; c++) o[c] += a[c];
     Py_END_ALLOW_THREADS
-    free(a); free(low); free(mid); free(p); free(q); free(line); free(sum);
+    free(a); free(low); free(mid); free(p); free(q); free(line); free(wide); free(sum);
     PyBuffer_Release(&x); PyBuffer_Release(&var); PyBuffer_Release(&out);
     Py_RETURN_NONE;
 }
@@ -249,7 +248,7 @@ static PyObject *surprise(PyObject *self, PyObject *args) {
         if (rows > 1) box_rows(from, z, t, w, rows, sum);
         else memcpy(z, from, 4 * n);
         if (bins > 1) box_bins(z, t, w, bins, line);
-        if (rows > 1 || bins > 1) {        /* patches that are only partly old enough to compare */
+        if (ons < n && (rows > 1 || bins > 1)) {   /* patches only partly old enough to compare */
             if (rows > 1) box_rows(on, part, t, w, rows, sum);
             else memcpy(part, on, 4 * n);
             if (bins > 1) box_bins(part, t, w, bins, line);
@@ -257,13 +256,17 @@ static PyObject *surprise(PyObject *self, PyObject *args) {
         }
         for (few = 0, k = 0, c = 0; c < n; c++)
             if (on[c] > 0 && k++ % 3 == 0) y[few++] = z[c];
-        double b = kth(y, few, (N)(0.15 * (few - 1) + 0.5));
-        double a = kth(y, few, (N)(0.05 * (few - 1) + 0.5));
+        N at = (N)(0.15 * (few - 1) + 0.5);
+        double b = kth(y, few, at);
+        double a = kth(y, at + 1, (N)(0.05 * (few - 1) + 0.5));     /* everything smaller is there now */
         float zero = (float)fmax(1.0, b / mid);
         float by = (float)(1.0 / fmax(1.0, (b - a) / (mid - low)));
         float scale = (float)(6 / (top - 1 - log(top)));
         float least = 1;                   /* no need for the logarithm of what stays below */
         while (scale * (least - 1 - logf(least)) < (float)st[0] - 1) least += 0.01f;
+        N hits = 0;                        /* mostly there are none, and then nothing changes */
+        for (c = 0; c < n; c++) hits += 1 + (z[c] - zero) * by > least;
+        if (!hits) continue;
         for (c = 0; c < n; c++) {
             float v = 1 + (z[c] - zero) * by;
             z[c] = on[c] > 0 && v > least ? scale * (v - 1 - logf(v)) : 0;
@@ -286,9 +289,28 @@ static PyObject *surprise(PyObject *self, PyObject *args) {
     return PyFloat_FromDouble(enough);
 }
 
+/* sum over k of t[k] * p[k] and t[k + 1] * p[k + 1], k even: one weighted I and one Q */
+#if defined(__GNUC__)
+typedef float Four __attribute__((vector_size(16), aligned(4), may_alias));
+static inline void weigh(const float *t, const float *p, float *ONLY o) {
+    const Four *a = (const Four *)t, *b = (const Four *)p;
+    Four sum = a[0] * b[0] + a[1] * b[1] + (a[2] * b[2] + a[3] * b[3]);
+    o[0] += sum[0] + sum[2];
+    o[1] += sum[1] + sum[3];
+}
+#else
+static void weigh(const float *t, const float *p, float *ONLY o) {
+    int k;
+    for (k = 0; k < 16; k += 2) {
+        o[0] += t[k] * p[k];
+        o[1] += t[k + 1] * p[k + 1];
+    }
+}
+#endif
+
 /* fold(x, out, taps, start, step): the signal at the middle of every bin it passes, averaged where it
  * passes one more than once. Sample i sits at bin start + step * i, mod bins. taps: one row of WIDE
- * weights for every part of the way from one sample to the next */
+ * weights for every part of the way from one sample to the next, each weight twice (for I and Q) */
 #define WIDE 8
 static PyObject *fold(PyObject *self, PyObject *args) {
     Py_buffer x, out, taps;
@@ -298,9 +320,10 @@ static PyObject *fold(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "y*w*y*dd", &x, &out, &taps, &start, &step)) return NULL;
     n = x.len / 8;
     bins = out.len / 8;
-    parts = taps.len / (4 * WIDE);
+    parts = taps.len / (8 * WIDE);
     seen = n > 0 && bins > 0 && parts > 0 && start >= 0 && step > 0 && step < bins
            && n * step / bins + 2 < 255         /* counted in bytes */
+           && n < 1 << 21 && parts <= 1024      /* and places fit in 64 bits */
            ? calloc(bins, 1) : NULL;
     if (!seen) {
         PyBuffer_Release(&x); PyBuffer_Release(&out); PyBuffer_Release(&taps);
@@ -313,26 +336,26 @@ static PyObject *fold(PyObject *self, PyObject *args) {
     double first = ceil(start - 0.5 * step - 0.5), at = (first + 0.5 - start) / step, by = 1 / step;
     N b = (N)fmod(first + bins, (double)bins), k;
     memset(o, 0, 8 * bins);
-    for (i = 0;; i++) {
-        double here = at + by * i;
-        if (here >= n - 0.5) break;
-        N from = (N)floor(here), part = (N)((here - from) * parts);
-        const float *t = table + WIDE * (part < parts ? part : parts - 1);
-        float re = 0, im = 0;
+    /* the place among the samples as a whole number of 2^-40ths: exact enough for any piece, and a
+     * shift gives the sample before it (it starts above -2) */
+    const long long one = 1LL << 40;
+    long long here = (long long)((at + 2) * one), go = (long long)(by * one);
+    const long long end = (long long)((n + 1.5) * one);
+    for (; here < end; here += go) {
+        N from = (N)(here >> 40) - 2;
+        const float *t = table + 2 * WIDE * (N)(((here & (one - 1)) * parts) >> 40), *p;
+        float ends[2 * WIDE];
         from -= WIDE / 2 - 1;
-        if (from >= 0 && from + WIDE <= n)
-            for (k = 0; k < WIDE; k++) {
-                re += t[k] * v[2 * (from + k)];
-                im += t[k] * v[2 * (from + k) + 1];
-            }
-        else                                    /* past an end: the last sample there */
+        p = v + 2 * from;
+        if (from < 0 || from + WIDE > n) {      /* past an end: the last sample there */
             for (k = 0; k < WIDE; k++) {
                 N at_end = from + k < 0 ? 0 : from + k < n ? from + k : n - 1;
-                re += t[k] * v[2 * at_end];
-                im += t[k] * v[2 * at_end + 1];
+                ends[2 * k] = v[2 * at_end];
+                ends[2 * k + 1] = v[2 * at_end + 1];
             }
-        o[2 * b] += re;
-        o[2 * b + 1] += im;
+            p = ends;
+        }
+        weigh(t, p, o + 2 * b);
         seen[b]++;
         if (++b == bins) b = 0;
     }
@@ -341,6 +364,62 @@ static PyObject *fold(PyObject *self, PyObject *args) {
     Py_END_ALLOW_THREADS
     free(seen);
     PyBuffer_Release(&x); PyBuffer_Release(&out); PyBuffer_Release(&taps);
+    Py_RETURN_NONE;
+}
+
+/* turn(x, out, fine, coarse): out = x * fine[sample in the row] * coarse[row], all complex64 */
+static PyObject *turn(PyObject *self, PyObject *args) {
+    Py_buffer x, out, fine, coarse;
+    N m, n, i, k;
+    int ok;
+    if (!PyArg_ParseTuple(args, "y*w*y*y*", &x, &out, &fine, &coarse)) return NULL;
+    m = fine.len / 8;
+    n = coarse.len / 8;
+    ok = m > 0 && x.len == 8 * m * n && out.len == x.len;
+    if (ok) {
+        Py_BEGIN_ALLOW_THREADS
+        const float *ONLY f = fine.buf, *c = coarse.buf;
+        for (i = 0; i < n; i++) {
+            const float *ONLY v = (const float *)x.buf + 2 * m * i;
+            float *ONLY o = (float *)out.buf + 2 * m * i;
+            float a = c[2 * i], b = c[2 * i + 1];
+            for (k = 0; k < m; k++) {
+                float re = f[2 * k] * a - f[2 * k + 1] * b, im = f[2 * k] * b + f[2 * k + 1] * a;
+                o[2 * k] = v[2 * k] * re - v[2 * k + 1] * im;
+                o[2 * k + 1] = v[2 * k] * im + v[2 * k + 1] * re;
+            }
+        }
+        Py_END_ALLOW_THREADS
+    } else PyErr_SetString(PyExc_ValueError, "turn: sizes do not fit");
+    PyBuffer_Release(&x); PyBuffer_Release(&out); PyBuffer_Release(&fine); PyBuffer_Release(&coarse);
+    if (!ok) return NULL;
+    Py_RETURN_NONE;
+}
+
+/* less(x, tone, level): x -= conj(tone[sample in the row]) * level[row], all complex64, in place */
+static PyObject *less(PyObject *self, PyObject *args) {
+    Py_buffer x, tone, level;
+    N m, n, i, k;
+    int ok;
+    if (!PyArg_ParseTuple(args, "w*y*y*", &x, &tone, &level)) return NULL;
+    m = tone.len / 8;
+    n = level.len / 8;
+    ok = m > 0 && x.len == 8 * m * n;
+    if (ok) {
+        Py_BEGIN_ALLOW_THREADS
+        const float *ONLY t = tone.buf, *l = level.buf;
+        for (i = 0; i < n; i++) {
+            float *ONLY o = (float *)x.buf + 2 * m * i;
+            float a = l[2 * i], b = l[2 * i + 1];
+            for (k = 0; k < m; k++) {
+                o[2 * k] -= t[2 * k] * a + t[2 * k + 1] * b;
+                o[2 * k + 1] -= t[2 * k] * b - t[2 * k + 1] * a;
+            }
+        }
+        Py_END_ALLOW_THREADS
+    } else PyErr_SetString(PyExc_ValueError, "less: sizes do not fit");
+    PyBuffer_Release(&x); PyBuffer_Release(&tone); PyBuffer_Release(&level);
+    if (!ok) return NULL;
     Py_RETURN_NONE;
 }
 
@@ -394,10 +473,51 @@ static PyObject *differ(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* energies(x, out, slope, rows, bins, rows per tile): mean power of x over the rows of each tile, and of
+ * the difference between its neighbours to the right and left */
+static PyObject *energies(PyObject *self, PyObject *args) {
+    Py_buffer x, out, slope;
+    N h, w, tile, r, c, k, t;
+    int ok;
+    if (!PyArg_ParseTuple(args, "y*w*w*nnn", &x, &out, &slope, &h, &w, &tile)) return NULL;
+    t = tile > 0 ? (h + tile - 1) / tile : 0;
+    float *line = malloc((w > 0 ? w + 2 : 1) * 2 * sizeof *line);
+    ok = h > 0 && w > 0 && tile > 0 && x.len == 8 * h * w && out.len == 4 * t * w && slope.len == out.len;
+    if (ok && line) {
+        Py_BEGIN_ALLOW_THREADS
+        memset(out.buf, 0, out.len);
+        memset(slope.buf, 0, out.len);
+        for (r = 0; r < h; r++) {
+            const float *ONLY m = around((const float *)x.buf + 2 * w * r, line, 2 * w, 2);
+            float *ONLY o = (float *)out.buf + r / tile * w, *ONLY s = (float *)slope.buf + r / tile * w;
+            for (c = 0; c < w; c++) o[c] += m[2 * c] * m[2 * c] + m[2 * c + 1] * m[2 * c + 1];
+            for (c = 0; c < w; c++) {
+                float re = m[2 * c + 2] - m[2 * c - 2], im = m[2 * c + 3] - m[2 * c - 1];
+                s[c] += re * re + im * im;
+            }
+        }
+        for (k = 0; k < t; k++) {
+            float by = 1.0f / (k < t - 1 ? tile : h - tile * (t - 1));
+            float *ONLY o = (float *)out.buf + k * w, *ONLY s = (float *)slope.buf + k * w;
+            for (c = 0; c < w; c++) { o[c] *= by; s[c] *= by; }
+        }
+        Py_END_ALLOW_THREADS
+    } else if (ok) PyErr_NoMemory();
+    else PyErr_SetString(PyExc_ValueError, "energies: sizes do not fit");
+    ok = ok && line;
+    free(line);
+    PyBuffer_Release(&x); PyBuffer_Release(&out); PyBuffer_Release(&slope);
+    if (!ok) return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
+    {"energies", energies, METH_VARARGS, "energies(x, out, slope, rows, bins, tile)"},
     {"lean", lean, METH_VARARGS, "lean(total, x, by)"},
     {"differ", differ, METH_VARARGS, "differ(recent, total, out, a, b, rows, bins, tile)"},
     {"fold", fold, METH_VARARGS, "fold(x, out, taps, start, step)"},
+    {"turn", turn, METH_VARARGS, "turn(x, out, fine, coarse)"},
+    {"less", less, METH_VARARGS, "less(x, tone, level)"},
     {"clean", clean, METH_VARARGS, "clean(x, var, out, rows, bins, levels)"},
     {"surprise", surprise, METH_VARARGS, "surprise(d, sure, out, rows, bins, tile, patches, steps, wrong)"},
     {NULL, NULL, 0, NULL}};
@@ -405,6 +525,6 @@ static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_clear", NULL, -1, m
 PyMODINIT_FUNC PyInit__clear(void) {
     PyObject *m = PyModule_Create(&module);
     /* raise it together with C_VERSION in still.py when a function here changes how it is called */
-    if (m && PyModule_AddIntConstant(m, "VERSION", 3) < 0) { Py_DECREF(m); return NULL; }
+    if (m && PyModule_AddIntConstant(m, "VERSION", 4) < 0) { Py_DECREF(m); return NULL; }
     return m;
 }

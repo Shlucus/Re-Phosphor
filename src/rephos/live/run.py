@@ -283,7 +283,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             x = cu8_to_complex(b)
             if sidebar is not None:
                 newest = x[:PIECES * BINS].copy()
-            yield (folder.ride(notch.clean(x)), (len(b) + gap) / (2 * cfg.rate_sps),
+            yield (folder.ride(notch.clean(x, keep=False)), (len(b) + gap) / (2 * cfg.rate_sps),
                    gap / (2 * cfg.rate_sps))
 
     def alive_now() -> bool:
