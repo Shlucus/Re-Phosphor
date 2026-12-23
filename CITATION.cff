@@ -6,4 +6,5 @@ type: software
 authors:
   - alias: Shlucus
 repository-code: https://github.com/Shlucus/Re-Phosphor
+license: GPL-3.0-or-later
 version: 0.1.0

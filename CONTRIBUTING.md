@@ -33,6 +33,7 @@ For a larger change, please open an issue first so we can agree on the direction
 - A title of at most 72 characters that says what changes for the user.
 - For anything that affects speed or picture quality, numbers from before and after, and whether they
   come from a real recording or a simulation. Simulations have been too kind before.
+- Your contribution is under the same license as the project, GPL-3.0-or-later.
 - No recordings, checkpoints or screenshots of other companies' software in the repository.
 
 The code has to keep up on a Raspberry Pi CM4. Prefer running updates over solving a whole window again,

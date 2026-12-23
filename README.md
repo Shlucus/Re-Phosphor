@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/Shlucus/Re-Phosphor/actions/workflows/ci.yml"><img alt="Tests" src="https://github.com/Shlucus/Re-Phosphor/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
   <img alt="Python 3.10 or newer" src="https://img.shields.io/badge/python-3.10%2B-blue">
 </p>
 
@@ -151,3 +152,8 @@ The offline raster stage is a NumPy port of the signal chain in gr-tempest and D
 [KAIR](https://github.com/cszn/KAIR) by Kai Zhang (MIT). Pretrained weights and datasets are not
 included and stay under their authors' terms. [Prior work](docs/how-it-works.md#prior-work) lists the
 papers this project learned from.
+
+## License
+
+[GPL-3.0-or-later](LICENSE), like gr-tempest and Deep-TEMPEST. You may use, change and share this program.
+If you share a changed version, share its source under the same license.
