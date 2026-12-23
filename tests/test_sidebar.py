@@ -164,14 +164,14 @@ def test_a_given_frequency_can_be_left_too() -> None:
 
 @pytest.fixture
 def window():
-    tk = pytest.importorskip("tkinter")
+    pytest.importorskip("tkinter")
     pytest.importorskip("PIL.ImageTk")
     from rephos.live.io import TkSink
 
     try:
         w = TkSink(400, 300, sidebar=True)
-    except tk.TclError as e:
-        pytest.skip(f"no display: {e}")
+    except ConnectionError as e:             # no display
+        pytest.skip(str(e))
     yield w
     w.close()
 
