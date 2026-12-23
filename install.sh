@@ -7,6 +7,8 @@ data=${XDG_DATA_HOME:-$HOME/.local/share}
 home=$data/rephos
 bin=$HOME/.local/bin
 entry=$data/applications/rephos.desktop
+path=$PATH
+PATH=$PATH:$bin                 # uv is often there, and not every shell looks in it
 
 ours() { [ "$(readlink "$bin/rephos" 2>/dev/null)" = "$home/venv/bin/rephos" ]; }
 
@@ -54,7 +56,7 @@ END
 command -v rtl_tcp >/dev/null || command -v hackrf_transfer >/dev/null ||
     echo "For an RTL-SDR you also need: sudo apt install rtl-sdr"
 echo "Done. Type: rephos"
-case ":$PATH:" in
+case ":$path:" in
     *":$bin:"*) ;;
     *) echo "($bin is not on your PATH yet: log out and in, or run $bin/rephos)" ;;
 esac
