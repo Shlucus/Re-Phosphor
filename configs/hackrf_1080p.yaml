@@ -8,11 +8,11 @@ run:
 capture:
   backend: soapy
   device: "driver=hackrf"
-  center_freq_hz: null
+  center_freq_hz: 447.1e6   # what the radio is tuned to: 1.6 MHz beside 3 x 148.5 MHz
   sample_rate_sps: 20.0e6
   gain: auto
   duration_s: 10
-  harmonic: 3               # 3 x 148.5 MHz = 445.5 MHz
+  harmonic: 3
 target:
   resolution: [1920, 1080]
   refresh_hz: 60
@@ -20,18 +20,10 @@ target:
   v_total: 1125
   pixel_clock_hz: 148.5e6
 raster:
-  method: gr_tempest
-  output: complex           # built-in port of the deep-tempest chain keeps I/Q
+  method: live              # lock and averaging of the live view: one clear picture
+  output: complex
 stack:
-  latency_budget_s: 2.5
-  n_frames: auto            # live only; pin an int for eval
-  early_stop: true
-  early_stop_threshold: 0.02
-  align: none              # raster tracks every frame; ECC on noisy frames can jump hundreds of px
-  align_downscale: 4        # align on a downscaled frame, apply at full res (2 MP frames)
-  combine: sigma_clip
-  scene_change_reset: true
-  scene_change_threshold: 0.15
+  n_frames: 1               # the raster stage has averaged already
 restore:
   model: drunet
   checkpoint: checkpoints/deep_tempest_drunet.pth   # pretrained, not yet fine-tuned on HackRF

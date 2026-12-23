@@ -40,11 +40,14 @@ pytest
 Replay a real `rtl_sdr` recording (raw `.cu8` works as-is):
 
 ```bash
-rtl_sdr -f 402.8e6 -s 2.4e6 -n 24000000 data/cap_480p.cu8
+rtl_sdr -f 403e6 -s 2.4e6 -n 24000000 data/cap_480p.cu8
 rephos run -c configs/poc_rtlsdr_480p.yaml --set capture.backend=file_replay \
-  --set capture.source_path=data/cap_480p.cu8 --set stack.n_frames=60
-cat runs/poc_rtlsdr_480p/01_raster/sync_meta.json   # measured refresh rate, carrier offset, lock
+  --set capture.source_path=data/cap_480p.cu8 --set capture.duration_s=null
+cat runs/poc_rtlsdr_480p/01_raster/sync_meta.json   # measured refresh rate, averaging, lock
 ```
+
+`capture.center_freq_hz` must be the frequency the radio was tuned to, and `target` the mode of the
+screen. The picture is `02_stack/stacked.png`; with a faint leak a longer recording gives a clearer one.
 
 ## Live view
 
@@ -129,7 +132,7 @@ pip install -e '.[restore]'                                          # 2.
 # 3. download the pretrained DRUNet linked from github.com/emidan19/deep-tempest/tree/main/end-to-end
 # ("pre-trained model") and save it as checkpoints/deep_tempest_drunet.pth
 rephos run -c configs/hackrf_1080p.yaml --set capture.backend=file_replay \
-  --set capture.source_path=data/cap_1080p.cf32 --set stack.n_frames=30
+  --set capture.source_path=data/cap_1080p.cf32
 # -> runs/hackrf_1080p/03_restore/restored.png
 ```
 
@@ -219,7 +222,9 @@ they cannot add horizontal detail that was never captured.
 ## Design defaults
 
 * **Raster path = offline-from-IQ.** Record IQ, raster afterwards: reproducible, works without the
-  radio. `raster.method: gr_tempest` is a numpy port of the deep-tempest gr-tempest chain, so
+  radio. `raster.method: live` uses the lock and averaging of the live view: it follows the tone of
+  the pixel clock, adds the frames up in step and gives one clear picture per recording. Use it for
+  real recordings. `raster.method: gr_tempest` is a numpy port of the deep-tempest gr-tempest chain, so
   no GNU Radio install is needed: it measures the real frame period (autocorrelation, refined over
   long baselines), removes the carrier drift per line, resamples band-limited onto the pixel grid
   and locks onto the blanking band. Its measurements land in `sync_meta.json` (`measured`). The

@@ -1,12 +1,14 @@
 """Stage 1 - RASTER: IQ -> synchronized frames + sync_meta.json.
 
 Offline-from-IQ rastering (reproducible, iterate
-without the radio). Three methods:
+without the radio). Four methods:
 
 * builtin       - naive numpy rasterizer driven purely by the pinned timing in config. No sync
                   tracking, so it only works when timing is exact (synthetic sample, short
                   captures). It exists so Phase A runs with zero external deps. It is NOT a
                   replacement for gr-tempest's frame sync.
+* live          - the lock and averaging of the live view (raster/live_fold.py): one clear picture
+                  per recording. The one to use for real recordings.
 * gr_tempest    - offline port of deep-tempest's gr-tempest chain (raster/gr_tempest.py): measured
                   frame period, carrier-drift de-rotation, band-limited resampling, blanking lock.
                   With `raster.gr_tempest_cmd` set it shells out to an external dump instead.
@@ -24,9 +26,11 @@ from pathlib import Path
 
 import numpy as np
 
+from rephos.capture.resolution import center_freq
 from rephos.config import Config
 from rephos.io_utils import (
     frame_name,
+    iter_iq,
     magnitude,
     read_frame,
     read_iq,
@@ -36,6 +40,7 @@ from rephos.io_utils import (
 )
 from rephos.pipeline import StageContext, StageResult
 from rephos.raster.gr_tempest import GrTempestRaster
+from rephos.raster.live_fold import LiveRaster
 
 
 def raster_geometry(cfg: Config, sample_rate: float) -> dict:
@@ -95,7 +100,7 @@ class RasterStage:
         cfg, r = ctx.cfg, ctx.cfg.raster
         complex_out = r.output == "complex"
         fs = (ctx.prev_meta or {}).get("sample_rate_sps", cfg.capture.sample_rate_sps)
-        native = None
+        native = live = None
         if r.method == "builtin":
             frames = raster_builtin(read_iq(_iq_input(ctx)), cfg, fs, complex_out)
         elif r.method == "import_frames":
@@ -103,6 +108,10 @@ class RasterStage:
                       for i, p in enumerate(_import_list(r.frames_dir)))
             if complex_out:
                 frames = (_require_complex(i, f) for i, f in frames)
+        elif r.method == "live":
+            c = cfg.capture
+            live = LiveRaster(cfg, fs, (ctx.prev_meta or {}).get("center_freq_hz") or center_freq(cfg))
+            frames = live.run(iter_iq(_iq_input(ctx), c.chunk_samples))
         elif r.gr_tempest_cmd:
             frames = _gr_tempest(ctx, fs)
         else:
@@ -135,6 +144,8 @@ class RasterStage:
         }
         if native is not None:  # measured, not just configured
             sync["measured"] = native.sync.as_dict()
+        if live is not None:
+            sync["measured"] = live.measured
         write_json(ctx.out_dir / "sync_meta.json", sync)
         return StageResult(outputs=outputs, notes=f"{len(outputs)} frames via {r.method}",
                            extra={"sync": sync})

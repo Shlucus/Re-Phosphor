@@ -136,7 +136,7 @@ def test_resolution_math_tiers():
     hack = load_config(FILE_REPLAY.parent / "hackrf_1080p.yaml")
     r = resolution_report(hack)
     assert r.px_per_element == pytest.approx(7.425, rel=1e-3)  # ~7.4 px
-    assert r.center_freq_hz == pytest.approx(445.5e6)
+    assert r.center_freq_hz == pytest.approx(447.1e6)
     assert any("NOT recoverable" in w for w in r.warnings)
     rtl = hack.model_copy(update={"capture": hack.capture.model_copy(
         update={"sample_rate_sps": 2.4e6})})
