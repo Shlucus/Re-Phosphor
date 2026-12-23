@@ -292,3 +292,22 @@ def test_following_ends_when_nothing_matches_at_all(monkeypatch):
     for _ in range(3):
         assert folder._carry(folder.mean, 1.0) is folder.mean
     assert folder.layer is None
+
+
+@pytest.mark.parametrize("c_code", [True, False])
+def test_a_slow_drift_does_not_make_the_picture_jump(c_code, monkeypatch) -> None:
+    """One sample per bin, a little off: each frame then sits elsewhere between the bins."""
+    if not c_code:
+        monkeypatch.setattr(still, "compiled", None)
+    elif still.compiled is None:
+        pytest.skip("installed without the C code")
+    bins, step = 4000, 1 + 3e-5
+    x = np.arange(bins * 8) * step
+    wave = np.exp(2j * np.pi * 0.2 * x).astype(np.complex64)
+    late = []
+    for start in range(0, bins * 7, bins):
+        out = np.zeros(bins, np.complex64)
+        still.fold(wave[start:start + bins], out, x[start] % bins, step)
+        there = np.exp(2j * np.pi * 0.2 * (np.arange(bins) + 0.5))
+        late.append(np.angle(np.vdot(there[50:-200], out[50:-200])) / (2 * np.pi * 0.2))
+    assert np.abs(late).max() < 0.02        # bins; the nearest bin would be off by up to 0.5
