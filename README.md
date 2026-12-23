@@ -1,252 +1,148 @@
-# Re-Phosphor (`rephos`)
+<h1 align="center">Re-Phosphor</h1>
 
-Reconstruct what is on a monitor from the unintended electromagnetic emanations of its HDMI cable
-(TEMPEST / van Eck), captured with a software-defined radio, then clean the noisy raster into a
-readable image. Sits downstream of gr-tempest / TempestSDR and extends the open Deep-TEMPEST work.
+<p align="center"><b>See what your HDMI cable gives away, with a cheap USB radio.</b></p>
 
-```
-capture -> raster -> stack -> restore -> classify -> colorize -> upscale -> report
-   ✅        ✅        ✅        ✅      -------------- Phase D --------------
-```
+<p align="center">
+  <a href="https://github.com/Shlucus/Re-Phosphor/actions/workflows/ci.yml"><img alt="Tests" src="https://github.com/Shlucus/Re-Phosphor/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <img alt="Python 3.10 or newer" src="https://img.shields.io/badge/python-3.10%2B-blue">
+</p>
 
-> ## ⚠️ Legal / scope (non-negotiable)
-> Capture **only** equipment you own, or assets explicitly in scope under a **written-authorized**
-> engagement. Through-wall capture, or capturing any screen that is not yours or in scope, is
-> **interception** and is illegal in most jurisdictions (e.g. Canada Criminal Code s.184, US
-> 18 U.S.C. §2511). This notice is also written into every capture sidecar and run manifest, and
-> will be in the report footer.
+<p align="center">
+  <img src="docs/images/demo-1m.gif" width="860" alt="Left: a test page reading HELLO LUCAS 800x600. Right: the same words appearing out of noise as the radio signal is averaged.">
+</p>
 
-## Status: Phase B, minimal G1 path
+Every HDMI cable leaks a faint radio copy of the picture it carries. Re-Phosphor finds that signal,
+works out which kind of screen it comes from, and rebuilds the picture while you watch. The
+recording above was made with an RTL-SDR 1 m from the cable, on a Raspberry Pi CM4. It shows the 42
+seconds after the first picture, at four times the speed.
 
-Built: config schema, CLI, stage orchestrator with hash-checked caching, SHA-256 sidecars + run
-manifest, `FileReplayBackend`, a deterministic synthetic IQ sample, the raster stage (including an
-offline port of the deep-tempest gr-tempest chain), the stack stage (ECC align, sigma-clip, latency
-budget, early-stop, scene-change reset), and the restore stage (pretrained DRUNet inference).
-Not built yet: the synthetic degradation generator, OCR CER evaluation and fine-tuning (rest of
-Phase B), classify/colorize/upscale/report (Phase D), `RtlTcpBackend` (Phase E). `SoapyBackend`
-is written but untested on hardware (Phase C).
+It is for security researchers, radio amateurs and anyone who wants to know how much their own setup
+leaks. The effect has been known since Wim van Eck's paper of 1985, and the wider field is called
+TEMPEST.
 
-## Quick start (no radio)
+> [!IMPORTANT]
+> Only capture screens you own, or have written permission to test. Reading anyone else's screen is
+> interception, and illegal in most countries (for example Criminal Code s. 184 in Canada and
+> 18 U.S.C. § 2511 in the US).
 
-```bash
-conda env create -f environment.yml && conda activate rephosphor   # or: pip install -e .[dev]
-rephos make-sample                          # data/samples/tiny.cf32 (deterministic, ~0.5 MB)
-rephos run  -c configs/file_replay.yaml     # capture -> raster -> stack, outputs in runs/file_replay/
-rephos run  -c configs/file_replay.yaml     # second run: every stage "cached"
-rephos info -c configs/hackrf_1080p.yaml    # resolution math BEFORE you capture
-pytest
-```
+## Try it
 
-Replay a real `rtl_sdr` recording (raw `.cu8` works as-is):
+On Linux, with an RTL-SDR:
 
 ```bash
-rtl_sdr -f 402.8e6 -s 2.4e6 -n 24000000 data/cap_480p.cu8
-rephos run -c configs/poc_rtlsdr_480p.yaml --set capture.backend=file_replay \
-  --set capture.source_path=data/cap_480p.cu8 --set stack.n_frames=60
-cat runs/poc_rtlsdr_480p/01_raster/sync_meta.json   # measured refresh rate, carrier offset, lock
-```
-
-## Live view
-
-On Linux, once:
-
-```bash
+sudo apt install rtl-sdr python3-tk python3-venv
 git clone https://github.com/Shlucus/Re-Phosphor && cd Re-Phosphor && ./install.sh
+rephos
 ```
 
-From then on `rephos` opens the live window from any folder, and so does the Re-Phosphor icon in the
-menu. `./install.sh` again updates it after a `git pull`, `./install.sh --remove` takes it away. On
-Windows and macOS: `pipx install git+https://github.com/Shlucus/Re-Phosphor`.
+`rephos` asks which radio to use, looks for a screen and shows it. You don't enter a resolution, a
+refresh rate or a frequency. Start with the antenna right beside the HDMI cable and large text on
+the screen, then move away. On Windows and macOS, install with
+`pipx install git+https://github.com/Shlucus/Re-Phosphor`.
+
+No radio? Simulate a leak and rebuild the picture from it:
 
 ```bash
-rephos                         # find a screen, show it and follow it
-rephos live --full-search      # list every screen in reach first, then pick one
-rephos scan --pictures found/  # just list them, with a small picture of each
+pip install -e .
+rephos simulate -c configs/demo_restore.yaml
+rephos run -c configs/demo_restore.yaml --set 'run.stages=[capture,raster,stack]'
+# page:   data/samples/demo_1600x900.gt.png
+# result: runs/demo_restore/02_stack/stacked.png
 ```
 
-The window first asks which radio to use (it remembers the last one; `--radio` skips the question),
-then shows what the search is doing, and changes to the live picture as soon as there is one.
+## What it can read today
 
-Nothing has to be typed in. The finder knows about 180 video modes. It listens near the multiples of
-their pixel clocks for the steady tone every HDMI link leaks, which is much easier to hear than the
-picture. Screens of the same kind are told apart by the few ppm their clocks differ. The chosen one
-is then shown at the frequency where its picture (not just its tone) stands out most, with as much
-gain as the radio takes. When the antenna moves and the signal fades, frequency and gain are picked
-again for the same screen. The first screen with a picture is shown at once. More screens in the window
-goes on with the search for a few seconds, and pressed again it looks more thoroughly; `--full-search`
-does all of it first (about half a minute). Then step through the screens with Screen, or type a number
-and Enter.
+Measured on real hardware: an RTL-SDR in a uConsole (Raspberry Pi CM4), one desktop monitor, one HDMI
+cable, a test page with large letters.
 
-The strip beside the picture shows what the radio hears. On top is the band it is tuned to, live,
-with the tone the picture is locked on in green. Below is every multiple of the screen's pixel clock:
-the longer the bar, the clearer its picture when it was last measured. The thin outline is the
-strength of its signal, which alone does not make a picture. A dot is not measured yet, and a dark bar
-is from before the signal changed. Click one to go there.
-
-The controls under it are on three tabs. Live is for the radio:
-
-| Control | Keys | |
+| Antenna to cable | Screen modes | Result |
 |---|---|---|
-| Band | Up, Down | next multiple of the pixel clock |
-| Gain | `+`, `-` | of the radio |
-| Average | `[`, `]` | longest averaging: longer is cleaner, shorter follows faint changes sooner |
-| Automatic | `a` | back to picking band and gain by itself, after you set one by hand |
-| Measure all | | listen at every multiple once, which takes some seconds |
-| More screens / Find screens | | go on with the search for other screens / start a new one |
-| Save picture | | a `.png` in the current folder |
+| 60 cm (2 ft) | 800x600, 1280x720, 1920x1080 | Large text readable, first picture after about 10 s |
+| 1 m | 800x600, 1280x720, 1920x1080 | Large text readable |
+| About 3.7 m (12 ft) | 800x600 | Large text readable after about 30 s of averaging, first picture after about 90 s |
 
-Picture is for how the picture is shown. Neither setting touches the reception, and both can be on
-together:
+<img src="docs/images/live-12ft.png" width="420" alt="The words HELLO LUCAS 800x600, blurred but readable, with a few gray patches">
 
-| Control | Keys | |
-|---|---|---|
-| Heat / Gray | `h` | dark is purple, bright is orange and yellow |
-| Invert | `i` | dark becomes bright: light text on a dark page is often easier to make out |
+*About 12 ft away, 30 s of averaging, 280.2 MHz. The gray patches are places where noise was taken for
+a change on the screen.*
 
-The dark controls there, and Apply on the Manual tab (frequency, gain and mode typed in by hand), are
-not built yet.
+Small text is out of reach with this radio. An RTL-SDR hears about 2.5 MHz of a signal that is
+hundreds of MHz wide, so one sample covers 16 pixels at 800x600 and about 60 at 1080p. A radio with
+more bandwidth sees finer detail; see [choosing a radio](docs/hardware.md). Other monitors and cables
+can leak far more or far less than ours, and [reports from other setups](CONTRIBUTING.md) are very
+welcome.
 
-Tab hides the strip, `--no-sidebar` leaves it out. With `--freq` there is no search, so only the band
-in use is measured, and a recording (`--file`) can only change its averaging.
+## What is different here
 
-| Radio | `--radio` | Needs |
-|---|---|---|
-| RTL-SDR | `rtl`, or `rtl:1` for the second one | `rtl_tcp` (package `rtl-sdr`) |
-| RTL-SDR on another machine | `rtl_tcp://HOST:PORT` | a tunnel: `rtl_tcp` has no password |
-| HackRF (not tried on the device yet) | `hackrf` | `hackrf_transfer` |
-| Airspy, SDRplay, LimeSDR, USRP, ... (not tried yet) | `soapy:driver=...` | SoapySDR's Python module |
+Good tools came first. [TempestSDR](https://github.com/martinmarinov/TempestSDR) made this a live
+hobby, [gr-tempest](https://github.com/git-artes/gr-tempest) brought it to GNU Radio, and
+[Deep-TEMPEST](https://github.com/emidan19/deep-tempest) showed that a neural network can read text
+from a 50 MHz recording. Re-Phosphor aims at the other end: the cheapest radio, a small computer, and
+nothing to tune by hand.
 
-`--mode 1920x1080@60` looks for one mode only, which is faster. `--low` and `--high` set the search
-range. `--freq 320.2e6 --mode 800x600@60` skips the search. Modes faster than 340 MHz (4K at 60 Hz)
-are scrambled on the cable and can't be shown. If two screens share one clock, as two outputs of one
-graphics card may, they can't be told apart.
+- **It finds the screen by itself.** The search knows about 180 video modes and tells screens of the
+  same mode apart by the few parts per million their clocks differ.
+- **It picks the frequency by picture, not by signal strength.** The strongest frequency often carries
+  no picture at all. Re-Phosphor splits what it heard into two halves and measures how much detail both
+  agree on.
+- **It adds up waves instead of loudness.** The leak runs on the monitor's own clock. Following that
+  clock lets the picture add up while noise cancels, which is what makes a signal below the noise
+  readable.
+- **Every part of the picture has its own averaging time.** A still area keeps getting cleaner. An area
+  that changes starts over at once, and scrolled content takes its average along.
+- **It removes other devices.** Steady tones from power supplies and other electronics are taken out
+  before averaging.
+- **It estimates color from more than one frequency.** This part is experimental. It needs a test card
+  first, and it finds colored areas such as buttons, not colored text.
 
-## Restore with the pretrained Deep-TEMPEST model
+[How it works](docs/how-it-works.md) explains each step without assuming radio knowledge.
 
-```bash
-# 1. install torch with the command pytorch.org gives for your CUDA version (CPU also works)
-pip install -e '.[restore]'                                          # 2.
-# 3. download the pretrained DRUNet linked from github.com/emidan19/deep-tempest/tree/main/end-to-end
-# ("pre-trained model") and save it as checkpoints/deep_tempest_drunet.pth
-rephos run -c configs/hackrf_1080p.yaml --set capture.backend=file_replay \
-  --set capture.source_path=data/cap_1080p.cf32 --set stack.n_frames=30
-# -> runs/hackrf_1080p/03_restore/restored.png
-```
+## The live window
 
-No radio yet? Simulate one. `rephos simulate` TMDS-encodes a screen (a generated text screen,
-or `--image your_screenshot.png`), models what the HDMI cable leaks at a pixel-clock harmonic and
-writes the IQ an SDR would record, with clock error, carrier offset and noise:
+<img src="docs/images/live-window.png" width="760" alt="The live window: the picture on the left, a radio graph and controls on the right">
 
-```bash
-rephos simulate -c configs/demo_restore.yaml     # 1600x900 text screen, 50 MS/s, 3rd harmonic
-rephos run      -c configs/demo_restore.yaml     # raster -> stack -> restore
-rephos demo     -c configs/demo_restore.yaml     # runs/demo_restore/demo.png, side by side
-```
+The strip on the right shows what the radio hears. Each bar is one frequency where this screen leaks:
+the filled part is how clear the picture is there, the outline is how strong the signal is. Click a
+bar to go there. The [guide to the live view](docs/live-view.md) covers all controls, radios and
+options.
 
-### Colour map (simulation)
+## Limits worth knowing
 
-One harmonic cannot tell most colours from grey: a colour's TMDS codes land on the same complex
-value as some grey. Two harmonics from different `k mod 10` classes (for example 3 and 4) can,
-once a test card has calibrated the monitor and cable. `rephos colour-sim` simulates both
-captures (4-lane TMDS model: per-pair gain, skew and edge rate, the clock pair, real control
-periods), rasters and stacks them coherently, and scores three estimators on a generated UI
-screen: a 7-colour brightness-band lookup on one harmonic (the baseline), the calibrated map on
-one harmonic, and the calibrated map on two:
+- **Scrambled links can't be shown.** That covers modes above 340 MHz, such as 4K at 60 Hz, and
+  DisplayPort.
+- **Streaming apps can blank the leak.** With a video streaming app open on the same computer, our test
+  monitor could still be found but its picture was empty. Copy protection (HDCP) is the likely cause.
+- **Two outputs on one clock look like one screen.** That can happen when one graphics card drives both.
+- **Only the RTL-SDR has been tested on real hardware.** HackRF and SoapySDR support is written, and
+  waiting for someone to try it.
 
-```bash
-rephos colour-sim --harmonics 3,4 --snr-db 0 --frames 60 --screens 3 --out colour.json
-```
+## Protect your own screen
 
-Each capture is scaled by its own blanking interval, whose control tokens are identical on every
-capture of the same monitor, so a test card taken once applies to later captures. Note that the
-map measures whether the three TMDS pairs carry different bytes, so tinted greys (`#E1E1E4`)
-count as colour.
+A better shielded, shorter cable, ferrites at both ends and more distance all help.
+[Reducing leakage](docs/reducing-leakage.md) lists what to try. Measure again after each change.
 
-The map can also feed the restore network as a third input channel. `rephos train-hint`
-fine-tunes two copies of the network, one with the map and one without, on the same simulated
-samples, and `rephos eval-hint` reports PSNR and OCR character error rate (CER) per text size
-for each (OCR needs `tesseract` and `pip install pytesseract`):
+## Documentation
 
-```bash
-rephos train-hint --checkpoint checkpoints/deep_tempest_drunet.pth --steps 20000 --workers 6
-rephos eval-hint checkpoints/colour_hint/with_map.pth checkpoints/colour_hint/no_map.pth
-rephos train-hint --tiny --steps 30 --crop 128   # CPU smoke test, small network
-```
+| | |
+|---|---|
+| [Live view](docs/live-view.md) | Installing, controls, radios, options |
+| [How it works](docs/how-it-works.md) | From radio waves to a picture, step by step |
+| [Choosing a radio](docs/hardware.md) | What bandwidth buys you, antennas, placement |
+| [Recordings and restoring](docs/pipeline.md) | Offline processing, simulation, neural networks, color |
+| [Reducing leakage](docs/reducing-leakage.md) | How to make your setup leak less |
+| [Changelog](CHANGELOG.md) | What changed in each version |
 
-Deep-TEMPEST also released its real captures (1600x900 PNGs, R = I, G = Q).
-`configs/deep_tempest_dataset.yaml` runs one of them through the same restore stage, which is the
-quickest way to see the model work before your own captures are in.
+## Help out
 
-The restore stage reads the network layout from the checkpoint, so a 1-channel (magnitude) or
-fine-tuned model loads without config changes. `restore.input` picks what the network sees:
-`complex_ref` (one complex frame, how Deep-TEMPEST was trained), `stacked` (magnitude stack, for
-1-channel models) or `stacked_phase_ref` (experimental: stack magnitude + reference phase).
-Measure CER before trusting any of them on a new SDR: the pretrained model only saw 50 MS/s USRP
-captures of 1600x900 screens.
-
-Useful flags: `--set stack.n_frames=20` (override any key), `--force` (ignore cache),
-`rephos stage stack -c ...` (run one stage against the previous stage's output).
-
-## How it is put together
-
-* **Stages are pure functions of (input dir + config).** Each writes `runs/<name>/<NN>_<stage>/`
-  with its artifacts and a `<stage>_meta.json` sidecar (`stage, version, input_hashes, params,
-  timing_s, notes, outputs[sha256]`). Unchanged inputs + config + code = cached no-op.
-* **`run_manifest.json`** per invocation: config snapshot + hash, code hash, git SHA, seed, input
-  hashes, determinism flag.
-* **Hardware behind `CaptureBackend`** (`file_replay` | `soapy` | `rtltcp`). Swapping rigs is a
-  config change (gate G5).
-* **Frames:** raster writes `(2,H,W)` I/Q `.npy` (complex path) or `(H,W)` magnitude, plus 16-bit
-  PNG previews. Stack combines **magnitude** for SNR and carries a **complex single frame**
-  (`complex_ref.npy`) forward. The colour path is the exception: it rotates every complex
-  frame onto a reference before averaging (`colorize/stack.py`), so phase survives.
-* **Determinism:** `stack.n_frames: auto` (latency-budget slider) is live-only and is never cached.
-  Pin an integer for replay / CI / eval.
-
-## Expectations (read before buying hardware)
-
-Horizontal resolution is fixed at capture by RF bandwidth. Stacking and restoration raise SNR;
-they cannot add horizontal detail that was never captured.
-
-| Device | Bandwidth | px per element @1080p | Realistic result |
-|---|---|---|---|
-| RTL-SDR | ~2.4 MHz | ~62 | layout / very large text. Develop at 480p |
-| HackRF One | ~20 MHz | ~7.4 | layout + large text, medium partial, **not body text** |
-| USRP B200mini | ~50 MHz | ~3 | body-text tier (what Deep-TEMPEST used) |
-
-`rephos info` prints this for any config.
-
-## Design defaults
-
-* **Raster path = offline-from-IQ.** Record IQ, raster afterwards: reproducible, works without the
-  radio. `raster.method: gr_tempest` is a numpy port of the deep-tempest gr-tempest chain, so
-  no GNU Radio install is needed: it measures the real frame period (autocorrelation, refined over
-  long baselines), removes the carrier drift per line, resamples band-limited onto the pixel grid
-  and locks onto the blanking band. Its measurements land in `sync_meta.json` (`measured`). The
-  `builtin` rasterizer assumes exact timing and is for the synthetic sample / CI only.
-* **Install = conda `environment.yml` + `pyproject.toml` editable install.**
-* **The tiny sample is generated, not committed:** `rephos make-sample` is deterministic (seeded).
-
-## Layout
-
-```
-configs/      default (every key), file_replay (CI), poc_rtlsdr_480p, hackrf_1080p,
-              demo_restore (simulated capture), deep_tempest_dataset (published captures)
-src/rephos/   cli, config, pipeline, io_utils, capture/, raster/, stack/,
-              restore/ (DRUNet inference, HDMI simulator, colour-hint training),
-              colorize/ (colour physics model, coherent stacking, colour map, metrics),
-              classify/ upscale/ report/ datasets/ (placeholders)
-              transcribe/  (RESERVED post-G1 hook: semantic.json contract only)
-tests/        test_contracts.py, test_file_replay.py, test_gr_tempest.py, test_restore.py,
-              test_degrade.py, test_colour.py
-scripts/      bootstrap.sh
-data/ runs/   gitignored (captures, datasets, checkpoints, run outputs)
-```
+The most useful thing you can send is a test on a monitor, cable or radio we don't have, including the
+ones where nothing was found. [CONTRIBUTING.md](CONTRIBUTING.md) says how, and has a list of open
+problems if you'd rather write code.
 
 ## Credits
 
-The raster port and the DRUNet loader follow [Deep-TEMPEST](https://github.com/emidan19/deep-tempest)
-(Fernández, Martínez, Varela, Musé, Larroca, LADC '24) and
-[gr-tempest](https://github.com/git-artes/gr-tempest); the network layout is KAIR's
-[UNetRes](https://github.com/cszn/KAIR). Both are reimplemented here, not copied. Pretrained
-weights and datasets stay under their authors' terms: download them from the original projects.
+The offline raster stage is a NumPy port of the signal chain in gr-tempest and Deep-TEMPEST
+(Fernández, Martínez, Varela, Musé and Larroca, LADC '24,
+[paper](https://arxiv.org/abs/2407.09717)). The DRUNet layout follows
+[KAIR](https://github.com/cszn/KAIR) by Kai Zhang (MIT). Pretrained weights and datasets are not
+included and stay under their authors' terms. [Prior work](docs/how-it-works.md#prior-work) lists the
+papers this project learned from.
