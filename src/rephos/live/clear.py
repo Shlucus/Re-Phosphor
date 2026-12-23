@@ -53,6 +53,7 @@ class ClearFolder:
         self.noise = self.usual = 0.0
         self.beats = 0
         self.resets = 0.0
+        self.wrong = WRONG[0]          # of the changes that are found, how many may be noise
         self.detail = self.looked_s = 0.0       # what look() found, and in how much signal
         self.looks = 0
 
@@ -197,6 +198,8 @@ class ClearFolder:
         self.mean = self.sum / self.known
         self.shown = clean(self.mean, 1 / self.known)
         self.ref = self.shown * self.calm
+        # one beat brings a strong picture back, a faint one loses half a minute of averaging
+        self.wrong = float(np.clip(0.1 * np.var(self.shown) / self.usual, *WRONG))
         # pieces to look at for a phase good to about 0.1 radian
         sure = float(np.vdot(self.ref, self.ref).real) / (noise * len(self.held))
         self.hold = max(0.0, 1 - sure / 50)
@@ -392,7 +395,7 @@ class ClearFolder:
             out = np.empty(sure.shape, np.float32)
             enough = compiled.surprise(np.ascontiguousarray(d, np.complex64),
                                        np.ascontiguousarray(sure, np.float32), out, *d.shape,
-                                       self.TILE, PATCHES, STEPS, WRONG)
+                                       self.TILE, PATCHES, STEPS, self.wrong)
             return out, enough
         on = sure > 0
         if not on.any():
@@ -418,7 +421,7 @@ class ClearFolder:
                     z = maximum_filter1d(z, n, axis, mode="wrap")
             out = np.maximum(out, z)
         chance = len(PATCHES) * np.count_nonzero(on) * 10.0 ** -np.array(STEPS)
-        ok = np.flatnonzero(chance < WRONG * found)
+        ok = np.flatnonzero(chance < self.wrong * found)
         return out, STEPS[ok[0]] if len(ok) else STEPS[-1]
 
     def picture(self) -> np.ndarray | None:
@@ -484,9 +487,10 @@ PATCHES = ((0, 1, 1, 5.5, 0.34, 0.51), (0, 3, 3, 2.1, 0.74, 0.83), (1, 3, 3, 4.8
            (1, 7, 5, 2.5, 0.65, 0.76))
 
 
-# what may be enough for a change, and how many of those found may be noise
-STEPS = (6.0, 6.5, 7.0, 7.5, 8.0, 8.5)
-WRONG = 0.01
+# what may be enough for a change, and how many of those found may be noise: in a faint picture, and
+# in a strong one. There are thousands of looks a minute
+STEPS = (6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5, 10.0)
+WRONG = 1e-4, 1e-2
 
 
 def smooth(x: np.ndarray, rows: int, bins: int) -> np.ndarray:

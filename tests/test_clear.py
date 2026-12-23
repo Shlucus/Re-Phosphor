@@ -199,6 +199,22 @@ def test_blanking_is_found_whatever_the_picture():
     assert find_steady_blanking(np.roll(img, (100, 7), (0, 1)), 1 - W / HT, VT - HGT) == (100, 7)
 
 
+def test_noise_is_hardly_ever_taken_for_a_change() -> None:
+    """There are ten looks a second, and each wrong one wipes a patch of a faint picture."""
+    folder = clear.ClearFolder(2.5e6, 280.2e6, -2e5, 7, 1056, 628)
+    rng = np.random.default_rng(0)
+    sure = np.ones((len(folder.tiles), folder.nc), np.float32)
+    wrong = 0
+    for _ in range(300):
+        d = rng.standard_normal((folder.vt, 2 * folder.nc), np.float32).view(np.complex64) / 2 ** 0.5
+        found, enough = folder._surprise(d, sure)
+        wrong += bool((found > enough).any())
+    assert wrong <= 1
+    d[200:240, 20:28] += 1.5                 # a real one is seen
+    found, enough = folder._surprise(d, sure)
+    assert (found > enough)[50:60, 20:28].mean() > 0.8
+
+
 @pytest.mark.skipif(still.compiled is None, reason="installed without a C compiler")
 @pytest.mark.parametrize("shape", [(628, 66), (81, 17)])
 def test_compiled_steps_match_numpy(monkeypatch, shape):
