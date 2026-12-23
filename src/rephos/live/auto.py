@@ -266,11 +266,18 @@ class Shown:
         return out
 
 
-def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s: float = 30.0,
+def average_for(detail: float | None) -> float:
+    """Longest average (s) for a picture this clear. A faint one goes on getting clearer for minutes,
+    and keeps what it has while the signal fades."""
+    return 120.0 if detail is not None and detail < 0.3 else 30.0
+
+
+def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s: float | None = None,
              max_seconds: float | None = None, pick: int | None = None, log=None,
              everything: bool = False, first: bool = False) -> Screen | None:
     """pick: number of the screen in the list, from 1 (default: ask, or take the first one with a
-    picture). first: show the first screen found at once, without a search for the others."""
+    picture). first: show the first screen found at once, without a search for the others. max_s: longest
+    average (default: by how faint the picture is)."""
     said = log or (lambda m: print(m, flush=True))
     radio, base, keys = finder.radio, base or LiveConfig(), Keys()
     sidebar, mine = sidebar_of(sinks), threading.current_thread()
@@ -365,11 +372,14 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
     moved = few = False
     todo: Request | None = None
 
+    def longest() -> float:
+        return max_s or average_for(shown.at.detail)
+
     def tell() -> None:
         if sidebar is not None:
             sidebar.tuned(Tuning(
                 radio.freq_hz, shown.at.harmonic, shown.at.gain_db, shown.marks(), finder.low,
-                finder.high, radio.max_gain_db, max_s, [s.name for s in screens], at,
+                finder.high, radio.max_gain_db, longest(), [s.name for s in screens], at,
                 automatic=shown.by_hand is None, partial=partial))
 
     def act(asked: Request) -> None:
@@ -449,7 +459,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
 
         def stop(folder, why=why, learnt=learnt, watch=watch, by_hand=shown.by_hand is not None) -> bool:
             asked = wish()
-            folder.max_n = max_s / folder.beat_s
+            folder.max_n = longest() / folder.beat_s
             if folder.looks and folder.detail != learnt[0]:
                 learnt[0] = folder.detail
                 shown.learn(folder.detail, folder.looked_s)
@@ -460,7 +470,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             return bool(why)
 
         left = None if end is None else max(0.0, end - time.monotonic())
-        run_clear(config_for(s, base, radio.rate_sps), radio, sinks, radio.freq_hz, max_s=max_s,
+        run_clear(config_for(s, base, radio.rate_sps), radio, sinks, radio.freq_hz, max_s=longest(),
                   max_seconds=left, log=log, stop=stop, start=start)
         if not why:
             return s                         # window closed, time is up, or the radio stopped

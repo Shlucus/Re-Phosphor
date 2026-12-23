@@ -317,7 +317,7 @@ def _live_auto(args) -> int:
         if args.mp4:
             sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
         base = LiveConfig(refresh_s=args.every, crop=not args.no_crop)
-        run_auto(finder, sinks, base, max_s=args.max_memory or 30.0, max_seconds=args.seconds,
+        run_auto(finder, sinks, base, max_s=args.max_memory, max_seconds=args.seconds,
                  pick=args.screen, everything=args.all, first=not args.full_search)
     except KeyboardInterrupt:
         pass
@@ -576,8 +576,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--memory", type=float, default=0.5,
                     help="with --envelope: averaging memory (s) with --no-adaptive")
     sp.add_argument("--max-memory", type=float,
-                    help="longest average (s) where the screen stays still (default 30, with "
-                         "--envelope 3). Longer = cleaner "
+                    help="longest average (s) where the screen stays still (default 30, 120 "
+                         "for a faint picture, with --envelope 3). Longer = cleaner "
                          "still test screens, but a change too faint to detect can linger "
                          "this long")
     sp.add_argument("--every", type=float, default=0.25, help="view refresh (s)")

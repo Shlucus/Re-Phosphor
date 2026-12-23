@@ -352,6 +352,10 @@ def test_a_faint_screen_waits_for_the_ones_near_by_but_not_for_ever() -> None:
     assert not first.has_picture and any("longer look" in m for m in said)
 
 
+def test_a_faint_picture_is_averaged_longer() -> None:
+    assert [auto.average_for(d) for d in (None, 0.02, 0.2, 0.4, 50.0)] == [30, 120, 120, 30, 30]
+
+
 @pytest.mark.parametrize("other, wanted, clear", [
     ((0.15, 0.3), (0.12, 1.0), False),       # both faint: the clearer one, not the first
     ((0.2, 0.3), (0.4, 1.0), True),          # close by: no longer look needed
