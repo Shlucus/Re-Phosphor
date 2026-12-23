@@ -18,7 +18,7 @@ Above are two real recordings of the same test page, made with an RTL-SDR and re
 the speed. The time counts from the start of averaging, once the signal is found. The gray levels are
 stretched, because the page itself is dark. [How these pictures were made](docs/how-it-works.md#the-pictures-in-the-readme)
 
-It is for security researchers, radio amateurs and anyone who wants to know how much their own setup
+Re-Phosphor is for security researchers, radio amateurs and anyone who wants to know how much their own setup
 leaks. The effect has been known since Wim van Eck's paper of 1985, and the wider field is called
 TEMPEST.
 
