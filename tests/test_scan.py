@@ -160,6 +160,22 @@ def test_one_screen_is_not_also_the_mode_with_twice_the_lines() -> None:
     assert len(finder.confirmed()) == 2
 
 
+def test_frame_rate_steps_beside_a_tone_are_not_a_screen() -> None:
+    """Taken from a real recording: the text on the page put tones 30 and 40 frames away."""
+    def screen(ppm: float, at: dict[int, tuple[float, float]]) -> Screen:
+        t = T["1920x1080@60"]
+        return Screen("1920x1080@60", t, ppm, {h: Sighting(h, h * t.pixel_clock_hz, hz, 9.0, power)
+                                               for h, (hz, power) in at.items()}, twice=True)
+
+    finder = Finder(Room([]))
+    real = screen(-3.8, {2: (-992.0, 6.9), 4: (-2239.0, 9.6)})
+    finder.screens = [real, screen(-6.4, {2: (-992.0 - 1800, 4.5), 4: (-2239.0 - 2400, 5.1)})]
+    assert finder.confirmed() == [real]
+    # a second screen keeps its own clock, so its distance grows with the multiple
+    finder.screens = [real, screen(-6.4, {2: (-992.0 - 770, 4.5), 4: (-2239.0 - 1540, 5.1)})]
+    assert len(finder.confirmed()) == 2
+
+
 def test_a_strong_signal_without_a_picture_is_not_promised() -> None:
     def text(detail: float, score: float = 14.0) -> str:
         at = {4: Sighting(4, 594e6, 0.0, score, detail=detail)}

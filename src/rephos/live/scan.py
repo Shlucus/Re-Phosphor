@@ -166,10 +166,16 @@ def _total(s: Screen) -> float:
 
 
 def _echo(s: Screen, of: Screen) -> bool:
-    """Only ever seen right beside a far stronger screen."""
-    return s is not of and all(any(
-        abs(a.freq_hz + a.tone_hz - b.freq_hz - b.tone_hz) < 1500 and b.power > a.power + GHOST
-        for b in of.sightings.values()) for a in s.sightings.values())
+    """Only ever seen right beside a far stronger screen, or whole frame-rate steps away from a
+    stronger one: the picture itself puts tones there. Another screen may sit on such a step at one
+    multiple, hardly at all of them."""
+    def beside(a: Sighting, b: Sighting) -> bool:
+        off = abs(a.freq_hz + a.tone_hz - b.freq_hz - b.tone_hz)
+        frames = off / of.timing.refresh_hz
+        step = off < of.timing.line_rate / 2 and abs(frames - round(frames)) * of.timing.refresh_hz < 10
+        return off < 1500 and b.power > a.power + GHOST or step and b.power > a.power + 2
+    return s is not of and all(any(beside(a, b) for b in of.sightings.values())
+                               for a in s.sightings.values())
 
 
 def _double(s: Screen, of: Screen) -> bool:
