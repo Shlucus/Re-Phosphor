@@ -20,6 +20,7 @@ from __future__ import annotations
 import itertools
 import warnings
 from collections import deque
+from functools import lru_cache
 from typing import NamedTuple
 
 import numpy as np
@@ -37,6 +38,11 @@ try:
         compiled = None
 except ImportError:                # installed without a C compiler: numpy does it
     compiled = None
+
+
+@lru_cache(4)
+def hann(n: int) -> np.ndarray:
+    return np.hanning(n).astype(np.float32)
 
 
 class CarrierFinder:
@@ -58,7 +64,7 @@ class CarrierFinder:
 
     def push(self, x: np.ndarray) -> None:
         """One block of samples, always the same length (about a second)."""
-        z = fft(x * np.hanning(len(x)).astype(np.float32))
+        z = fft(x * hann(len(x)))
         p = z.real ** 2 + z.imag ** 2
         self.power = p if self.power is None else self.power + p
         self.count += 1

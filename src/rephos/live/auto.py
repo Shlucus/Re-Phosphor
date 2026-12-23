@@ -163,24 +163,21 @@ class Shown:
     def at(self) -> Sighting:
         return self.by_hand or self.screen.best
 
-    def survey(self, moved: bool = False) -> bool:
-        """Picks the best frequency. moved: what was heard before no longer counts."""
+    def survey(self, moved: bool = False, everything: bool = False) -> bool:
+        """Picks the best frequency. moved: what was heard before no longer counts. everything:
+        listens at every multiple, also where a good one makes it needless."""
         s = self.screen
-        timing, before = s.timing, {} if moved else {**s.sightings, **self.heard}
-        ok = self.finder.survey(s)
-        if s.timing != timing:                   # another mode after all: its multiples differ
-            before, self.silent = {}, set()
+        clock, before = s.timing.pixel_clock_hz, {} if moved else {**s.sightings, **self.heard}
+        ok = self.finder.survey(s, everything)
+        if s.timing.pixel_clock_hz != clock:     # another mode after all: its multiples differ
+            before, self.silent, self.by_hand = {}, set(), None
+        if ok and everything:
+            before = {}
         self.heard = {**before, **s.sightings} if ok else before
         self.silent = set() if moved else self.silent - set(self.heard)
+        if ok and everything:
+            self.silent = set(self.multiples()) - set(self.heard)
         return ok
-
-    def measure(self) -> None:
-        """Listens at every multiple."""
-        s = self.screen
-        s.sightings = {h: x for h, x in self.heard.items() if h not in self.silent}
-        self.finder.hear_all(s)
-        self.heard = dict(s.sightings)
-        self.silent = set(self.multiples()) - set(self.heard)
 
     def go(self, harmonic: int, gain_db: float | None = None) -> None:
         known = self.heard.get(harmonic)
@@ -227,30 +224,39 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         if not alive():
             raise KeyboardInterrupt          # window closed while looking around
 
-    def search(first: bool = False) -> list[Screen]:
+    finder.log = progress
+    partial = False                          # stopped at the first screen: there may be more
+
+    def search() -> list[Screen]:
         nonlocal partial
-        partial = first
+        partial = False
         log("looking for screens...")
         finder.screens = []
-        out = finder.sweep(everything=everything, first=first,
+        out = finder.sweep(everything=everything,
                            found=lambda s: log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)"))
         sys.stderr.write("\n")
         return out
 
-    finder.log = progress
-    partial = False                          # stopped at the first screen: there may be more
-    first = first and not pick and not everything
-    screens = search(first)
-    known = first and len(screens) > 0       # known: it was just measured
-    if known:
-        screens = screens[:1]
-        if finder.survey(screens[0]) and (screens[0].best.detail or 0.0) >= PICTURE:
-            log("\nthere may be more screens: "
-                + ("press More screens" if sidebar else "--full-search lists them all first"))
-        else:
-            log(f"\nno clear picture on {screens[0].name}, looking for all screens")
-            known, screens = False, search()
+    def nearest() -> list[Screen]:
+        """The first screen with a picture, or else all there are, the clearest first."""
+        nonlocal partial
+        log("looking for screens...")
+        seen: list[Screen] = []
+        while (s := finder.another()) is not None:
+            log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
+            if finder.survey(s) and (s.best.detail or 0.0) >= PICTURE:
+                partial = True
+                log("\nthere may be more screens: "
+                    + ("press More screens" if sidebar else "--full-search lists them all first"))
+                return [s]
+            seen.append(s)
+            log(f"\nno clear picture on {s.name}, looking further")
+        return sorted(seen, key=lambda s: s.seconds_to_clear)
+
+    known = first and not pick and not everything       # known: it was just measured
+    screens = nearest() if known else search()
     while not screens:
+        known = False
         log("no screen found. Move the antenna closer to the screen's cable, or say what it is "
             "with --mode and where it leaks with --freq.")
         if sidebar is None or max_seconds is not None:
@@ -292,7 +298,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         elif asked.what == "automatic":
             shown.by_hand = None
         elif asked.what == "measure":
-            shown.measure()
+            shown.survey(everything=True)
         elif asked.what in ("screen", "search"):
             at = int(asked.value)
             if asked.what == "search":       # stays with the screen on show, if it is still there
@@ -336,7 +342,13 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         log(f"showing {describe(s)}, gain {best.gain_db:.0f}" if shown.by_hand is None else
             f"showing {s.name} at {best.freq_hz / 1e6:.1f} MHz, gain {best.gain_db:.0f} (set by hand)")
         fit(sinks, s)
-        radio.tune(best.freq_hz, best.gain_db)
+        start = None
+        if shown.by_hand is None and finder.last is not None and finder.last[0] is best \
+                and radio.freq_hz == best.freq_hz:
+            start = best.tone_hz, finder.last[1]        # still tuned in: carry on from there
+        else:
+            radio.tune(best.freq_hz, best.gain_db)
+        finder.last = None
         tell()
         why: list[Request | str] = []
 
@@ -350,7 +362,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
 
         left = None if end is None else max(0.0, end - time.monotonic())
         run_clear(config_for(s, base, radio.rate_sps), radio, sinks, radio.freq_hz, max_s=max_s,
-                  max_seconds=left, log=log, stop=stop)
+                  max_seconds=left, log=log, stop=stop, start=start)
         if not why:
             return s                         # window closed, time is up, or the radio stopped
         if isinstance(why[0], Request):

@@ -12,17 +12,8 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-STAGES: tuple[str, ...] = (
-    "capture",
-    "raster",
-    "stack",
-    "restore",
-    "transcribe",  # RESERVED post-G1 hook; never runs in the PoC
-    "classify",
-    "colorize",
-    "upscale",
-    "report",
-)
+from rephos import STAGES
+
 StageName = Literal[
     "capture", "raster", "stack", "restore", "transcribe", "classify", "colorize", "upscale",
     "report",
