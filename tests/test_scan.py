@@ -142,6 +142,53 @@ def test_a_weak_copy_beside_a_strong_screen_is_not_a_screen() -> None:
     assert f.confirmed() == [strong, copy]
 
 
+def test_one_screen_is_not_also_the_mode_with_twice_the_lines() -> None:
+    def screen(mode: str, ppm: float, at: dict[int, float]) -> Screen:
+        clock = T[mode].pixel_clock_hz * (1 + ppm * 1e-6)
+        return Screen(mode, T[mode], ppm, {h: Sighting(h, h * clock, 0.0, score)
+                                           for h, score in at.items()}, twice=True)
+
+    finder = Finder(Room([]))
+    slow, fast = "1920x1080@60", "1920x1080@120"
+    finder.screens = [screen(slow, -4.1, {2: 9.5, 4: 8.5}), screen(fast, -4.3, {1: 7.1, 2: 8.3})]
+    assert [s.name for s in finder.confirmed()] == [slow]
+    # really 120 Hz: every second copy of the slow reading is missing
+    finder.screens = [screen(slow, -4.1, {4: 5.0}), screen(fast, -4.3, {2: 10.0})]
+    assert fast in [s.name for s in finder.confirmed()]
+    # another screen, with a clock of its own
+    finder.screens = [screen(slow, -4.1, {4: 9.0}), screen(fast, 3.0, {2: 9.0})]
+    assert len(finder.confirmed()) == 2
+
+
+def test_frame_rate_steps_beside_a_tone_are_not_a_screen() -> None:
+    """Taken from a real recording: the text on the page put tones 30 and 40 frames away."""
+    def screen(ppm: float, at: dict[int, tuple[float, float]]) -> Screen:
+        t = T["1920x1080@60"]
+        return Screen("1920x1080@60", t, ppm, {h: Sighting(h, h * t.pixel_clock_hz, hz, 9.0, power)
+                                               for h, (hz, power) in at.items()}, twice=True)
+
+    finder = Finder(Room([]))
+    real = screen(-3.8, {2: (-992.0, 6.9), 4: (-2239.0, 9.6)})
+    finder.screens = [real, screen(-6.4, {2: (-992.0 - 1800, 4.5), 4: (-2239.0 - 2400, 5.1)})]
+    assert finder.confirmed() == [real]
+    # a second screen keeps its own clock, so its distance grows with the multiple
+    finder.screens = [real, screen(-6.4, {2: (-992.0 - 770, 4.5), 4: (-2239.0 - 1540, 5.1)})]
+    assert len(finder.confirmed()) == 2
+
+
+def test_a_strong_signal_without_a_picture_is_not_promised() -> None:
+    def text(detail: float, score: float = 14.0) -> str:
+        at = {4: Sighting(4, 594e6, 0.0, score, detail=detail)}
+        return auto.describe(Screen("1920x1080@60", T["1920x1080@60"], 0.0, at))
+
+    assert "picture clear in about 1 s" in text(50.0)
+    assert "picture maybe clear" in text(0.07)
+    some = Screen("800x600@60", T["800x600@60"], 0.0, {h: Sighting(h, h * 40e6, 0.0, 14.0, detail=d)
+                                                       for h, d in {17: 0.03, 19: -0.07}.items()})
+    assert "copy-protected" in auto.describe(some)          # no more than chance
+    assert "copy-protected" in text(0.0) and "too weak here" in text(0.0, 7.0)
+
+
 def test_the_frame_around_a_picture_is_not_a_picture() -> None:
     # strong blanking, nothing of the content: 1. Content: 2
     room = Room([("800x600@60", 5.0, {14: (2.0, 0.0), 16: (0.5, 1.0)})], high_hz=700e6)
@@ -151,6 +198,16 @@ def test_the_frame_around_a_picture_is_not_a_picture() -> None:
     seen = found[0].sightings
     assert found[0].best.harmonic == 16
     assert seen[14].detail is None or seen[14].detail < 0.1 * seen[16].detail
+
+
+def test_a_radio_that_drifts_does_not_see_detail_on_an_empty_screen() -> None:
+    mode = "800x600@60"
+    finder = Finder(Room([(mode, 0.0, {14: (0.5, 0.0)})]), {mode: T[mode]})
+    freq = 14 * T[mode].pixel_clock_hz
+    s = Sighting(14, freq + 2e5, -2e5 + 70.0, 15.0, 9.0, 40.0)      # 70 Hz ago
+    finder._measure(s, 1.2, Screen(mode, T[mode], 0.0))
+    assert abs(s.tone_hz + 2e5) < 5
+    assert s.detail < 0.1
 
 
 class Window:
@@ -192,6 +249,18 @@ def test_live_picks_again_when_the_signal_fades(monkeypatch) -> None:
     assert len(shown) == 2 and "120.2" in shown[0] and "160.2" in shown[1]
     assert any("faded" in m for m in said)
     assert window.frames > 10
+
+
+def test_live_shows_the_screen_with_a_picture_not_the_strongest() -> None:
+    room = Room([("1280x720@60", 5.0, {2: (0.3, 0.0), 3: (0.3, 0.0)}),           # an empty page
+                 ("800x600@60", -12.0, {3: (0.12, 1.0), 4: (0.12, 1.0)})], high_hz=250e6)
+    finder = Finder(room, {m: T[m] for m in ("1280x720@60", "800x600@60")})
+    said: list[str] = []
+    shown = auto.run_auto(finder, [Window()], max_seconds=3, log=said.append)
+    assert shown.name == "800x600@60"
+    # told which one, that one it is
+    shown = auto.run_auto(finder, [Window()], max_seconds=3, pick=1, log=said.append)
+    assert shown.name == "1280x720@60"
 
 
 # ---- radios

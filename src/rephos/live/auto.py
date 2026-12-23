@@ -19,7 +19,7 @@ import numpy as np
 
 from rephos.live.mode import Timing
 from rephos.live.run import LiveConfig, run_clear, sidebar_of
-from rephos.live.scan import BESIDE, CLEAR, Finder, Screen, Sighting, multiples
+from rephos.live.scan import BESIDE, CLEAR, SURE, Finder, Screen, Sighting, multiples
 from rephos.live.sidebar import Mark, Request, Tuning
 
 
@@ -30,7 +30,12 @@ def describe(s: Screen) -> str:
     text = f"{size}  {t.refresh_hz:.2f} Hz  clock {s.ppm:+.1f} ppm  signal {s.score:.0f}  at {where}"
     if s.best.detail is not None:
         wait = s.seconds_to_clear
-        clear = "too weak here" if wait > 120 else f"clear in about {max(1, wait):.0f} s"
+        clear = f"clear in about {max(1, wait):.0f} s"
+        if wait > 120:
+            clear = "too weak here" if s.score < SURE else \
+                "not found: too weak, an empty page or copy-protected video"
+        elif s.best.detail < 1:             # little enough to be the frame around an empty page
+            clear = "maybe " + clear
         text += f"  picture {clear}"
     return text
 
@@ -101,18 +106,32 @@ class Keys:
         return int(line) if line.isdigit() else None
 
 
-def choose(screens: list[Screen], keys: Keys, log, wait_s: float = 15.0) -> int:
+def choose(screens: list[Screen], keys: Keys, log, wait_s: float = 15.0) -> int | None:
+    """The list, and the place in it that the user typed. None: nothing typed."""
     log(f"{len(screens)} screen{'s' if len(screens) > 1 else ''} in reach:")
     for i, s in enumerate(screens, 1):
         log(f"  {i}  {describe(s)}")
-    if len(screens) == 1:
-        return 0
-    if keys.typed:
-        log(f"type a number and Enter (1 in {wait_s:.0f} s). Later too, to change to another screen")
+    if keys.typed and len(screens) > 1:
+        log(f"type a number and Enter, or wait {wait_s:.0f} s for the first one with a picture. "
+            "Later too, to change to another screen")
         n = keys.number(wait_s)
         if n and n <= len(screens):
             return n - 1
-    return 0
+    return None
+
+
+PICTURE = 0.25          # detail that says picture: other devices mostly stay under half of it
+
+
+def with_a_picture(finder: Finder, screens: list[Screen], log) -> int:
+    """The first screen with a clear picture, or else the clearest. The strongest signal
+    can be an empty page, a protected video or a device that is no screen at all."""
+    for i, s in enumerate(screens):
+        if finder.survey(s) and (s.best.detail or 0.0) >= PICTURE:
+            return i
+        if i + 1 < len(screens):
+            log(f"\nno clear picture on {s.name}, trying {screens[i + 1].name}")
+    return min(range(len(screens)), key=lambda i: screens[i].seconds_to_clear)
 
 
 def config_for(s: Screen, base: LiveConfig, rate_sps: float) -> LiveConfig:
@@ -220,12 +239,16 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             "with --mode and where it leaks with --freq.")
         return None
     at = min(pick, len(screens)) - 1 if pick else choose(screens, keys, log)
+    picked = at is None and len(screens) > 1
+    at = with_a_picture(finder, screens, log) if picked else at or 0
     shown = Shown(finder, screens[at])
+    if picked:
+        shown.heard = dict(shown.screen.sightings)
 
     end = None if max_seconds is None else time.monotonic() + max_seconds
     watch = Watch()
     before: tuple[int, float] | None = None
-    moved = known = False                    # known: every multiple was just measured
+    moved, known = False, picked             # known: it was just measured
 
     def tell() -> None:
         if sidebar is not None:

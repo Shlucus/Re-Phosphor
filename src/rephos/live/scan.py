@@ -76,8 +76,11 @@ class Screen:
 
     @property
     def seconds_to_clear(self) -> float:
-        d = self.best.detail
-        return CLEAR / d if d and d > 0 else math.inf
+        """Infinite where the detail is no more than chance: with no picture it falls on either side
+        of zero, so the lowest one shows how far chance goes."""
+        d = self.best.detail or 0.0
+        chance = -min((s.detail for s in self.sightings.values() if s.detail is not None), default=0.0)
+        return CLEAR / d if d > max(0.0, 2 * chance) else math.inf
 
 
 class Tone(NamedTuple):
@@ -163,10 +166,26 @@ def _total(s: Screen) -> float:
 
 
 def _echo(s: Screen, of: Screen) -> bool:
-    """Only ever seen right beside a far stronger screen."""
-    return s is not of and all(any(
-        abs(a.freq_hz + a.tone_hz - b.freq_hz - b.tone_hz) < 1500 and b.power > a.power + GHOST
-        for b in of.sightings.values()) for a in s.sightings.values())
+    """Only ever seen right beside a far stronger screen, or whole frame-rate steps away from a
+    stronger one: the picture itself puts tones there. Another screen may sit on such a step at one
+    multiple, hardly at all of them."""
+    def beside(a: Sighting, b: Sighting) -> bool:
+        off = abs(a.freq_hz + a.tone_hz - b.freq_hz - b.tone_hz)
+        frames = off / of.timing.refresh_hz
+        step = off < of.timing.line_rate / 2 and abs(frames - round(frames)) * of.timing.refresh_hz < 10
+        return off < 1500 and b.power > a.power + GHOST or step and b.power > a.power + 2
+    return s is not of and all(any(beside(a, b) for b in of.sightings.values())
+                               for a in s.sightings.values())
+
+
+def _double(s: Screen, of: Screen) -> bool:
+    """The same tones at a whole fraction of the line rate, and that rate explains them too. A
+    screen with the fast lines would leave its slow reading without every second copy."""
+    if _whole(s.timing.line_rate / of.timing.line_rate) < 2:
+        return False
+    tones = [(b.freq_hz + b.tone_hz, b.score) for b in of.sightings.values()]
+    return all(any(abs(a.freq_hz + a.tone_hz - f) < SAME_PPM * 1e-6 * f and score > 0.8 * a.score
+                   for f, score in tones) for a in s.sightings.values())
 
 
 @dataclass(frozen=True)
@@ -303,7 +322,8 @@ class Finder:
         """Seen at several multiples, once so clearly that chance is out, or twice in a row."""
         ok = [s for s in self.screens if s.twice or s.score > 1.5 * SURE or
               len(s.sightings) > 1 and _total(s) > 2.4 * SURE]
-        return sorted((s for s in ok if not any(_echo(s, o) for o in ok)), key=lambda s: -s.score)
+        return sorted((s for s in ok if not any(_echo(s, o) or _double(s, o) for o in ok)),
+                      key=lambda s: -s.score)
 
     def _again(self) -> None:
         """A second listen for what one sweep leaves open: chance does not come back at the same
@@ -419,9 +439,12 @@ class Finder:
 
     def _best(self, screen: Screen, top: int, seconds: float) -> float:
         """Measures the `top` strongest sightings; the detail of the best one."""
-        for s in sorted(screen.sightings.values(), key=_promise)[:top]:
-            if s.detail is None:
-                self._measure(s, seconds, screen)
+        # the sums for one frequency run while the radio already listens at the next
+        with ThreadPoolExecutor(1) as beside:
+            jobs = [beside.submit(self._judge, self._take(s, seconds), s, screen)
+                    for s in sorted(screen.sightings.values(), key=_promise)[:top] if s.detail is None]
+            for job in jobs:
+                job.result()
         # a burst from something else can look like a picture once: the winner has to win twice
         checked: set[int] = set()
         while screen.best.detail is not None and screen.best.harmonic not in checked:
@@ -444,6 +467,7 @@ class Finder:
             s = max(screen.sightings.values(), key=lambda s: s.score)
             self.radio.tune(s.freq_hz, s.gain_db)
             x = cu8_to_complex(self.radio.read(seconds))
+            self._follow(x, s, screen)
             as_fast = replace(s, harmonic=s.harmonic // q)
             folder = _fold(x, self.radio.rate_sps, as_fast, self.timings[name])
             if folder is None:
@@ -459,9 +483,24 @@ class Finder:
                 screen.name, screen.timing, screen.others = name, self.timings[name], []
                 return
 
+    def _follow(self, x: np.ndarray, s: Sighting, screen: Screen) -> None:
+        """A radio that warms up moves by a frame-rate step within seconds, and one step beside the
+        tone an empty screen looks full of detail."""
+        fs = self.radio.rate_sps
+        ppm = ((s.freq_hz + s.tone_hz) / s.harmonic / screen.timing.pixel_clock_hz - 1) * 1e6
+        for t in Spectrum(x[:int(0.3 * fs)], fs).tones(s.freq_hz, screen.timing, s.harmonic, ppm,
+                                                       50.0, SAME_PPM) if len(x) else []:
+            s.tone_hz = t.hz
+
     def _measure(self, s: Sighting, seconds: float, screen: Screen) -> None:
+        self._judge(self._take(s, seconds), s, screen)
+
+    def _take(self, s: Sighting, seconds: float) -> np.ndarray:
         self.radio.tune(s.freq_hz, s.gain_db)
-        x = cu8_to_complex(self.radio.read(seconds))
+        return cu8_to_complex(self.radio.read(seconds))
+
+    def _judge(self, x: np.ndarray, s: Sighting, screen: Screen) -> None:
+        self._follow(x, s, screen)
         s.detail, name = measure(x, self.radio.rate_sps, s, screen,
                                  {n: self.timings[n] for n in (screen.name, *screen.others)})
         if s.detail > 0.1 and name != screen.name:       # same clock, other picture size
