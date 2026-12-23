@@ -26,7 +26,6 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import cv2
 import numpy as np
 from scipy.fft import fft2, irfft2
 
@@ -37,7 +36,7 @@ def cu8_to_complex(buf: bytes | np.ndarray) -> np.ndarray:
     """Interleaved unsigned 8-bit I/Q (rtl_sdr format) -> complex64."""
     a = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
     a -= 127.5
-    return (a[0::2] + 1j * a[1::2]).astype(np.complex64)
+    return a[:len(a) // 2 * 2].view(np.complex64)
 
 
 def envelope(iq: np.ndarray) -> np.ndarray:
@@ -664,6 +663,8 @@ class _Slice:
 
 def _wsum2c(z: np.ndarray, h: int, w: int) -> np.ndarray:
     """Sum of the wrapped h x w window centred on each element."""
+    import cv2  # slow to load, and only the strength view needs it
+
     up, left = h // 2, w // 2
     around = cv2.copyMakeBorder(z, up, h - 1 - up, left, w - 1 - left, cv2.BORDER_WRAP)
     out = cv2.boxFilter(around, -1, (w, h), normalize=False, anchor=(0, 0),
@@ -781,6 +782,8 @@ def deinterfere(fold_img: np.ndarray, peak: float = 8.0) -> np.ndarray:
     while a crop smears it over many. Spectral bins more than `peak` x the median of their 5x5
     neighbourhood are zeroed, except where content lives in a line-wide or column-wide shape
     (|fx| <= 2, or fy = 0: vertical bars). Two FFTs, ~7 ms for 628 x 264."""
+    import cv2  # slow to load, and only the strength view needs it
+
     x = fold_img.astype(np.float64)
     m = float(x.mean())
     spec = fft2(x - m)

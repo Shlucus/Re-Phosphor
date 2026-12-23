@@ -21,10 +21,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 
 import numpy as np
-from scipy.fft import fft
 
 from rephos.live.look import Look
-from rephos.live.scan import CLEAR as CLEAR_AT
+from rephos.live.mode import CLEAR as CLEAR_AT
 
 BINS = 1024                     # of the live graph
 PIECES = 16                     # averaged for one look
@@ -100,7 +99,7 @@ def spectrum(x: np.ndarray) -> np.ndarray:
     n = min(PIECES, len(x) // BINS)
     if n == 0:
         return np.zeros(BINS, np.float32)
-    z = fft(x[:n * BINS].reshape(n, BINS) * np.hanning(BINS).astype(np.float32), axis=1)
+    z = np.fft.fft(x[:n * BINS].reshape(n, BINS) * np.hanning(BINS).astype(np.float32), axis=1)
     p = (z.real ** 2 + z.imag ** 2).mean(0)
     return np.fft.fftshift(10 * np.log10(p + 1e-12))
 

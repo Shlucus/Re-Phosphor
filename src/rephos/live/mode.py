@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+CLEAR = 0.8             # detail x seconds of averaging at which big text reads well
+
 
 @dataclass(frozen=True)
 class Timing:
