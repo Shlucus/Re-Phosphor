@@ -80,6 +80,7 @@ class Screen:
     others: list[str] = field(default_factory=list)     # modes with the same totals
     twice: bool = False             # still there on a second listen
     chased: bool = False            # looked for at other multiples after one clear tone
+    number: int = 1                 # among those with the same name
 
     @property
     def pixel_clock_hz(self) -> float:
@@ -324,9 +325,15 @@ class Finder:
         self.low = max(low_hz, getattr(radio, "low_hz", 0))
         self.high = min(high_hz, getattr(radio, "high_hz", math.inf))
         self.log = log or (lambda m: None)
+        if radio is not None and not any(multiples(t, self.low, self.high) for t in self.timings.values()
+                                         if reach(t, radio.rate_sps) > 0):
+            raise ValueError("nothing can be found between "
+                             f"{self.low / 1e6:.0f} and {self.high / 1e6:.0f} MHz "
+                             f"with {radio.rate_sps / 1e6:g} MS/s")
         self.screens: list[Screen] = []
         self.last: tuple[Sighting, np.ndarray] | None = None    # the newest look at a best frequency
         self._going: Iterator[None] | None = None       # a sweep that stopped at a screen
+        self._over = False                  # it ended, but another() has not said so yet
         self._looks = 0                     # that every common mode has had
         self._offered: list[Screen] = []
         self._duds: list[Screen] = []       # offered, but no picture
@@ -356,12 +363,32 @@ class Finder:
               found: Callable[[Screen], None] | None = None, everything: bool = False) -> list[Screen]:
         """The screens in reach, from a new search. The rarer modes are only looked for when no
         common one is there, or with `everything`."""
-        self.screens, self._duds, self._looks = [], [], 0
-        self._going = self._hops(seconds, each, everything)
+        self._restart(seconds, each, everything)
         while self._going is not None:
             self.more(found, thorough=True)
         self.screens = self.confirmed()
         return self.screens
+
+    def _restart(self, seconds: float = TONE_S, each: int = 4, everything: bool = False) -> None:
+        self.screens, self._duds, self._looks, self._over = [], [], 0, False
+        self._going = self._hops(seconds, each, everything)
+
+    def again(self, gone: Screen) -> Iterator[bool]:
+        """A new search because `gone` can't be heard any more, one frequency at a time. True: there
+        it is again. It is listened for all the time, a search alone would take long to come by."""
+        likely = sorted(gone.sightings.values(), key=_promise)[:3]
+        self._restart()
+        n = 0
+        while self._looks < 2 and self._next() is not None:
+            n += 1
+            if n % 8 == 0:
+                heard: dict[int, Sighting] = {}
+                for s in likely:
+                    self._hear(s.harmonic, gone, heard)
+                if sum(s.score for s in heard.values()) > SURE:
+                    yield True
+                    return
+            yield False
 
     @property
     def unfinished(self) -> bool:
@@ -396,16 +423,17 @@ class Finder:
     def another(self, pause: bool = False) -> Screen | None:
         """The next screen, sweeping no further than it takes to find one. None: that was all, or
         with pause, every common mode was looked at twice and the search is still `unfinished`."""
-        if self._going is None:
+        if self._going is None and not self._over:
             self._going, self._offered, self._looks = self._hops(TONE_S, 4, False), [], 0
         self._duds = list(self._offered)
         while True:
             if pause and self._looks >= 2:
                 return None
-            swept = self._next() is None
+            swept = self._over or self._next() is None
             new = [s for s in self.confirmed()
                    if not any(s is o or s.name == o.name and abs(s.ppm - o.ppm) < SAME_PPM
                               for o in self._offered) and (swept or not self._undecided(s))]
+            self._over = swept and bool(new)
             if new:
                 self._offered.append(max(new, key=lambda s: max(x.power for x in s.sightings.values())))
                 return self._offered[-1]
@@ -440,8 +468,6 @@ class Finder:
                     if looks >= enough and (group is rest or self._settled(everything)):
                         job = None
                         break
-                if len(x) == 0:
-                    return
                 been.add(hop.freq_hz)
                 job = self._beside.submit(self.look, x, freq, gain, hop.targets)
             if job is not None:
