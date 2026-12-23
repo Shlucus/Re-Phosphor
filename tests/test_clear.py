@@ -266,3 +266,13 @@ def test_blanking_is_not_lost_on_a_plain_page():
     finder = still.BlankingFinder((VT, 66), 1 - W / HT, VT - HGT)
     for page in [busy] * 3 + [plain] * 8:
         assert finder.look(raster(page)) == (100, 7)
+
+
+def test_following_ends_when_nothing_matches_at_all(monkeypatch):
+    folder, _ = run(leak(3, 0))
+    folder.layer, folder.speed = (folder.sum, folder.known), np.array([5.0, 0.0])
+    folder.held, folder.followed = [folder.mean] * folder.BEAT, 5
+    monkeypatch.setattr(folder, "_shift", lambda *a: ((0, 0), 0.0))
+    for _ in range(3):
+        assert folder._carry(folder.mean, 1.0) is folder.mean
+    assert folder.layer is None
