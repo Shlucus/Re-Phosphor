@@ -360,6 +360,8 @@ def test_clicks_become_wishes(window) -> None:
     bar._click(bar._y(240e6))
     assert bar.take() == Request("harmonic", 6)
     assert bar.take() is None
+    bar.tuned(tuning(harmonic=6))
+    bar.tuned(tuning())
     bar._click(bar._y(120e6))                        # already there
     bar._click(bar._y(700e6))                        # nothing near
     assert bar.take() is None
@@ -468,3 +470,20 @@ def test_keys_change_the_colours(window) -> None:
         window.root.event_generate(f"<Key-{key}>")
         window.poll()
         assert window.sidebar.look == look
+
+
+def test_quick_clicks_add_up_and_show_at_once(window) -> None:
+    bar = window.sidebar
+    bar.tuned(tuning(gain_db=20.0))
+    shown = lambda: bar.rows["Gain"][1].cget("text")                         # noqa: E731
+    for _ in range(3):
+        bar.step("Gain", True)
+    assert shown() == "32 dB" and bar.take() == Request("gain", 32.0)
+    bar.tuned(tuning(gain_db=20.0, marks=()))        # news from before the radio got there
+    assert shown() == "32 dB"
+    bar.step("Gain", True)
+    bar.tuned(tuning(gain_db=32.0))                  # there, but by now it should be more
+    assert shown() == "36 dB" and bar.take() == Request("gain", 36.0)
+    bar.tuned(tuning(gain_db=36.0))
+    bar.tuned(tuning(gain_db=10.0))                  # the program's own choice
+    assert shown() == "10 dB"

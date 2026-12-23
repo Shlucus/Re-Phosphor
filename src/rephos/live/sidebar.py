@@ -30,6 +30,7 @@ BINS = 1024                     # of the live graph
 PIECES = 16                     # averaged for one look
 AVERAGES_S = (1, 2, 3, 5, 10, 20, 30, 60, 120)
 GAIN_STEP_DB = 4.0
+LONGEST = "1920x1080@59.94"     # name of a screen: there has to be room for it
 HOLD_S = 3.0                    # an answer to the user stays that long
 LEAST, MOST = 0.005, 10.0       # detail of the shortest and the longest bar
 
@@ -65,6 +66,11 @@ class Tuning:
     screen: int = 0
     partial: bool = False           # the search stopped at the first screen: there may be more
     automatic: bool | None = None   # None: there is no automatic to go back to
+
+
+# where a wish of the user's shows up in there
+FIELDS = {"screen": "screen", "harmonic": "harmonic", "gain": "gain_db", "average": "longest_s"}
+WISHES = {"Screen": "screen", "Band": "harmonic", "Gain": "gain", "Average": "average"}
 
 
 @dataclass(frozen=True)
@@ -147,6 +153,8 @@ class Sidebar:
         self.row = small.metrics("linespace")
         self.now: Tuning | None = None
         self.asked: Request | None = None
+        self.wanted: Request | None = None      # shown already, though the radio isn't there yet
+        self.was: float | None = None           # what it was when that was asked for
         self.level: np.ndarray | None = None
         self.floor = 0.0
         self.pointed: Mark | None = None
@@ -174,8 +182,12 @@ class Sidebar:
             self.pages[name] = page = tk.Frame(self.holder, bg=BACK)
             self.heads[name] = self._button(self.tabs, name, lambda name=name: self.open(name))
             build(page, save)
-        # as high as the highest page: the graph above must not jump from one to the other
+        # as large as the largest page: the graph above must not jump from one to the other
+        self.rows["Screen"][1].configure(text=LONGEST)
         root.update_idletasks()
+        self.w = max(self.w, *(p.winfo_reqwidth() for p in self.pages.values()))
+        self.live.configure(width=self.w)
+        self.rows["Screen"][1].configure(text="")
         self.holder.configure(width=self.w, height=max(p.winfo_reqheight()
                                                        for p in self.pages.values()))
         self.holder.pack(side="bottom", fill="x")
@@ -264,7 +276,10 @@ class Sidebar:
         row = self._row(page, "Colors")
         self.grey = self._button(row, "Gray", lambda: self.show_as(heat=False))
         self.heat = self._button(row, "Heat", lambda: self.show_as(heat=True))
-        self._later(self._button(row, "Real", lambda: None), "Real colors")
+        real = self._button(row, "Real", lambda: None)
+        self._later(real, "Real colors")
+        for b in (self.grey, self.heat, real):
+            b.configure(padx=1)                  # three in a row: with wide fonts they need the room
         self.invert = self._button(self._row(page, "Invert"), "Off",
                                    lambda: self.show_as(invert=not self.look.invert))
         for name in ("Brightness", "Contrast"):
@@ -358,6 +373,10 @@ class Sidebar:
                 or what in ("harmonic", "gain") and t.gain_db is None:
             return
         self.asked = Request(what, value)
+        self.wanted, self.was = None, self._told(what)
+        if self.was is not None:
+            self.wanted = self.asked
+            self._show_rows()
         if what == "harmonic":
             self.say(f"going to band \u00d7{value:.0f}...")
         elif what != "average":
@@ -368,24 +387,33 @@ class Sidebar:
         asked, self.asked = self.asked, None
         return asked
 
+    def _told(self, what: str) -> float | None:
+        """The value of a row as the radio has it."""
+        return getattr(self.now, FIELDS[what]) if what in FIELDS else None
+
+    def _value(self, what: str) -> float | None:
+        """The same as the user wants it: three quick clicks are three steps."""
+        return self.wanted.value if self.wanted and self.wanted.what == what else self._told(what)
+
     def step(self, name: str, up: bool) -> None:
         t = self.now
         if t is None:
             return
+        now = self._value(WISHES[name])
         if name == "Band":
-            m = beside(t.marks, t.harmonic, up)
+            m = beside(t.marks, now, up)
             if m:
                 self.ask("harmonic", m.harmonic)
         elif name == "Gain" and t.gain_db is not None:
-            g = min(t.max_gain_db, max(0.0, t.gain_db + (GAIN_STEP_DB if up else -GAIN_STEP_DB)))
-            if g != t.gain_db:
+            g = min(t.max_gain_db, max(0.0, now + (GAIN_STEP_DB if up else -GAIN_STEP_DB)))
+            if g != now:
                 self.ask("gain", g)
         elif name == "Average":
-            s = step_average(t.longest_s, up)
-            if s != t.longest_s:
+            s = step_average(now, up)
+            if s != now:
                 self.ask("average", s)
         elif name == "Screen" and len(t.screens) > 1:
-            self.ask("screen", (t.screen + (1 if up else -1)) % len(t.screens))
+            self.ask("screen", (now + (1 if up else -1)) % len(t.screens))
 
     def toggle(self) -> str:
         self.visible = not self.visible
@@ -419,7 +447,21 @@ class Sidebar:
         if self.now is None or t.freq_hz != self.now.freq_hz:
             self.level = None                    # another band: its graph starts afresh
         self.now = t
+        w = self.wanted
+        if w and not (self.asked and self.asked.what == w.what) and self._told(w.what) != self.was:
+            self.wanted = None                   # it is there
         self.head.configure(text=f"{t.freq_hz / 1e6:.2f} MHz")
+        self._show_rows()
+        self._paint(self.auto, t.automatic is not None, bool(t.automatic))
+        self.search.configure(text="More screens" if t.partial else "Find screens")
+        for b in (self.search, self.measure):
+            self._paint(b, t.automatic is not None)
+        self._draw_range()
+
+    def _show_rows(self) -> None:
+        t = self.now
+        if self.wanted:                          # as if the radio were there already
+            t = replace(t, **{FIELDS[self.wanted.what]: self.wanted.value})
         real = t.gain_db is not None
         many = t.automatic is not None and len(t.screens) > 1
         for name, text, on in (
@@ -431,11 +473,6 @@ class Sidebar:
             value.configure(text=text)
             for b in (less, more):
                 self._paint(b, on)
-        self._paint(self.auto, t.automatic is not None, bool(t.automatic))
-        self.search.configure(text="More screens" if t.partial else "Find screens")
-        for b in (self.search, self.measure):
-            self._paint(b, t.automatic is not None)
-        self._draw_range()
 
     def status(self, s: Status) -> None:
         if not self.visible:
@@ -521,5 +558,5 @@ class Sidebar:
 
     def _click(self, y: float) -> None:
         m = self._nearest(y)
-        if m and m.harmonic != self.now.harmonic:
+        if m and m.harmonic != self._value("harmonic"):
             self.ask("harmonic", m.harmonic)
