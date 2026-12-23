@@ -251,6 +251,16 @@ def test_live_picks_again_when_the_signal_fades(monkeypatch) -> None:
     assert window.frames > 10
 
 
+def test_the_finder_speaks_from_one_thread() -> None:
+    """Its words go to a window, and Tk only listens to the thread that made it."""
+    room = Room([("800x600@60", -12.0, {3: (0.2, 1.0), 4: (0.12, 1.0)})], high_hz=250e6)
+    threads = set()
+    finder = Finder(room, {"800x600@60": T["800x600@60"]},
+                    log=lambda m: threads.add(threading.get_ident()))
+    finder.survey(finder.sweep()[0])
+    assert threads == {threading.get_ident()}
+
+
 def test_live_shows_the_screen_with_a_picture_not_the_strongest() -> None:
     room = Room([("1280x720@60", 5.0, {2: (0.3, 0.0), 3: (0.3, 0.0)}),           # an empty page
                  ("800x600@60", -12.0, {3: (0.12, 1.0), 4: (0.12, 1.0)})], high_hz=250e6)

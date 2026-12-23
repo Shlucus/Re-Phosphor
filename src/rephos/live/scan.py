@@ -438,7 +438,7 @@ class Finder:
             jobs = [beside.submit(self._judge, self._take(s, seconds), s, screen)
                     for s in sorted(screen.sightings.values(), key=_promise)[:top] if s.detail is None]
             for job in jobs:
-                job.result()
+                self.log(job.result())           # from this thread: a window may be listening
         # a burst from something else can look like a picture once: the winner has to win twice
         checked: set[int] = set()
         while screen.best.detail is not None and screen.best.harmonic not in checked:
@@ -487,20 +487,20 @@ class Finder:
             s.tone_hz = t.hz
 
     def _measure(self, s: Sighting, seconds: float, screen: Screen) -> None:
-        self._judge(self._take(s, seconds), s, screen)
+        self.log(self._judge(self._take(s, seconds), s, screen))
 
     def _take(self, s: Sighting, seconds: float) -> np.ndarray:
         self.radio.tune(s.freq_hz, s.gain_db)
         return cu8_to_complex(self.radio.read(seconds))
 
-    def _judge(self, x: np.ndarray, s: Sighting, screen: Screen) -> None:
+    def _judge(self, x: np.ndarray, s: Sighting, screen: Screen) -> str:
         self._follow(x, s, screen)
         s.detail, name = measure(x, self.radio.rate_sps, s, screen,
                                  {n: self.timings[n] for n in (screen.name, *screen.others)})
         if s.detail > 0.1 and name != screen.name:       # same clock, other picture size
             screen.others = [n for n in (screen.name, *screen.others) if n != name]
             screen.name, screen.timing = name, self.timings[name]
-        self.log(f"{s.freq_hz / 1e6:.1f} MHz: tone {s.score:.0f}, picture {s.detail:.2f}")
+        return f"{s.freq_hz / 1e6:.1f} MHz: tone {s.score:.0f}, picture {s.detail:.2f}"
 
 
 def _fold(x: np.ndarray, fs: float, s: Sighting, t: Timing) -> StillFolder | None:
