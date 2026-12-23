@@ -16,26 +16,28 @@ typedef Py_ssize_t N;
 
 static N wrap(N i, N n) { i %= n; return i < 0 ? i + n : i; }
 
-/* mean over `size` (odd) rows around each row, of `w` floats a row */
-static void box_rows(const float *ONLY x, float *ONLY out, N h, N w, N size, float *ONLY sum) {
-    N r, c, half = size / 2;
+/* mean over `size` (odd) rows around row r, of `w` floats a row. Rows in order: `sum` runs along */
+static void box_row(const float *ONLY x, float *ONLY o, N r, N h, N w, N size, float *ONLY sum) {
+    N c, half = size / 2;
     float by = 1.0f / size;
-    for (r = 0; r < h; r++) {
-        const float *in = x + wrap(r + half + 1, h) * w, *gone = x + wrap(r - half, h) * w;
-        float *ONLY o = out + r * w;
-        if (r % 64 == 0) {                 /* start afresh, so rounding can't pile up */
-            N k;
-            memset(sum, 0, w * sizeof *sum);
-            for (k = r - half; k <= r + half; k++) {
-                const float *p = x + wrap(k, h) * w;
-                for (c = 0; c < w; c++) sum[c] += p[c];
-            }
-        }
-        for (c = 0; c < w; c++) {
-            o[c] = sum[c] * by;
-            sum[c] += in[c] - gone[c];
+    const float *in = x + wrap(r + half + 1, h) * w, *gone = x + wrap(r - half, h) * w;
+    if (r % 64 == 0) {                     /* start afresh, so rounding can't pile up */
+        N k;
+        memset(sum, 0, w * sizeof *sum);
+        for (k = r - half; k <= r + half; k++) {
+            const float *p = x + wrap(k, h) * w;
+            for (c = 0; c < w; c++) sum[c] += p[c];
         }
     }
+    for (c = 0; c < w; c++) {
+        o[c] = sum[c] * by;
+        sum[c] += in[c] - gone[c];
+    }
+}
+
+static void box_rows(const float *ONLY x, float *ONLY out, N h, N w, N size, float *ONLY sum) {
+    N r;
+    for (r = 0; r < h; r++) box_row(x, out + r * w, r, h, w, size, sum);
 }
 
 /* a row with `half` more bins at both ends; returns where the row itself starts in `line` */
@@ -82,6 +84,11 @@ static void most_bins(float *x, N h, N w, N size, float *ONLY line) {
     }
 }
 
+static int coprime(N a, N b) {
+    while (b) { N c = a % b; a = b; b = c; }
+    return a == 1;
+}
+
 /* the k-th smallest of n floats, which end up in another order */
 static float kth(float *x, N n, N k) {
     N lo = 0, hi = n - 1;
@@ -100,11 +107,11 @@ static float kth(float *x, N n, N k) {
     return x[k];
 }
 
-/* detail = a - low, in place, and its power */
-static void take(float *ONLY a, const float *ONLY low, float *ONLY p, N n) {
+/* detail = a - low, and its power */
+static void take(const float *ONLY a, const float *ONLY low, float *ONLY d, float *ONLY p, N n) {
     N c;
-    for (c = 0; c < 2 * n; c++) a[c] -= low[c];
-    for (c = 0; c < n; c++) p[c] = a[2 * c] * a[2 * c] + a[2 * c + 1] * a[2 * c + 1];
+    for (c = 0; c < 2 * n; c++) d[c] = a[c] - low[c];
+    for (c = 0; c < n; c++) p[c] = d[2 * c] * d[2 * c] + d[2 * c + 1] * d[2 * c + 1];
 }
 
 /* the part of the detail that noise of power times * v does not explain; q is used up */
@@ -126,7 +133,7 @@ static PyObject *clean(PyObject *self, PyObject *args) {
     Py_buffer x, var, out;
     PyObject *levels;
     N h, w, i, r, c, count;
-    float *a, *low, *mid, *p, *q, *line, *wide;
+    float *a, *low, *d, *mid, *p, *q, *line, *wide;
     float *sum;
     if (!PyArg_ParseTuple(args, "y*y*w*nnO!", &x, &var, &out, &h, &w, &PyTuple_Type, &levels))
         return NULL;
@@ -137,13 +144,12 @@ static PyObject *clean(PyObject *self, PyObject *args) {
     for (i = 0; i < count && !bad; i++)
         bad = !PyArg_ParseTuple(PyTuple_GET_ITEM(levels, i), "dddd", lv[i], lv[i] + 1, lv[i] + 2,
                                 lv[i] + 3);
-    a = malloc(8 * h * w); low = malloc(8 * h * w); mid = malloc(8 * h * w);
-    p = malloc(4 * h * w); q = malloc(4 * h * w);
-    line = malloc((w + 64) * sizeof *line); sum = malloc(w * sizeof *sum);
+    a = malloc(8 * h * w); low = malloc(8 * h * w); d = malloc(8 * h * w); p = malloc(4 * h * w);
+    q = malloc(4 * w); line = malloc((w + 64) * sizeof *line); sum = malloc(w * sizeof *sum);
     for (i = 0, r = 0; i < count && !bad; i++) r = r > (N)lv[i][1] ? r : (N)lv[i][1];
-    wide = malloc((w + r + 1) * 2 * sizeof *wide);
-    if (bad || !wide || !a || !low || !mid || !p || !q || !line || !sum) {
-        free(a); free(low); free(mid); free(p); free(q); free(line); free(wide); free(sum);
+    mid = malloc(8 * w); wide = malloc((w + r + 1) * 2 * sizeof *wide);
+    if (bad || !wide || !a || !d || !low || !mid || !p || !q || !line || !sum) {
+        free(a); free(low); free(d); free(mid); free(p); free(q); free(line); free(wide); free(sum);
         PyBuffer_Release(&x); PyBuffer_Release(&var); PyBuffer_Release(&out);
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "clean: sizes do not fit");
         return NULL;
@@ -156,29 +162,29 @@ static PyObject *clean(PyObject *self, PyObject *args) {
     for (i = 0; i < count; i++) {
         N by = (N)lv[i][0] / 2, side = (N)lv[i][1] / 2;
         float times = (float)(lv[i][2] * lv[i][3]);
+        /* row by row, so that everything about a row is still in the cache */
         for (r = 0; r < h; r++) {
-            const float *u = a + 2 * w * wrap(r - by, h), *d = a + 2 * w * wrap(r + by, h),
-                        *e = a + 2 * w * r;
-            float *ONLY m = mid + 2 * w * r;
-            for (c = 0; c < 2 * w; c++) m[c] = 0.25f * (u[c] + d[c]) + 0.5f * e[c];
-        }
-        if (side)
-            for (r = 0; r < h; r++) {
-                const float *ONLY m = around(mid + 2 * w * r, wide, 2 * w, 2 * side);
-                float *ONLY l = low + 2 * w * r;
+            const float *u = a + 2 * w * wrap(r - by, h), *e = a + 2 * w * r,
+                        *under = a + 2 * w * wrap(r + by, h);
+            float *ONLY l = low + 2 * w * r, *ONLY m = side ? mid : l;
+            for (c = 0; c < 2 * w; c++) m[c] = 0.25f * (u[c] + under[c]) + 0.5f * e[c];
+            if (side) {
+                const float *ONLY z = around(mid, wide, 2 * w, 2 * side);
                 for (c = 0; c < 2 * w; c++)
-                    l[c] = 0.25f * (m[c - 2 * side] + m[c + 2 * side]) + 0.5f * m[c];
+                    l[c] = 0.25f * (z[c - 2 * side] + z[c + 2 * side]) + 0.5f * z[c];
             }
-        else { float *t = low; low = mid; mid = t; }
-        take(a, low, p, h * w);
-        box_rows(p, q, h, w, 4 * (N)lv[i][0] + 1, sum);
-        box_bins(q, h, w, 3, line);
-        give(a, v, q, o, times, h * w);
+            take(e, l, d + 2 * w * r, p + w * r, w);
+        }
+        for (r = 0; r < h; r++) {
+            box_row(p, q, r, h, w, 4 * (N)lv[i][0] + 1, sum);
+            box_bins(q, 1, w, 3, line);
+            give(d + 2 * w * r, v + w * r, q, o + 2 * w * r, times, w);
+        }
         { float *t = a; a = low; low = t; }
     }
     for (c = 0; c < 2 * h * w; c++) o[c] += a[c];
     Py_END_ALLOW_THREADS
-    free(a); free(low); free(mid); free(p); free(q); free(line); free(wide); free(sum);
+    free(a); free(low); free(d); free(mid); free(p); free(q); free(line); free(wide); free(sum);
     PyBuffer_Release(&x); PyBuffer_Release(&var); PyBuffer_Release(&out);
     Py_RETURN_NONE;
 }
@@ -241,6 +247,9 @@ static PyObject *surprise(PyObject *self, PyObject *args) {
     box_rows(lv, lb, t, 2 * w, 3, sum);
     for (c = 0; c < n; c++) stat[1][c] = lb[2 * c] * lb[2 * c] + lb[2 * c + 1] * lb[2 * c + 1];
     for (c = 0; c < n; c++) { o[c] = 0; on[c] = s[c] > 0; ons += s[c] > 0; }
+    /* a few thousand values tell what is normal, taken so that they come from every column */
+    N every = ons / 3500 > 3 ? ons / 3500 : 3;
+    while (every > 3 && !coprime(every, w)) every++;
     for (i = 0; i < count && ons; i++) {
         N rows = (N)pt[i][1], bins = (N)pt[i][2];
         double top = pt[i][3], low = pt[i][4], mid = pt[i][5];
@@ -254,8 +263,10 @@ static PyObject *surprise(PyObject *self, PyObject *args) {
             if (bins > 1) box_bins(part, t, w, bins, line);
             for (c = 0; c < n; c++) z[c] /= part[c] > 0.3f ? part[c] : 0.3f;
         }
-        for (few = 0, k = 0, c = 0; c < n; c++)
-            if (on[c] > 0 && k++ % 3 == 0) y[few++] = z[c];
+        if (ons == n) for (few = 0, c = 0; c < n; c += every) y[few++] = z[c];
+        else
+            for (few = 0, k = 0, c = 0; c < n; c++)
+                if (on[c] > 0 && k++ % every == 0) y[few++] = z[c];
         N at = (N)(0.15 * (few - 1) + 0.5);
         double b = kth(y, few, at);
         double a = kth(y, at + 1, (N)(0.05 * (few - 1) + 0.5));     /* everything smaller is there now */

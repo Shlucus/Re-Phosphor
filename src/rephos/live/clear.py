@@ -15,6 +15,7 @@ Everything is a running update on one raster, so it costs far less than solving 
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Callable
 
@@ -419,13 +420,17 @@ class ClearFolder:
         stats = (self._tile(power(d)) * sure,
                  power(box(self._tile(d) * np.sqrt(3 * self.tile_rows * sure), (3, 1))))
         out, found = np.zeros(sure.shape, np.float32), np.zeros(len(STEPS))
+        # a few thousand values tell what is normal, taken so that they come from every column
+        every = max(3, np.count_nonzero(on) // 3500)
+        while every > 3 and math.gcd(every, self.nc) > 1:
+            every += 1
         for which, *size, top, low, mid in PATCHES:
             z = box(stats[which], size)
             if size != [1, 1]:
                 z = z / np.maximum(box(on.astype(np.float32), size), 0.3)
             # interference comes in stripes and bursts, so what is normal is read off the calmest
             # part: the blanking alone is more than that
-            a, b = np.percentile(z[on][::3], (5, 15))
+            a, b = np.percentile(z[on][::every], (5, 15))
             z = 1 + (z - max(1.0, float(b) / mid)) / max(1.0, float(b - a) / (mid - low))
             z = np.maximum(z, 1)
             z = 6 / (top - 1 - np.log(top)) * (z - 1 - np.log(z)) * on
