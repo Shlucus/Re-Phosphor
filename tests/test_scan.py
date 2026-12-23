@@ -302,6 +302,20 @@ def test_live_shows_the_first_screen_without_searching_on(monkeypatch) -> None:
     assert len(looked) < len(more) == len(set(more))
 
 
+def test_a_faint_picture_gets_a_longer_look() -> None:
+    """The strongest signal has less of the picture than a weaker one, both little."""
+    name = "800x600@60"
+    room = Room([(name, 5.0, {3: (0.2, 0.05), 4: (0.1, 0.25), 6: (0.15, 0.0)})], high_hz=290e6)
+    finder = Finder(room, {name: T[name]})
+    screen = finder.sweep()[0]
+    said: list[str] = []
+    finder.log = said.append
+    assert finder.survey(screen)
+    assert screen.best.harmonic == 4 and screen.best.looked_s > 1
+    assert any("longer look" in m for m in said)
+    assert screen.sightings[3].power > screen.best.power
+
+
 def test_a_search_goes_on_where_it_stopped() -> None:
     room = Room([("1280x720@60", 5.0, {2: (0.3, 1.0), 3: (0.3, 1.0)}),
                  ("800x600@60", -12.0, {3: (0.2, 1.0), 4: (0.2, 1.0)})])

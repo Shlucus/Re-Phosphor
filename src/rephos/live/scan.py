@@ -48,7 +48,10 @@ PLENTY = 4.0            # detail that makes a better frequency not worth looking
 BESIDE = 0.08           # radios are noisy at their exact centre: tune this far next to a tone
 CLEAR = 0.8             # detail x seconds of averaging at which big text reads well
 TONE_S = 0.3            # a tone and its copies stand out in this much signal
-LOOK_S = 0.5            # and the detail of the picture is known well enough in this much
+LOOK_S = 0.5            # and the detail of the picture is known to about 0.05 in this much
+ROUGH = 0.025           # / seconds of listening: how far chance moves the detail
+FAINT = 1.0             # below this detail that is too rough to choose by, so the best ones get
+CLOSER = ((2.0, 6), (5.0, 2))       # (seconds, how many): longer looks, until one is clearly best
 
 
 @dataclass
@@ -62,6 +65,7 @@ class Sighting:
     power: float = 0.0              # of the tone over the noise, in nepers
     gain_db: float = 0.0
     detail: float | None = None     # picture against noise after one second; None: not measured
+    looked_s: float = 0.0           # how long that was measured, 0: not known
 
 
 @dataclass
@@ -93,6 +97,8 @@ class Screen:
         of zero, so the lowest one shows how far chance goes."""
         d = self.best.detail or 0.0
         chance = -min((s.detail for s in self.sightings.values() if s.detail is not None), default=0.0)
+        if self.best.looked_s > LOOK_S:
+            chance = ROUGH / self.best.looked_s
         return CLEAR / d if d > max(0.0, 2 * chance) else math.inf
 
 
@@ -549,20 +555,57 @@ class Finder:
         screen.sightings = found
         if self._faster(screen, clearest):
             return self.survey(screen, everything)      # other multiples now: `only` is of no use
+        faint = screen.best.detail < FAINT
+        if faint:
+            self._closer(screen, everything)
         # a burst from something else can look like a picture once: the winner has to win twice
         checked: set[int] = set()
         while screen.best.harmonic not in checked:
             s = screen.best
             checked.add(s.harmonic)
             self.radio.tune(s.freq_hz, s.gain_db)
-            x, before = cu8_to_complex(self.radio.read(LOOK_S)), s.detail
+            before, looked = s.detail, s.looked_s
+            x = cu8_to_complex(self.radio.read(LOOK_S))
             self.last = s, x
             self._wait(self._beside.submit(self._judge, x, s, screen))
+            if faint:                        # a short look says less than the long one before
+                s.detail, s.looked_s = before, looked
+                break
             s.detail = min(s.detail, before)
         best = screen.best
         screen.ppm = ((best.freq_hz + best.tone_hz) / best.harmonic
                       / screen.timing.pixel_clock_hz - 1) * 1e6
         return True
+
+    def _closer(self, screen: Screen, everything: bool) -> None:
+        """Listens longer at the frequencies that could be the best one. Far away the picture is
+        fainter than what chance adds to a short look. everything: at all that could be."""
+        rough = ROUGH / LOOK_S
+        for seconds, most in CLOSER:
+            best = screen.best.detail
+            close = sorted((s for s in screen.sightings.values() if s.detail > best - 3 * rough),
+                           key=lambda s: -s.detail)[:None if everything else most]
+            if len(close) < 2:
+                return
+            jobs = []
+            try:
+                for i, s in enumerate(close, 1):
+                    self.log(f"faint, a longer look at {s.freq_hz / 1e6:.0f} MHz ({i} of {len(close)})")
+                    self.radio.tune(s.freq_hz, s.gain_db)
+                    x = cu8_to_complex(self.radio.read(seconds))
+                    if len(x):
+                        jobs.append((s, self._beside.submit(self._judge, x, s, screen)))
+                for s, job in jobs:
+                    self._wait(job)
+                    self.log(f"{s.freq_hz / 1e6:.1f} MHz: picture {s.detail:.3f}")
+            finally:
+                wait([j for _, j in jobs if not j.cancel()])
+            looked = [s for s, _ in jobs]
+            best = max((s.detail for s in looked), default=best)
+            for s in screen.sightings.values():
+                if all(s is not o for o in looked):     # luck in a short look must not win now
+                    s.detail = min(s.detail, best - rough)
+            rough = ROUGH / seconds
 
     def visit(self, screen: Screen, s: Sighting) -> Sighting:
         """Goes there, with that gain, and finds the tone again."""
@@ -634,6 +677,7 @@ class Finder:
             self._follow(x, s, screen)
         s.detail, name = measure(x, self.radio.rate_sps, s, screen,
                                  {n: self.timings[n] for n in (screen.name, *screen.others)})
+        s.looked_s = len(x) / self.radio.rate_sps
         if s.detail > 0.1 and name != screen.name:       # same clock, other picture size
             screen.others = [n for n in (screen.name, *screen.others) if n != name]
             screen.name, screen.timing = name, self.timings[name]
