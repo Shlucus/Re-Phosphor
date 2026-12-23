@@ -28,6 +28,7 @@ from rephos.live.sidebar import BINS, PIECES, Status
 from rephos.live.still import BlankingFinder, CarrierFinder, Notch
 
 DETAIL_S = 1.5                  # between two looks at how clear the picture is
+WAIT_S = 0.015                  # between two looks at what the user does
 
 
 @dataclass
@@ -285,13 +286,16 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             yield (folder.ride(notch.clean(x)), (len(b) + gap) / (2 * cfg.rate_sps),
                    gap / (2 * cfg.rate_sps))
 
-    for pieces, took, gone in _ahead(ridden(), lambda: folder.locked):
+    def alive_now() -> bool:
+        return all([not hasattr(s, "poll") or s.poll() for s in sinks])
+
+    for pieces, took, gone in _ahead(ridden(), lambda: folder.locked, alive_now):
         t0 = time.monotonic()
         folder.take(pieces)
         signal_t += took
         # as a share of the last ten seconds. What was missed before the first piece is no loss
         lost += (gone / took - lost) * min(1.0, took / 10) if frames else 0.0
-        alive = all([not hasattr(s, "poll") or s.poll() for s in sinks])
+        alive = alive_now()
         img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
         if img is not None:
             if cfg.crop:
@@ -334,47 +338,49 @@ def sidebar_of(sinks: list):
     return next((s.sidebar for s in sinks if getattr(s, "sidebar", None) is not None), None)
 
 
-def _ahead(items, ready, depth: int = 2):
-    """The same items, made on a second thread as soon as ready() says so, so that two cores share
-    the work. At most `depth` are made ahead; what is left of them when the caller stops is lost."""
-    for item in items:
-        yield item
-        if ready():
-            break
-    else:
-        return
-    made: queue.Queue = queue.Queue(depth)
-    done, end = threading.Event(), object()
-
-    def put(x) -> None:
-        while not done.is_set():
-            try:
-                return made.put(x, timeout=0.1)
-            except queue.Full:
-                pass
+def _ahead(items, ready, meanwhile=None, depth: int = 3):
+    """The same items, made on a second thread: one at a time, and from when ready() says so up to
+    `depth` ahead, so that two cores share the work. What is left of those when the caller stops is
+    lost. meanwhile: called all the time while there is nothing to do yet, so that a window answers at
+    once; ends it all by returning False."""
+    made: queue.SimpleQueue = queue.SimpleQueue()
+    wanted, done, end = threading.Semaphore(1), threading.Event(), object()
 
     def work() -> None:
         try:
-            for item in items:
-                put((item, None))
+            for _ in iter(wanted.acquire, None):
                 if done.is_set():
                     return
-            put((end, None))
+                item = next(items, end)
+                made.put((item, None))
+                if item is end:
+                    return
         except BaseException as e:      # raised again where the items are used
-            put((end, e))
+            made.put((end, e))
 
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
+    alone = False
     try:
         while True:
-            item, error = made.get()
+            try:
+                item, error = made.get(timeout=None if meanwhile is None else WAIT_S)
+            except queue.Empty:
+                if not meanwhile():
+                    return
+                continue
             if error is not None:
                 raise error
             if item is end:
                 return
             yield item
+            wanted.release()
+            if not alone and ready():
+                alone = True
+                wanted.release(depth)
     finally:
         done.set()
+        wanted.release()
         worker.join(2)
 
 

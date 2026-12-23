@@ -83,6 +83,8 @@ the longer the bar, the clearer its picture when it was last measured. The thin 
 strength of its signal, which alone does not make a picture. A dot is not measured yet, and a dark bar
 is from before the signal changed. Click one to go there.
 
+The controls under it are on three tabs. Live is for the radio:
+
 | Control | Keys | |
 |---|---|---|
 | Band | Up, Down | next multiple of the pixel clock |
@@ -92,6 +94,17 @@ is from before the signal changed. Click one to go there.
 | Measure all | | listen at every multiple once, which takes some seconds |
 | More screens / Find screens | | go on with the search for other screens / start a new one |
 | Save picture | | a `.png` in the current folder |
+
+Picture is for how the picture is shown. Neither setting touches the reception, and both can be on
+together:
+
+| Control | Keys | |
+|---|---|---|
+| Heat / Gray | `h` | dark is purple, bright is orange and yellow |
+| Invert | `i` | dark becomes bright: light text on a dark page is often easier to make out |
+
+The dark controls there, and Apply on the Manual tab (frequency, gain and mode typed in by hand), are
+not built yet.
 
 Tab hides the strip, `--no-sidebar` leaves it out. With `--freq` there is no search, so only the band
 in use is measured, and a recording (`--file`) can only change its averaging.

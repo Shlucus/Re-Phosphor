@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,6 +12,7 @@ from test_scan import FS, Room, T
 
 from rephos.live.auto import Shown, Watch, run_auto, run_fixed
 from rephos.live.folder import cu8_to_complex
+from rephos.live.look import HEAT, Look
 from rephos.live.run import LiveConfig, run_clear
 from rephos.live.scan import Finder, Screen, Sighting, measure, proven
 from rephos.live.sidebar import (
@@ -293,6 +295,43 @@ def test_a_given_frequency_can_be_left_too() -> None:
     assert strip.told[0].automatic is None
 
 
+def test_colours_work_together_and_keep_the_order() -> None:
+    from PIL import Image
+
+    ramp = np.arange(256, dtype=np.uint8)[None]
+    grey = Image.fromarray(ramp)
+    out = {(i, h): np.asarray(Look(i, h).paint(grey)) for i in (False, True) for h in (False, True)}
+    assert (out[False, False] == ramp).all() and (out[True, False] == ramp[:, ::-1]).all()
+    assert tuple(out[False, True][0, 0]) == HEAT[0][1] and tuple(out[False, True][0, -1]) == HEAT[-1][1]
+    assert (out[True, True] == out[False, True][:, ::-1]).all()
+    lightness = out[False, True][0] @ np.array([0.299, 0.587, 0.114])
+    assert (np.diff(lightness) > 0).all()
+    assert (np.asarray(grey) == ramp).all()
+
+
+def test_the_window_answers_while_the_radio_is_slow() -> None:
+    class Slow(Room):
+        def chunks(self, nbytes: int):
+            for b in super().chunks(nbytes):
+                time.sleep(0.25)
+                yield b
+
+    class Counted(Window):
+        polls = 0
+
+        def poll(self) -> bool:
+            Counted.polls += 1
+            return time.monotonic() < end
+
+    room = Slow([("800x600@60", 0.0, ROOM)])
+    room.tune(160.2e6, 0.0)
+    end = time.monotonic() + 4.0
+    run_clear(LiveConfig(pixel_clock_hz=T["800x600@60"].pixel_clock_hz), room,
+              [Counted(Strip([], pictures=10**6))], 160.2e6, log=lambda m: None)
+    assert time.monotonic() - end < 1.0
+    assert Counted.polls > 60                    # about 16 pictures
+
+
 @pytest.fixture
 def window():
     pytest.importorskip("tkinter")
@@ -355,3 +394,77 @@ def test_window_shows_and_saves(window, tmp_path, monkeypatch) -> None:
     window.sidebar.toggle()
     window.sidebar.toggle()
     assert window.poll()
+
+
+def shown(window) -> np.ndarray:
+    from PIL import ImageTk
+
+    return np.asarray(ImageTk.getimage(window._photo).convert("RGB"))
+
+
+def test_colours_change_at_once_and_are_saved(window, tmp_path, monkeypatch) -> None:
+    from PIL import Image
+
+    monkeypatch.chdir(tmp_path)
+    bar = window.sidebar
+    bar.show_as(invert=True)                         # before there is any picture
+    window.show(np.full((600, 50), 255, np.uint8))
+    assert (shown(window) == 0).all()
+    photo = window._photo
+    bar.show_as(heat=True)                           # no new picture needed
+    assert (shown(window) == HEAT[0][1]).all() and bar.look == Look(True, True)
+    bar.show_as(invert=False)
+    assert (shown(window) == HEAT[-1][1]).all()
+    window.save()
+    assert Image.open(next(tmp_path.glob("rephos_*.png"))).getpixel((5, 5)) == HEAT[-1][1]
+    bar.show_as(heat=False)
+    assert (shown(window) == 255).all() and window._photo is photo
+    assert bar.take() is None                        # nothing for the radio to do
+
+
+def test_tabs_keep_their_size_and_only_one_shows(window) -> None:
+    bar = window.sidebar
+    bar.tuned(tuning(screens=["1920x1080@59.94", "b"]))          # the longest there are
+    window.poll()
+    size = window.root.winfo_width(), window.root.winfo_height(), bar.range.winfo_height()
+    for name in ("Picture", "Manual", "Live", "Manual"):
+        bar.open(name)
+        window.poll()
+        assert [n for n, p in bar.pages.items() if p.winfo_ismapped()] == [name]
+        assert size == (window.root.winfo_width(), window.root.winfo_height(),
+                        bar.range.winfo_height())
+        page = bar.pages[name]
+        assert page.winfo_reqheight() <= page.winfo_height()
+        assert page.winfo_reqwidth() <= page.winfo_width()
+
+
+def test_typing_in_a_field_is_not_a_command(window) -> None:
+    bar = window.sidebar
+    bar.tuned(tuning())
+    bar.open("Manual")
+    window.poll()
+    field = bar.fields["Frequency"]
+    field.focus_force()
+    window.poll()
+    for key in ("a", "i", "h", "minus", "1", "Tab"):
+        field.event_generate(f"<{key}>" if len(key) > 1 else f"<Key-{key}>")
+    window.poll()
+    assert field.get() == "aih-1"
+    assert bar.take() is None and bar.look == Look() and bar.visible
+    field.event_generate("<Escape>")
+    assert window.poll()                             # leaves the field, not the program
+    bar.fill()
+    assert field.get() == "120.200" and bar.fields["Pixel clock"].get() == "40.000"
+    bar.apply()
+    assert bar.take() is None and "not built" in bar.state.cget("text")
+    bar.status(Status(True, 0.9, 3.0, 0.1, FS, 0.0, np.zeros(BINS, np.complex64)))
+    assert "not built" in bar.state.cget("text")     # long enough to read
+
+
+def test_keys_change_the_colours(window) -> None:
+    window.root.focus_force()
+    window.poll()
+    for key, look in (("i", Look(True)), ("h", Look(True, True)), ("i", Look(False, True))):
+        window.root.event_generate(f"<Key-{key}>")
+        window.poll()
+        assert window.sidebar.look == look

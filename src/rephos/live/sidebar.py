@@ -7,27 +7,33 @@ signal is strong: a strong signal can carry no picture at all. A radio hears one
 the others are as they were when last measured, and dark once the signal has changed since. Click one
 to go there.
 
+The controls are on three tabs: Live for the radio, Picture for how the picture is shown, Manual for
+values typed in by hand. What is still to come on the last two is there, dark, and says so.
+
 The strip only shows what it is told and collects what the user asks for: take() hands that over, and
 whoever runs the radio acts on it. Everything is drawn once and then moved, a few times a second, so
 it costs next to nothing on a small computer."""
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.fft import fft
 
+from rephos.live.look import Look
 from rephos.live.scan import CLEAR as CLEAR_AT
 
 BINS = 1024                     # of the live graph
 PIECES = 16                     # averaged for one look
 AVERAGES_S = (1, 2, 3, 5, 10, 20, 30, 60, 120)
 GAIN_STEP_DB = 4.0
+HOLD_S = 3.0                    # an answer to the user stays that long
 LEAST, MOST = 0.005, 10.0       # detail of the shortest and the longest bar
 
-BACK, FIELD, LINE = "#101214", "#1a1d20", "#33383d"
+BACK, FIELD, LINE, OVER = "#101214", "#1a1d20", "#33383d", "#454b51"
 TEXT, FAINT, OFF = "#e6e8ea", "#8f979e", "#50565c"
 LOCKED, CLEAR, DIM = "#a5e10e", "#b4bcc4", "#5f676e"
 
@@ -124,12 +130,13 @@ def about(m: Mark) -> str:
 
 class Sidebar:
     """Built by TkSink into its window. `save` is called for the picture button and returns what
-    to tell the user."""
+    to tell the user, `paint` when the picture is to look different."""
 
-    def __init__(self, tk, root, save: Callable[[], str]) -> None:
+    def __init__(self, tk, root, save: Callable[[], str],
+                 paint: Callable[[Look], None] = lambda look: None) -> None:
         from tkinter import font
 
-        self.root = root
+        self.tk, self.root, self.paint = tk, root, paint
         small = font.nametofont("TkDefaultFont").copy()
         small.configure(size=8)
         big = small.copy()
@@ -144,6 +151,8 @@ class Sidebar:
         self.floor = 0.0
         self.pointed: Mark | None = None
         self.visible = True
+        self.look = Look()
+        self.held = 0.0                         # until when the line at the bottom is taken
 
         self.frame = tk.Frame(root, background=BACK, padx=self.unit)
         self.head = tk.Label(self.frame, font=big, fg=TEXT, bg=BACK, anchor="w", text="Radio")
@@ -157,17 +166,22 @@ class Sidebar:
 
         # controls first from the bottom up: a low window takes room from the graph, not from them
         self.state = self._text(tk, "", side="bottom", lines=2)
-        buttons = tk.Frame(self.frame, bg=BACK)
-        buttons.pack(side="bottom", fill="x")
-        self.search = self._button(tk, buttons, "Find screens", lambda: self.ask("search"))
-        self._button(tk, buttons, "Save picture", lambda: self.say(save()))
-        buttons = tk.Frame(self.frame, bg=BACK)
-        buttons.pack(side="bottom", fill="x")
-        self.auto = self._button(tk, buttons, "Automatic", lambda: self.ask("automatic"))
-        self.measure = self._button(tk, buttons, "Measure all", lambda: self.ask("measure"))
-        self.rows = {}
-        for name in ("Average", "Gain", "Band", "Screen"):
-            self.rows[name] = self._stepper(tk, name)
+        self.holder = tk.Frame(self.frame, bg=BACK)
+        self.tabs = tk.Frame(self.frame, bg=BACK)
+        self.pages, self.heads, self.rows, self.fields = {}, {}, {}, {}
+        for name, build in (("Live", self._live_page), ("Picture", self._picture_page),
+                            ("Manual", self._manual_page)):
+            self.pages[name] = page = tk.Frame(self.holder, bg=BACK)
+            self.heads[name] = self._button(self.tabs, name, lambda name=name: self.open(name))
+            build(page, save)
+        # as high as the highest page: the graph above must not jump from one to the other
+        root.update_idletasks()
+        self.holder.configure(width=self.w, height=max(p.winfo_reqheight()
+                                                       for p in self.pages.values()))
+        self.holder.pack(side="bottom", fill="x")
+        self.tabs.pack(side="bottom", fill="x", pady=(0, self.unit // 2))
+        self.page = ""
+        self.open("Live")
         self.hint = self._text(tk, "", side="bottom", lines=2)
 
         self.range = tk.Canvas(self.frame, width=self.w, height=8 * self.row, bg=FIELD,
@@ -185,8 +199,11 @@ class Sidebar:
                         ("<bracketright>", lambda: self.step("Average", True)),
                         ("<bracketleft>", lambda: self.step("Average", False)),
                         ("a", lambda: self.ask("automatic")),
+                        ("i", lambda: self.show_as(invert=not self.look.invert)),
+                        ("h", lambda: self.show_as(heat=not self.look.heat)),
                         ("<Tab>", self.toggle)):
             root.bind(key, lambda _e, do=do: do())
+        root.bind("<Button-1>", self._leave_field, add="+")
         self.frame.pack(side="right", fill="y")
 
     # -- building ---------------------------------------------------------------------------------
@@ -197,26 +214,139 @@ class Sidebar:
         label.pack(side=side, fill="x")
         return label
 
-    def _button(self, tk, parent, text: str, do: Callable[[], None], side: str = "left",
-                fill: str = "x"):
-        b = tk.Label(parent, text=text, font=self.fonts[0], fg=TEXT, bg=LINE, padx=self.unit // 2,
-                     pady=2, cursor="hand2")
-        b.pack(side=side, fill=fill, expand=side == "left", padx=1, pady=1)
+    def _button(self, parent, text: str, do: Callable[[], None], wide: bool = True):
+        b = self.tk.Label(parent, text=text, font=self.fonts[0], padx=self.unit // 2, pady=2,
+                          cursor="hand2")
+        self._paint(b)
+        b.pack(side="left", fill="x" if wide else "none", expand=wide, padx=1, pady=1)
         b.bind("<Button-1>", lambda _e: do())
+        b.bind("<Enter>", lambda _e: b.configure(state="active"))
+        b.bind("<Leave>", lambda _e: b.configure(state="normal"))
         return b
 
-    def _stepper(self, tk, name: str):
-        row = tk.Frame(self.frame, bg=BACK)
-        row.pack(side="bottom", fill="x")
-        tk.Label(row, text=name, font=self.fonts[0], fg=FAINT, bg=BACK, width=7, anchor="w"
-                 ).pack(side="left")
-        less = self._button(tk, row, "\u2212", lambda: self.step(name, False), fill="none")
-        value = tk.Label(row, font=self.fonts[0], fg=TEXT, bg=BACK)
-        more = self._button(tk, row, "+", lambda: self.step(name, True), fill="none")
-        less.pack_configure(expand=False)
-        more.pack_configure(expand=False, side="right")
+    def _paint(self, b, on: bool = True, chosen: bool = False) -> None:
+        """on: it does something now. chosen: it is what is set."""
+        back, front = (LOCKED, BACK) if chosen else (LINE, TEXT if on else OFF)
+        b.configure(bg=back, fg=front, activeforeground=front,
+                    activebackground=OVER if on and not chosen else back)
+
+    def _row(self, page, name: str = "", width: int = 10):
+        row = self.tk.Frame(page, bg=BACK)
+        row.pack(fill="x")
+        if name:
+            self.tk.Label(row, text=name, font=self.fonts[0], fg=FAINT, bg=BACK, width=width,
+                          anchor="w"
+                          ).pack(side="left")
+        return row
+
+    def _stepper(self, page, name: str, step: Callable[[bool], None], text: str = "",
+                 width: int = 10):
+        row = self._row(page, name, width)
+        less = self._button(row, "\u2212", lambda: step(False), wide=False)
+        value = self.tk.Label(row, font=self.fonts[0], fg=TEXT, bg=BACK, text=text, padx=0, bd=0)
+        more = self._button(row, "+", lambda: step(True), wide=False)
+        more.pack_configure(side="right")
         value.pack(side="left", fill="x", expand=True)
+        self.rows[name] = less, value, more
         return less, value, more
+
+    def _live_page(self, page, save: Callable[[], str]) -> None:
+        for name in ("Screen", "Band", "Gain", "Average"):
+            self._stepper(page, name, lambda up, name=name: self.step(name, up), width=7)
+        row = self._row(page)
+        self.auto = self._button(row, "Automatic", lambda: self.ask("automatic"))
+        self.measure = self._button(row, "Measure all", lambda: self.ask("measure"))
+        row = self._row(page)
+        self.search = self._button(row, "Find screens", lambda: self.ask("search"))
+        self._button(row, "Save picture", lambda: self.answer(save()))
+
+    def _picture_page(self, page, _save) -> None:
+        row = self._row(page, "Colors")
+        self.grey = self._button(row, "Gray", lambda: self.show_as(heat=False))
+        self.heat = self._button(row, "Heat", lambda: self.show_as(heat=True))
+        self._later(self._button(row, "Real", lambda: None), "Real colors")
+        self.invert = self._button(self._row(page, "Invert"), "Off",
+                                   lambda: self.show_as(invert=not self.look.invert))
+        for name in ("Brightness", "Contrast"):
+            less, value, more = self._stepper(page, name, lambda up: None, "0")
+            value.configure(fg=OFF)
+            for b in (less, more):
+                self._later(b, name)
+        for name in ("Sharpen", "Less noise"):
+            self._later(self._button(self._row(page, name), "Off", lambda: None), name)
+        self.show_as()
+
+    def _manual_page(self, page, _save) -> None:
+        for name, unit in (("Frequency", "MHz"), ("Gain", "dB"), ("Average", "s"),
+                           ("Screen", ""), ("Pixel clock", "MHz")):
+            row = self._row(page, name)
+            field = self.tk.Entry(row, font=self.fonts[0], fg=TEXT, bg=FIELD, width=8, relief="flat",
+                                  insertbackground=TEXT, selectbackground=LOCKED,
+                                  selectforeground=BACK, highlightthickness=1,
+                                  highlightbackground=LINE, highlightcolor=LOCKED)
+            # without the window's own keys: here "a" is a letter and Tab goes to the next field
+            field.bindtags((str(field), "Entry", "all"))
+            field.bind("<Escape>", lambda _e: self.root.focus_set())
+            field.bind("<Return>", lambda _e: self.apply())
+            if unit:
+                self.tk.Label(row, text=unit, font=self.fonts[0], fg=FAINT, bg=BACK, width=4,
+                              anchor="w").pack(side="right")
+            field.pack(side="left", fill="x", expand=True, padx=1, pady=1)
+            self.fields[name] = field
+        row = self._row(page)
+        self._button(row, "Use current", self.fill)
+        self._paint(self._button(row, "Apply", self.apply), on=False)
+
+    def _later(self, b, name: str) -> None:
+        self._paint(b, on=False)
+        b.bind("<Button-1>", lambda _e: self.answer(f"{name}: not built yet"))
+
+    def _leave_field(self, event) -> None:
+        """A click beside a field gives the keys back to the window."""
+        if event.widget not in self.fields.values() and \
+                str(self.root.tk.call("focus")) in map(str, self.fields.values()):
+            self.root.focus_set()
+
+    # -- the tabs ---------------------------------------------------------------------------------
+
+    def open(self, name: str) -> None:
+        if name == self.page:
+            return
+        if self.page:
+            self.pages[self.page].place_forget()
+            self._paint(self.heads[self.page])
+            self.root.focus_set()
+        self.page = name
+        self._paint(self.heads[name], chosen=True)
+        self.pages[name].place(relwidth=1, relheight=1)
+
+    def show_as(self, **change: bool) -> None:
+        """invert, heat: what is not named stays as it is."""
+        look = replace(self.look, **change)
+        self._paint(self.grey, chosen=not look.heat)
+        self._paint(self.heat, chosen=look.heat)
+        self._paint(self.invert, chosen=look.invert)
+        self.invert.configure(text="On" if look.invert else "Off")
+        if look != self.look:
+            self.look = look
+            self.paint(look)
+
+    def fill(self) -> None:
+        """What is set now into the fields, to change from there."""
+        t = self.now
+        if t is None:
+            return
+        for name, text in (("Frequency", f"{t.freq_hz / 1e6:.3f}"),
+                           ("Gain", "" if t.gain_db is None else f"{t.gain_db:.1f}"),
+                           ("Average", f"{t.longest_s:.0f}"),
+                           ("Screen", t.screens[t.screen] if t.screens else ""),
+                           ("Pixel clock", next((f"{m.freq_hz / m.harmonic / 1e6:.3f}"
+                                                 for m in t.marks), ""))):
+            self.fields[name].delete(0, "end")
+            self.fields[name].insert(0, text)
+
+    def apply(self) -> None:
+        self.answer("Manual control: not built yet,\nnothing was changed")
 
     # -- what the user asks for -------------------------------------------------------------------
 
@@ -268,7 +398,14 @@ class Sidebar:
     # -- what it is told --------------------------------------------------------------------------
 
     def say(self, text: str) -> None:
-        self.state.configure(text=text)
+        self.held = 0.0
+        if self.state.cget("text") != text:
+            self.state.configure(text=text)
+
+    def answer(self, text: str) -> None:
+        """Something the user should have time to read."""
+        self.say(text)
+        self.held = time.monotonic() + HOLD_S
 
     def looking(self, text: str, freq_hz: float) -> None:
         """While no picture is shown: what the finder does, and where."""
@@ -293,19 +430,19 @@ class Sidebar:
             less, value, more = self.rows[name]
             value.configure(text=text)
             for b in (less, more):
-                b.configure(fg=TEXT if on else OFF)
-        self.auto.configure(bg=LOCKED if t.automatic else LINE,
-                            fg=BACK if t.automatic else OFF if t.automatic is None else TEXT)
+                self._paint(b, on)
+        self._paint(self.auto, t.automatic is not None, bool(t.automatic))
         self.search.configure(text="More screens" if t.partial else "Find screens")
         for b in (self.search, self.measure):
-            b.configure(fg=OFF if t.automatic is None else TEXT)
+            self._paint(b, t.automatic is not None)
         self._draw_range()
 
     def status(self, s: Status) -> None:
         if not self.visible:
             return
-        self.say(f"{'locked' if s.locked else 'searching'}, {100 * s.quality:.0f}% sure\n"
-                 f"averaging {s.seconds:.1f} s, lost {100 * s.lost:.0f}%")
+        if time.monotonic() > self.held:
+            self.say(f"{'locked' if s.locked else 'searching'}, {100 * s.quality:.0f}% sure\n"
+                     f"averaging {s.seconds:.1f} s, lost {100 * s.lost:.0f}%")
         new = spectrum(s.samples)
         self.level = new if self.level is None else self.level + 0.3 * (new - self.level)
         h = self.live.winfo_height()

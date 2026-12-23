@@ -21,6 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
+from rephos.live.look import Look
+
 
 class RtlSdrSource:
     def __init__(self, freq_hz: float, rate_sps: float, gain_db: float, device: int = 0,
@@ -130,11 +132,12 @@ class TkSink:
         self.root.title(title)
         self.root.configure(background="black")
         self.size = (scale_w, scale_h)
+        self.look = Look()
         self.sidebar = None
         if sidebar:
             from rephos.live.sidebar import Sidebar
 
-            self.sidebar = Sidebar(tk, self.root, self.save)
+            self.sidebar = Sidebar(tk, self.root, self.save, self.paint)
         self.label = tk.Label(self.root, background="black", borderwidth=0)
         self.label.pack(side="left", expand=True)
         self.alive = True
@@ -170,21 +173,36 @@ class TkSink:
     def show(self, frame: np.ndarray) -> bool:
         if not self.alive:
             return False
-        from PIL import Image, ImageTk
+        from PIL import Image
 
         im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
         im = im.resize(self.size, Image.BOX)   # BOX: shrinking 1080 lines keeps them all
         self._picture = im
-        if self._photo is not None and (self._photo.width(), self._photo.height()) == im.size:
-            self._photo.paste(im)            # a new one each time makes Tk lay the window out again
-        else:
-            self._photo = ImageTk.PhotoImage(im)
-            self.label.configure(image=self._photo)
+        self._put()
         self._note.place_forget()
         if self.start is not None:
             self.start.close()
             self.start = None
         return self.poll()
+
+    def _put(self) -> None:
+        """The picture on the window, in the colours asked for."""
+        from PIL import ImageTk
+
+        im = self.look.paint(self._picture)
+        if self._photo is None or (self._photo.width(), self._photo.height()) != im.size:
+            # made for colours, which grey fits into. A new one makes Tk lay the window out again
+            self._photo = ImageTk.PhotoImage("RGB", im.size)
+            self._photo.paste(im)
+            self.label.configure(image=self._photo)
+        else:
+            self._photo.paste(im)
+
+    def paint(self, look: Look) -> None:
+        """Other colours, at once: also on a picture that stands still."""
+        self.look = look
+        if self._picture is not None and self.alive:
+            self._put()
 
     def welcome(self):
         """Opens the pages that are there before the first picture."""
@@ -217,7 +235,7 @@ class TkSink:
             return "no picture yet"
         path = Path(time.strftime("rephos_%Y%m%d_%H%M%S.png"))
         try:
-            self._picture.save(path)
+            self.look.paint(self._picture).save(path)
         except OSError as e:
             return f"not saved: {e.strerror}"
         return f"saved {path}"
