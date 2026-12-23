@@ -19,7 +19,16 @@ import numpy as np
 
 from rephos.live.mode import Timing
 from rephos.live.run import LiveConfig, run_clear, sidebar_of
-from rephos.live.scan import BESIDE, SAME_PPM, SURE, Finder, Screen, Sighting, multiples
+from rephos.live.scan import (
+    BESIDE,
+    SAME_PPM,
+    SURE,
+    Finder,
+    Screen,
+    Sighting,
+    multiples,
+    proven,
+)
 from rephos.live.sidebar import Mark, Request, Tuning
 
 
@@ -212,10 +221,10 @@ class Shown:
                              0.0, gain_db=self.finder.gain)
         self.by_hand = known if gain_db is None else replace(known, gain_db=gain_db)
 
-    def learn(self, detail: float) -> None:
+    def learn(self, detail: float, looked_s: float) -> None:
         """The picture on show tells how clear it is far better than a short listen."""
         h = self.at.harmonic
-        self.heard[h] = replace(self.heard.get(h) or self.at, detail=detail)
+        self.heard[h] = replace(self.heard.get(h) or self.at, detail=detail, looked_s=looked_s)
         self.silent.discard(h)
 
     def multiples(self) -> list[int]:
@@ -228,7 +237,8 @@ class Shown:
             if s is None:
                 out.append(Mark(h, freq, 0.0 if h in self.silent else None))
             else:
-                out.append(Mark(h, freq, max(0.0, 10 / math.log(10) * s.power), s.detail,
+                out.append(Mark(h, freq, max(0.0, 10 / math.log(10) * s.power),
+                                None if s.detail is None else proven(s.detail, s.looked_s),
                                 h not in self.heard))
         return out
 
@@ -413,9 +423,9 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         def stop(folder, why=why, learnt=learnt, watch=watch, by_hand=shown.by_hand is not None) -> bool:
             asked = wish()
             folder.max_n = max_s / folder.beat_s
-            if folder.clearness not in (None, learnt[0]):
-                learnt[0] = folder.clearness
-                shown.learn(folder.clearness)
+            if folder.looks and folder.detail != learnt[0]:
+                learnt[0] = folder.detail
+                shown.learn(folder.detail, folder.looked_s)
                 tell()
             reason = asked or ("" if by_hand else watch.again(folder))
             if reason:
@@ -459,8 +469,8 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
 
         def stop(folder, asked=asked, tell=tell, harmonic=harmonic) -> bool:
             nonlocal max_s
-            if folder.clearness not in (None, clear.get(harmonic)):
-                clear[harmonic] = folder.clearness
+            if folder.looks and proven(folder.detail, folder.looked_s) != clear.get(harmonic):
+                clear[harmonic] = proven(folder.detail, folder.looked_s)
                 tell()
             wish = sidebar.take() if sidebar is not None else None
             if wish and wish.what == "average":

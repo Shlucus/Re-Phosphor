@@ -309,11 +309,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                                       cfg.rate_sps, tone, newest))
                 if crop_locked and signal_t >= due_detail:
                     due_detail = signal_t + DETAIL_S
-                    seen = folder.detail(lambda r, at=crop.origin: active_view(
+                    folder.look(lambda r, at=crop.origin: active_view(
                         r, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at))
-                    if seen is not None:
-                        now = seen if folder.clearness is None else folder.clearness
-                        folder.clearness = now + 0.3 * (seen - now)
             alive = all([s.show(g) for s in sinks]) and alive
             frames += 1
             due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)

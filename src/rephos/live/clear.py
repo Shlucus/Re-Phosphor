@@ -19,7 +19,7 @@ from collections import deque
 from collections.abc import Callable
 
 import numpy as np
-from scipy.fft import fft2, ifft, ifft2, next_fast_len
+from scipy.fft import fft, fft2, ifft, ifft2, next_fast_len
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
 
 from rephos.live.still import Piece, StillFolder, compiled, inside
@@ -31,6 +31,7 @@ class ClearFolder:
     BEAT = 6                       # frames per update of the picture
     SPANS = (1, 2, 4, 8, 16)       # beats: how far back a change is looked for
     TILE = 4                       # rows that are judged together
+    LOOKS = 8                      # at how clear the picture is, that count
     CLEAR = 20                     # detail this far above the noise needs no longer average
 
     def __init__(self, fs: float, freq_hz: float, tone_hz: float, harmonic: int, h_total: int,
@@ -50,7 +51,8 @@ class ClearFolder:
         self.noise = self.usual = 0.0
         self.beats = 0
         self.resets = 0.0
-        self.clearness: float | None = None     # detail() over the last looks, kept by the viewer
+        self.detail = self.looked_s = 0.0       # what look() found, and in how much signal
+        self.looks = 0
 
     @property
     def seconds(self) -> float:
@@ -68,17 +70,23 @@ class ClearFolder:
         detail = float(np.var(self.shown))
         return detail / (detail + float(np.mean(1 / self.known)) / 12)
 
-    def detail(self, view: Callable[[np.ndarray], np.ndarray]) -> float | None:
-        """Picture against noise after one second, on the scale of scan.measure, from the last few
-        beats. The halves share no noise, so an empty picture gives about 0. view: cuts the active
-        area out of a raster."""
+    def look(self, view: Callable[[np.ndarray], np.ndarray]) -> None:
+        """Measures how clear the picture is, as scan.measure does, in the last few beats. The halves
+        share no noise, so an empty picture gives about 0. view: cuts the active area out of a
+        raster."""
         if not self.locked or len(self.ring) < self.ring.maxlen:
-            return None
-        beats = [b for b, _ in self.ring]
-        a, b = (inside(view(sum(beats[i::2]))) for i in (0, 1))
-        noise = float((np.abs(a - b) ** 2).mean()) / 4 * len(beats) * self.beat_s
-        # all of the noise is in here, scan.measure keeps to the terms that a picture has
-        return float(np.vdot(a, b).real) / a.size / (noise + 1e-30) * self.n / self.start.k.size
+            return
+        beats, halves = [b for b, _ in self.ring], []
+        for i in (0, 1):
+            full, keep = np.zeros(self.n, np.complex64), self.start.k.ravel() % self.n
+            full[keep] = fft(sum(beats[i::2]).ravel())[keep]     # the terms that a picture has
+            halves.append(inside(view(ifft(full).reshape(self.vt, self.nc))))
+        a, b = halves
+        seconds = len(beats) * self.beat_s
+        noise = float((np.abs(a - b) ** 2).mean()) / 4 * seconds
+        self.looks = min(self.looks + 1, self.LOOKS)
+        self.detail += (float(np.vdot(a, b).real) / a.size / (noise + 1e-30) - self.detail) / self.looks
+        self.looked_s = seconds * self.looks ** 0.5     # one listen this long would be as sure
 
     # ---- lock
 

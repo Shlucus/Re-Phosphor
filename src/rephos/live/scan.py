@@ -705,6 +705,11 @@ def _fold(x: np.ndarray, fs: float, s: Sighting, t: Timing) -> StillFolder | Non
     return folder
 
 
+def proven(detail: float, looked_s: float) -> float:
+    """The detail of a picture as far as it is not chance."""
+    return detail if detail > 2 * ROUGH / (looked_s or LOOK_S) else 0.0
+
+
 def measure(x: np.ndarray, fs: float, s: Sighting, screen: Screen,
             sizes: dict[str, Timing] | None = None) -> tuple[float, str]:
     """(detail inside the picture against the noise, both as they are after one second; the mode

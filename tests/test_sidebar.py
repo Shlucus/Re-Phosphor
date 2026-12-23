@@ -12,7 +12,7 @@ from test_scan import FS, Room, T
 from rephos.live.auto import Shown, Watch, run_auto, run_fixed
 from rephos.live.folder import cu8_to_complex
 from rephos.live.run import LiveConfig, run_clear
-from rephos.live.scan import Finder, Screen, Sighting, measure
+from rephos.live.scan import Finder, Screen, Sighting, measure, proven
 from rephos.live.sidebar import (
     BINS,
     PIECES,
@@ -89,10 +89,10 @@ def test_steps_stay_inside_what_there_is() -> None:
 
 
 def test_a_bar_is_as_long_as_its_picture_is_clear() -> None:
-    assert length(None) == length(0.0) == length(0.05) == length(-1.0) == 0.0
-    assert 0 < length(0.1) < length(1.0) < length(10.0) == length(100.0) == 1.0
+    assert length(None) == length(0.0) == length(0.01) == length(-1.0) == 0.0
+    assert 0 < length(0.03) < length(0.1) < length(1.0) < length(10.0) == length(100.0) == 1.0
     assert abs((length(2.0) - length(1.0)) - (length(0.4) - length(0.2))) < 1e-9
-    assert "no picture" in about(Mark(4, 160e6, 40.0, 0.01))
+    assert "no picture" in about(Mark(4, 160e6, 40.0, 0.0))
     assert "clear in 8 s" in about(Mark(4, 160e6, 10.0, 0.1))
     assert "before" in about(Mark(4, 160e6, 10.0, 0.1, old=True))
     assert "not measured" in about(Mark(4, 160e6)) and "nothing" in about(Mark(4, 160e6, 0.0))
@@ -114,7 +114,7 @@ def test_bars_from_before_a_move_look_old_until_measured_again() -> None:
     assert shown.survey() and not old()
     heard = [4]
     assert shown.survey(moved=True, few=True) and old() == {3, 6}
-    shown.learn(2.0)                         # the picture on show knows better
+    shown.learn(2.0, 5.0)                         # the picture on show knows better
     assert [m.detail for m in shown.marks() if m.harmonic in (4, 6)] == [2.0, 0.5]
     heard = [3, 4]
     assert shown.survey(everything=True) and not old()
@@ -124,7 +124,7 @@ def test_bars_from_before_a_move_look_old_until_measured_again() -> None:
 def test_the_picture_on_show_tells_how_clear_it_is() -> None:
     """On the same scale as the short listen, and next to nothing for an empty page."""
     t = T["800x600@60"]
-    for contrast, low, high in ((0.3, 0.6, 1.7), (0.0, -0.1, 0.1)):
+    for contrast, low, high in ((0.3, 0.6, 1.7), (0.0, 0.0, 0.0)):
         room = Room([("800x600@60", 0.0, {4: (0.2, contrast)})])
         room.tune(160.2e6, 0.0)
         folder = run_clear(LiveConfig(pixel_clock_hz=t.pixel_clock_hz), room,
@@ -134,9 +134,20 @@ def test_the_picture_on_show_tells_how_clear_it_is() -> None:
         x = cu8_to_complex(room.read(0.5))
         short = measure(x, FS, s, Screen("800x600@60", t, 0.0))[0]
         if contrast:
-            assert low < folder.clearness / short < high, (folder.clearness, short)
+            assert low < folder.detail / short < high
         else:
-            assert low < folder.clearness < high
+            assert proven(folder.detail, folder.looked_s) == 0.0
+
+
+def test_a_faint_picture_that_reads_after_a_while_has_a_bar() -> None:
+    t, room = T["800x600@60"], Room([("800x600@60", 0.0, {4: (0.2, 0.2)})])
+    room.tune(160.2e6, 0.0)
+    folder = run_clear(LiveConfig(pixel_clock_hz=t.pixel_clock_hz), room,
+                       [Window(Strip([], pictures=10**6))], 160.2e6, max_seconds=16.0,
+                       log=lambda m: None)
+    assert 0.0 < folder.detail < 0.1
+    assert 0.0 < length(proven(folder.detail, folder.looked_s)) < 0.6
+    assert proven(0.06, 0.5) == 0.0          # in a short listen that much is chance
 
 
 def test_loss_is_what_this_picture_misses_now() -> None:
