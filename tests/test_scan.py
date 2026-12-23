@@ -301,6 +301,16 @@ def test_live_shows_the_first_screen_without_searching_on(monkeypatch) -> None:
     assert len(looked) < len(more) == len(set(more))
 
 
+def test_a_half_done_search_is_thrown_away_without_waiting_for_threads(monkeypatch) -> None:
+    """Python may do that at any moment, and in the middle of another thread's start it hangs."""
+    finder = Finder(Room([("800x600@60", -12.0, {3: (0.2, 1.0), 4: (0.12, 1.0)})], high_hz=250e6), SOME)
+    assert finder.another() is not None and finder._going is not None
+    joined = []
+    monkeypatch.setattr(threading.Thread, "join", lambda *a: joined.append(a))
+    finder._going.close()
+    assert not joined
+
+
 def test_a_mode_with_twice_the_lines_waits_for_the_other_reading() -> None:
     fast, slow = "1920x1080@120", "1920x1080@60"
     finder = Finder(None, {m: T[m] for m in (fast, slow)}, gain_db=0.0)
