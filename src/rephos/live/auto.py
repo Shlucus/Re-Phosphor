@@ -21,6 +21,7 @@ from rephos.live.mode import Timing
 from rephos.live.run import LiveConfig, run_clear, sidebar_of
 from rephos.live.scan import (
     BESIDE,
+    LOOK_S,
     SAME_PPM,
     SURE,
     Finder,
@@ -306,16 +307,29 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         nonlocal partial
         log("looking for screens...")
         seen: list[Screen] = []
-        while (s := finder.another()) is not None:
-            log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
-            if finder.survey(s) and s.has_picture:
+        later: list[Screen] = []             # faint: a longer look, but first those near by
+        done = False
+        while not done or later:
+            s = None if done else finder.another(pause=bool(later))
+            done = s is None and not finder.unfinished
+            if s is not None:
+                log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
+                if finder.survey(s, hasty=True) and not s.has_picture and s.best.looked_s <= LOOK_S:
+                    later.append(s)
+                    continue
+            elif later:
+                s = later.pop(0)
+                finder.closer(s)
+            else:
+                continue
+            if s.has_picture:
                 partial = True
                 log("\nthere may be more screens: "
                     + ("press More screens" if sidebar else "--full-search lists them all first"))
                 return [s]
             seen.append(s)
             log(f"\nno clear picture on {s.name}, looking further")
-        return sorted(seen, key=lambda s: s.seconds_to_clear)
+        return sorted(seen, key=lambda s: (s.seconds_to_clear, -(s.best.detail or 0.0)))
 
     known = first and not pick and not everything       # known: it was just measured
     screens = nearest() if known else search()

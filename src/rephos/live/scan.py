@@ -46,6 +46,7 @@ EDGE = 0.46             # part of the sample rate, either side, that radios pass
 GHOST = 4.6             # nepers of power (20 dB): so much weaker right beside a tone is its own skirt
 PLENTY = 4.0            # detail that makes a better frequency not worth looking for
 BESIDE = 0.08           # radios are noisy at their exact centre: tune this far next to a tone
+THROUGH = 0.8, 0.25     # share of the multiples that come through close by, and far away
 MIDDLE_HZ = 420e6       # a leak is most likely to carry far around here
 CLEAR = 0.8             # detail x seconds of averaging at which big text reads well
 TONE_S = 0.3            # a tone and its copies stand out in this much signal
@@ -246,45 +247,44 @@ def _by_promise(timing: Timing, low_hz: float, high_hz: float) -> list[int]:
                   key=lambda h: (h % 5 == 0, abs(math.log(h * clock / MIDDLE_HZ))))
 
 
-def plan(timings: dict[str, Timing], fs: float, low_hz: float, high_hz: float, each: int = 4
-         ) -> list[Hop]:
-    """Few frequencies that together show every timing at `each` of its multiples."""
-    want = {}
-    for name, t in timings.items():
-        if reach(t, fs) <= 0:
-            continue
-        for h in _by_promise(t, low_hz, high_hz)[:3 * each]:
-            want[name, h] = (h * t.pixel_clock_hz, reach(t, fs))
-    left = {n: each for n, _ in want}
-    hops: list[Hop] = []
-    keys = list(want)
-    at = np.array([want[k][0] for k in keys])
-    near = np.array([want[k][1] for k in keys])
-    seen = np.zeros(len(keys), bool)
+def plan(timings: dict[str, Timing], fs: float, low_hz: float, high_hz: float) -> list[Hop]:
+    """The frequencies that show every multiple of every timing, in the order in which a screen
+    turns up soonest. Close by most multiples come through and one look at every timing is best,
+    far away few do and it takes many: as likely both, so what one of them has little left to
+    gain from, the other decides."""
+    keys = [(n, h) for n, t in timings.items() if reach(t, fs) > 0
+            for h in multiples(t, low_hz, high_hz)]
+    if not keys:
+        return []
+    at = np.array([h * timings[n].pixel_clock_hz for n, h in keys])
+    near = np.array([reach(timings[n], fs) for n, _ in keys])
+    names = {n: i for i, n in enumerate(dict.fromkeys(n for n, _ in keys))}
+    of = np.zeros((len(keys), len(names)), np.float32)
+    of[np.arange(len(keys)), [names[n] for n, _ in keys]] = 1
+    weight = np.array([1.0 if n in COMMON_MODES else 0.25 for n in names])
     centres = np.unique(np.rint(np.concatenate([at + BESIDE * fs, at - BESIDE * fs]) / 1e4) * 1e4)
-    inside = np.abs(centres[:, None] - at[None]) < near[None]
-    inside &= np.abs(centres[:, None] - at[None]) > 2e4        # not on the radio's own centre
-    while True:
-        worth = np.array([left[k[0]] > 0 for k in keys]) & ~seen
-        gain = (inside & worth).sum(1)
-        i = int(gain.argmax()) if len(gain) else 0
-        if not len(gain) or gain[i] == 0:
+    off = np.abs(centres[:, None] - at[None])
+    inside = (off < near[None]) & (off > 2e4)                  # not on the radio's own centre
+    # low multiples leak little and need a long antenna, high ones fade in cables and walls
+    good = np.array([0.3 if h % 5 == 0 else 1.0 for _, h in keys]) / (1 + np.log(at / MIDDLE_HZ) ** 2)
+    ways = [np.log1p(-share * good) for share in THROUGH]      # that a look shows nothing
+    gains = [(inside * w).astype(np.float32) @ of for w in ways]        # (centres, timings)
+    missed = [np.zeros(len(names)) for _ in ways]
+    left = np.ones(len(keys), bool)
+    hops: list[Hop] = []
+    while left.any():
+        worth = sum(((1 - np.exp(g)) * (weight * np.exp(m))).sum(1)
+                    for g, m in zip(gains, missed, strict=True))
+        i = int(worth.argmax())
+        hit = inside[i] & left
+        if not hit.any():
             break
-        hit = np.flatnonzero(inside[i] & ~seen)
-        seen[hit] = True
-        for name in {keys[j][0] for j in hit}:
-            left[name] -= 1
+        left[hit] = False
+        for w, g, m in zip(ways, gains, missed, strict=True):
+            m += w[hit] @ of[hit]
+            g -= (inside[:, hit] * w[hit]).astype(np.float32) @ of[hit]
         hops.append(Hop(float(centres[i]), tuple(keys[j] for j in np.flatnonzero(inside[i]))))
-    # the search may stop at the first screen: show every timing once before any of them often
-    out: list[Hop] = []
-    shown = dict.fromkeys(left, 0)
-    while hops:
-        best = max(hops, key=lambda hop: sum(0.2 ** shown[n] for n in {n for n, _ in hop.targets}))
-        hops.remove(best)
-        out.append(best)
-        for name in {n for n, _ in best.targets}:
-            shown[name] += 1
-    return out
+    return hops
 
 
 def _new_looks(hops: list[Hop]) -> list[int]:
@@ -327,6 +327,7 @@ class Finder:
         self.screens: list[Screen] = []
         self.last: tuple[Sighting, np.ndarray] | None = None    # the newest look at a best frequency
         self._going: Iterator[None] | None = None       # a sweep that stopped at a screen
+        self._looks = 0                     # that every common mode has had
         self._offered: list[Screen] = []
         self._duds: list[Screen] = []       # offered, but no picture
         self.roots = {n: self._root(t) for n, t in self.timings.items()}
@@ -355,7 +356,8 @@ class Finder:
               found: Callable[[Screen], None] | None = None, everything: bool = False) -> list[Screen]:
         """The screens in reach, from a new search. The rarer modes are only looked for when no
         common one is there, or with `everything`."""
-        self.screens, self._duds, self._going = [], [], self._hops(seconds, each, everything)
+        self.screens, self._duds, self._looks = [], [], 0
+        self._going = self._hops(seconds, each, everything)
         while self._going is not None:
             self.more(found, thorough=True)
         self.screens = self.confirmed()
@@ -388,14 +390,18 @@ class Finder:
         looks = next(going, None) if going is not None else None
         if looks is not None:
             self._going = going
+            self._looks = max(self._looks, looks)
         return looks
 
-    def another(self) -> Screen | None:
-        """The next screen, sweeping no further than it takes to find one. None: that was all."""
+    def another(self, pause: bool = False) -> Screen | None:
+        """The next screen, sweeping no further than it takes to find one. None: that was all, or
+        with pause, every common mode was looked at twice and the search is still `unfinished`."""
         if self._going is None:
-            self._going, self._offered = self._hops(TONE_S, 4, False), []
+            self._going, self._offered, self._looks = self._hops(TONE_S, 4, False), [], 0
         self._duds = list(self._offered)
         while True:
+            if pause and self._looks >= 2:
+                return None
             swept = self._next() is None
             new = [s for s in self.confirmed()
                    if not any(s is o or s.name == o.name and abs(s.ppm - o.ppm) < SAME_PPM
@@ -417,16 +423,10 @@ class Finder:
         common = {n: t for n, t in self.timings.items() if n in COMMON_MODES or "-rb" not in n}
         rest = {n: t for n, t in self.timings.items() if n not in common}
         been: set[float] = set()
-        # far away only a few multiples get through: all the others too, before giving up
-        for group, times in ((common, each), (common, 1000), (rest, max(2, each // 2))):
-            hops = plan(group, self.radio.rate_sps, self.low, self.high, times) if group else []
-            new = _new_looks(hops) if times == each else [0] * len(hops)
-            if times == 1000:
-                seen = {s.name for s in sorted(self.screens, key=lambda s: -s.score)[:3]}
-                hops = sorted((h for h in hops if h.freq_hz not in been),      # may be real: first
-                              key=lambda h: (not any(n in seen for n, _ in h.targets),
-                                             abs(math.log(h.freq_hz / MIDDLE_HZ)) > math.log(1.7)))
-            job = None
+        for group, enough in ((common, each), (rest, max(2, each // 2))):
+            hops = plan(group, self.radio.rate_sps, self.low, self.high)
+            new = _new_looks(hops)
+            job, looks = None, 0
             for i, hop in enumerate(hops):
                 self.log(f"looking at {hop.freq_hz / 1e6:.1f} MHz ({i + 1} of {len(hops)})")
                 x, gain = _listen(self.radio, hop.freq_hz, self.gain, seconds)
@@ -434,7 +434,12 @@ class Finder:
                 if job is not None:
                     self._wait(job)
                     self._chase(been)
+                    looks = max(looks, new[i - 1])
                     yield new[i - 1]
+                    # far away only a few multiples get through: all the others too, before giving up
+                    if looks >= enough and (group is rest or self._settled(everything)):
+                        job = None
+                        break
                 if len(x) == 0:
                     return
                 been.add(hop.freq_hz)
@@ -445,10 +450,13 @@ class Finder:
                 yield new[-1]
             self._again()
             yield 0
-            there = self.confirmed()
-            if not everything and (any(all(s is not o for o in self._duds) for s in there) or
-                                   there and times == 1000):    # a rare mode is less likely than a
-                return                                          # picture too faint to be sure of
+            # a rare mode is less likely than a picture that is too faint to be sure of
+            if self.confirmed() and not everything:
+                return
+
+    def _settled(self, everything: bool) -> bool:
+        """There is a screen, and not only ones without a picture."""
+        return any(everything or all(s is not o for o in self._duds) for s in self.confirmed())
 
     def confirmed(self) -> list[Screen]:
         """Seen at several multiples, once so clearly that chance is out, or twice in a row."""
@@ -465,7 +473,7 @@ class Finder:
             s.chased = True
             new = [h for h in _by_promise(s.timing, self.low, self.high) if h not in s.sightings and
                    not any(abs(h * s.pixel_clock_hz - f) < self.radio.rate_sps / 2 for f in been)]
-            for h in new[:6]:
+            for h in new[:8]:
                 self._hear(h, s, s.sightings)
                 if any(s is o for o in self.confirmed()):
                     break
@@ -551,10 +559,12 @@ class Finder:
 
     # -- where a screen is best seen ---------------------------------------------------------------
 
-    def survey(self, screen: Screen, everything: bool = False, only: list[int] | None = None) -> bool:
+    def survey(self, screen: Screen, everything: bool = False, only: list[int] | None = None,
+               hasty: bool = False) -> bool:
         """Measures the picture itself at the multiples of the screen's clock. Also the way to pick
         again after moving: only this screen's own multiples, near its own clock. False if it is
-        gone. everything: also those that a good one makes needless. only: just these multiples."""
+        gone. everything: also those that a good one makes needless. only: just these multiples.
+        hasty: leaves a faint picture seen at one or two of them to closer()."""
         every = multiples(screen.timing, self.low, self.high)
         # the strongest ones known so far first: up close one of them is good enough
         known = [s.harmonic for s in sorted(screen.sightings.values(), key=_promise)
@@ -596,35 +606,53 @@ class Finder:
             wait([j for j in jobs if not j.cancel()])       # stopped half way: they work on `screen`
         if not found or max(s.score for s in found.values()) < SURE:
             return False
-        screen.sightings = found
+        old, screen.sightings = screen.sightings, found
         if self._faster(screen, clearest):
-            return self.survey(screen, everything)      # other multiples now: `only` is of no use
-        faint = screen.best.detail < FAINT
-        if faint:
-            self._closer(screen)
+            return self.survey(screen, everything, hasty=hasty)     # other multiples now: not `only`
+        if screen.best.detail < FAINT:
+            for h, s in old.items():        # a weak tone is not heard every time
+                if h % 5 and s.detail is None and h not in found:
+                    found[h] = replace(s, detail=0.0)
+            if hasty and len(found) < 3:
+                self._retime(screen)
+            else:
+                self.closer(screen)
+            return True
         # a burst from something else can look like a picture once: the winner has to win twice
         checked: set[int] = set()
         while screen.best.harmonic not in checked:
             s = screen.best
             checked.add(s.harmonic)
             self.radio.tune(s.freq_hz, s.gain_db)
-            before, looked = s.detail, s.looked_s
+            before = s.detail
             x = cu8_to_complex(self.radio.read(LOOK_S))
             self.last = s, x
             self._wait(self._beside.submit(self._judge, x, s, screen))
-            if faint:                        # a short look says less than the long one before
-                s.detail, s.looked_s = before, looked
-                break
             s.detail = min(s.detail, before)
+        self._retime(screen)
+        return True
+
+    def _retime(self, screen: Screen) -> None:
         best = screen.best
         screen.ppm = ((best.freq_hz + best.tone_hz) / best.harmonic
                       / screen.timing.pixel_clock_hz - 1) * 1e6
-        return True
 
-    def _closer(self, screen: Screen) -> None:
-        """Listens longer at the frequencies that could be the best one. Far away the picture is
-        fainter than what chance adds to a short look."""
+    def closer(self, screen: Screen) -> None:
+        """Listens longer at the frequencies that could be the best one, and stays there. Far away
+        the picture is fainter than what chance adds to a short look."""
+        self._compare(screen)
+        s = screen.best
+        self.radio.tune(s.freq_hz, s.gain_db)
+        x = cu8_to_complex(self.radio.read(LOOK_S))
+        self.last = s, x
+        self._follow(x, s, screen)
+        self._retime(screen)
+
+    def _compare(self, screen: Screen) -> None:
         rough = ROUGH / LOOK_S
+        for s in screen.sightings.values():
+            if s.detail is None:             # heard by the sweep since
+                s.detail = 0.0
         for seconds, most in CLOSER:
             best = screen.best.detail
             close = sorted((s for s in screen.sightings.values() if s.detail > best - 3 * rough),

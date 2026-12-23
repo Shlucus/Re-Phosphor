@@ -85,14 +85,14 @@ def test_reduced_blanking_matches_the_standard() -> None:
 
 
 def test_plan_shows_every_mode_and_skips_every_tenth() -> None:
-    hops = plan(T, FS, 100e6, 1000e6, each=2)
+    hops = plan(T, FS, 100e6, 1000e6)
     seen: dict[str, set[int]] = {}
     for hop in hops:
         for name, h in hop.targets:
             assert abs(h * T[name].pixel_clock_hz - hop.freq_hz) < reach(T[name], FS)
             seen.setdefault(name, set()).add(h)
     for name, t in T.items():
-        assert len(seen[name]) >= min(2, len(multiples(t, 100e6, 1000e6)))
+        assert seen[name] >= set(multiples(t, 100e6, 1000e6)) or reach(t, FS) <= 0
     assert 400e6 not in [h * 40e6 for h in multiples(lookup("800x600@60"), 100e6, 1000e6)]
 
 
@@ -335,6 +335,23 @@ def test_a_picture_too_faint_for_a_short_look_counts_after_a_long_one() -> None:
         assert not screen.has_picture
 
 
+def test_a_faint_screen_waits_for_the_ones_near_by_but_not_for_ever() -> None:
+    """A device without a picture is not looked at for long before every common mode had its turn."""
+    room = Room([("1920x1080@60", -49.0, {2: (0.2, 0.0), 3: (0.2, 0.0)}),
+                 ("800x600@60", 5.0, {9: (0.2, 1.0), 11: (0.2, 1.0), 12: (0.2, 1.0)})])
+    finder = Finder(room, SOME)
+    said: list[str] = []
+    finder.log = said.append
+    first = finder.another()
+    assert first.name == "1920x1080@60" and finder.survey(first, hasty=True)
+    assert not first.has_picture and not any("longer look" in m for m in said)
+    second = finder.another(pause=True)
+    assert second.name == "800x600@60" and finder.survey(second, hasty=True) and second.has_picture
+    assert finder.another(pause=True) is None and finder.unfinished
+    finder.closer(first)
+    assert not first.has_picture and any("longer look" in m for m in said)
+
+
 def test_rare_modes_wait_when_a_screen_is_there_without_a_clear_picture() -> None:
     """Better to show the one that was found than to search on for minutes."""
     room = Room([("800x600@60", 5.0, {7: (0.1, 0.0), 13: (0.1, 0.0)})], high_hz=1000e6)
@@ -349,7 +366,7 @@ def test_rare_modes_wait_when_a_screen_is_there_without_a_clear_picture() -> Non
 
 def test_a_search_goes_on_where_it_stopped() -> None:
     room = Room([("1280x720@60", 5.0, {2: (0.3, 1.0), 3: (0.3, 1.0)}),
-                 ("800x600@60", -12.0, {3: (0.2, 1.0), 4: (0.2, 1.0)})])
+                 ("800x600@60", -12.0, {9: (0.2, 1.0), 11: (0.2, 1.0), 12: (0.2, 1.0)})])
     finder = Finder(room, SOME)
     looked = []
     look = finder.look
