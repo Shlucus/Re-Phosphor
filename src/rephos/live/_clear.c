@@ -379,4 +379,9 @@ static PyMethodDef methods[] = {
     {"surprise", surprise, METH_VARARGS, "surprise(d, sure, out, rows, bins, tile, patches, steps, wrong)"},
     {NULL, NULL, 0, NULL}};
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_clear", NULL, -1, methods};
-PyMODINIT_FUNC PyInit__clear(void) { return PyModule_Create(&module); }
+PyMODINIT_FUNC PyInit__clear(void) {
+    PyObject *m = PyModule_Create(&module);
+    /* raise it together with C_VERSION in still.py when a function here changes how it is called */
+    if (m && PyModule_AddIntConstant(m, "VERSION", 2) < 0) { Py_DECREF(m); return NULL; }
+    return m;
+}

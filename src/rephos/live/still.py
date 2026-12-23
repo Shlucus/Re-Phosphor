@@ -18,6 +18,7 @@ picture that moves is blurred over the window."""
 from __future__ import annotations
 
 import itertools
+import warnings
 from collections import deque
 from typing import NamedTuple
 
@@ -27,8 +28,13 @@ from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, unifor
 
 from rephos.raster.fold import fold
 
+C_VERSION = 2
 try:
     from rephos.live import _clear as compiled
+    if getattr(compiled, "VERSION", 0) != C_VERSION:
+        warnings.warn("rephos.live._clear was built from older code and is not used, so the live "
+                      "view is slower: install rephos again", stacklevel=1)
+        compiled = None
 except ImportError:                # installed without a C compiler: numpy does it
     compiled = None
 
