@@ -211,7 +211,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
     """pick: number of the screen in the list, from 1 (default: ask, or take the strongest)."""
     log = log or (lambda m: print(m, flush=True))
     radio, base, keys = finder.radio, base or LiveConfig(), Keys()
-    sidebar = sidebar_of(sinks)
+    sidebar, mine = sidebar_of(sinks), threading.current_thread()
 
     def alive() -> bool:
         return all([not hasattr(s, "poll") or s.poll() for s in sinks])
@@ -219,6 +219,8 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
     def progress(m: str) -> None:
         sys.stderr.write(f"\r{m:70s}")
         sys.stderr.flush()
+        if threading.current_thread() is not mine:
+            return                           # a window can only be touched by the thread that made it
         if sidebar is not None:
             sidebar.looking(m, radio.freq_hz)
         if not alive():
@@ -234,10 +236,17 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
 
     finder.log = progress
     screens = search()
-    if not screens:
+    while not screens:
         log("no screen found. Move the antenna closer to the screen's cable, or say what it is "
             "with --mode and where it leaks with --freq.")
-        return None
+        if sidebar is None or max_seconds is not None:
+            return None
+        sidebar.say("no screen found: move the\nantenna, then Find screens")
+        while not ((asked := sidebar.take()) and asked.what == "search"):
+            if not alive():
+                return None                  # window closed
+            time.sleep(0.05)
+        screens = search()
     at = min(pick, len(screens)) - 1 if pick else choose(screens, keys, log)
     picked = at is None and len(screens) > 1
     at = with_a_picture(finder, screens, log) if picked else at or 0

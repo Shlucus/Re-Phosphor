@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 import pytest
 from test_scan import FS, Room, T
@@ -33,6 +35,7 @@ class Strip:
         self.told: list[Tuning] = []
         self.seen: list[Status] = []
         self.count, self.done = 0, False
+        self.mine = threading.current_thread()
 
     def tuned(self, t: Tuning) -> None:
         self.told.append(t)
@@ -43,7 +46,7 @@ class Strip:
         self.count += 1
 
     def looking(self, text: str, freq_hz: float) -> None:
-        pass
+        assert threading.current_thread() is self.mine       # Tk breaks otherwise
 
     def take(self) -> Request | None:
         if self.count < self.pictures:
@@ -98,6 +101,30 @@ def test_the_radio_follows_the_sidebar() -> None:
     assert (gain.gain_db, gain.harmonic, gain.longest_s, gain.automatic) == (20.0, 3, 5.0, False)
     assert (back.harmonic, back.automatic, back.longest_s) == (4, True, 5.0)
     assert all(len(s.samples) == BINS * PIECES for s in strip.seen)
+
+
+def test_nothing_found_can_be_looked_for_again() -> None:
+    room, strip = Room([], high_hz=290e6), Strip([])
+    said = []
+
+    def look_again() -> Request:             # by now the antenna has moved
+        strip.take = lambda: Strip.take(strip)
+        room.screens = Room([("800x600@60", -12.0, ROOM)]).screens
+        return Request("search")
+
+    strip.take = look_again
+    strip.say = said.append
+    run_auto(Finder(room, ONE), [Window(strip)], LiveConfig())
+    assert len(said) == 1
+    assert strip.told[0].harmonic == 4
+
+
+def test_no_command_is_the_live_view(monkeypatch) -> None:
+    from rephos import cli
+
+    seen = []
+    monkeypatch.setattr(cli, "cmd_live", lambda args: seen.append((args.cmd, args.freq)) or 0)
+    assert cli.main([]) == 0 and seen == [("live", None)]
 
 
 def test_a_band_never_heard_can_be_tried() -> None:

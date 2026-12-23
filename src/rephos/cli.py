@@ -7,7 +7,7 @@
     rephos make-sample [--out data/samples/tiny.cf32]
     rephos hash     <file>
     rephos colour-screens --resolution 800x600 --out colour_screens   # real colour test set
-    rephos live                                          # find a screen, show it, follow it
+    rephos                                               # find a screen, show it, follow it
     rephos scan                                          # list the screens within reach
     rephos live     --freq 320.2e6 --mode 1920x1080@60   # live view on a given frequency
     rephos live     --file rec.cu8 --mode 800x600@60 --fast --restore foldnet.pt --mp4 out.mp4
@@ -22,7 +22,7 @@ import os
 import sys
 from pathlib import Path
 
-if "live" in sys.argv[1:2]:
+if sys.argv[1:2] in ([], ["live"]):
     # the live view does many small sums, where the maths library's own threads only spin. They are
     # set up when numpy is first imported
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -403,7 +403,8 @@ def cmd_train_fold(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="rephos", description="Re-Phosphor TEMPEST reconstruction")
+    p = argparse.ArgumentParser(prog="rephos", description="Re-Phosphor TEMPEST reconstruction. "
+                                "Without a command: the live view (rephos live)")
     p.add_argument("--version", action="version", version=f"rephos {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -552,6 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--seconds", type=float, help="stop after this long")
     sp.add_argument("--no-crop", action="store_true", help="show the whole raster + blanking")
     sp.add_argument("--no-window", action="store_true", help="no window (e.g. --png only)")
+    sp.add_argument("--from-icon", action="store_true", help=argparse.SUPPRESS)
     sp.add_argument("--no-sidebar", action="store_true",
                     help="only the picture, without the radio graph and the controls beside it "
                          "(Tab hides and shows them)")
@@ -613,12 +615,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    args = build_parser().parse_args(argv or ["live"])
     try:
         return args.fn(args)
     except (FileNotFoundError, NotImplementedError, ValueError, ConnectionError) as e:
         print(f"error: {e}", file=sys.stderr)
+        if getattr(args, "from_icon", False):
+            _message(str(e))
         return 2
+
+
+def _message(text: str) -> None:
+    """For whoever started from the icon and sees no terminal."""
+    from tkinter import Tk, messagebox
+
+    root = Tk()
+    root.withdraw()
+    messagebox.showerror("Re-Phosphor", text)
+    root.destroy()
 
 
 if __name__ == "__main__":

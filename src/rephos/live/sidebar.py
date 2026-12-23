@@ -209,6 +209,8 @@ class Sidebar:
 
     def ask(self, what: str, value: float = 0.0) -> None:
         t = self.now
+        if t is None and what == "search":       # nothing found yet: look again
+            self.asked = Request(what)
         if t is None or what in ("automatic", "search", "measure", "screen") and t.automatic is None \
                 or what in ("harmonic", "gain") and t.gain_db is None:
             return

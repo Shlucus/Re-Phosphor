@@ -116,10 +116,17 @@ class TkSink:
 
     def __init__(self, scale_w: int, scale_h: int, title: str = "rephos live",
                  sidebar: bool = False) -> None:
-        import tkinter as tk
+        try:
+            import tkinter as tk
+        except ImportError as e:
+            raise FileNotFoundError("Python's tkinter is missing (apt install python3-tk)") from e
 
         self._tk = tk
-        self.root = tk.Tk()
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as e:
+            raise ConnectionError(f"can't open a window here: {e}. --no-window with --png works "
+                                  "without one") from e
         self.root.title(title)
         self.root.configure(background="black")
         self.size = (scale_w, scale_h)

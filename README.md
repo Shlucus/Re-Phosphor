@@ -48,8 +48,18 @@ cat runs/poc_rtlsdr_480p/01_raster/sync_meta.json   # measured refresh rate, car
 
 ## Live view
 
+On Linux, once:
+
 ```bash
-rephos live                    # find the screens in reach, pick one, show it and follow it
+git clone https://github.com/Shlucus/Re-Phosphor && cd Re-Phosphor && ./install.sh
+```
+
+From then on `rephos` opens the live window from any folder, and so does the Re-Phosphor icon in the
+menu. `./install.sh` again updates it after a `git pull`, `./install.sh --remove` takes it away. On
+Windows and macOS: `pipx install git+https://github.com/Shlucus/Re-Phosphor`.
+
+```bash
+rephos                         # find the screens in reach, pick one, show it and follow it
 rephos scan --pictures found/  # just list them, with a small picture of each
 ```
 
