@@ -22,6 +22,7 @@ import numpy as np
 from scipy.fft import fft, fft2, ifft, ifft2, next_fast_len
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
 
+from rephos.live.scan import ROUGH
 from rephos.live.still import Piece, StillFolder, compiled, inside
 
 
@@ -31,7 +32,8 @@ class ClearFolder:
     BEAT = 6                       # frames per update of the picture
     SPANS = (1, 2, 4, 8, 16)       # beats: how far back a change is looked for
     TILE = 4                       # rows that are judged together
-    LOOKS = 8                      # at how clear the picture is, that count
+    LOOKS = 20                     # at how clear the picture is, that count: about as long as
+                                   # a faint one is averaged
     CLEAR = 20                     # detail this far above the noise needs no longer average
 
     def __init__(self, fs: float, freq_hz: float, tone_hz: float, harmonic: int, h_total: int,
@@ -84,8 +86,11 @@ class ClearFolder:
         a, b = halves
         seconds = len(beats) * self.beat_s
         noise = float((np.abs(a - b) ** 2).mean()) / 4 * seconds
+        now = float(np.vdot(a, b).real) / a.size / (noise + 1e-30)
+        if abs(now - self.detail) > 0.5 * self.detail + 4 * ROUGH / seconds:
+            self.looks = 0                       # more than chance: the signal has changed
         self.looks = min(self.looks + 1, self.LOOKS)
-        self.detail += (float(np.vdot(a, b).real) / a.size / (noise + 1e-30) - self.detail) / self.looks
+        self.detail += (now - self.detail) / self.looks
         self.looked_s = seconds * self.looks ** 0.5     # one listen this long would be as sure
 
     # ---- lock

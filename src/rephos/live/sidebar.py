@@ -25,7 +25,7 @@ BINS = 1024                     # of the live graph
 PIECES = 16                     # averaged for one look
 AVERAGES_S = (1, 2, 3, 5, 10, 20, 30, 60, 120)
 GAIN_STEP_DB = 4.0
-LEAST, MOST = 0.01, 10.0        # detail of the shortest and the longest bar
+LEAST, MOST = 0.005, 10.0       # detail of the shortest and the longest bar
 
 BACK, FIELD, LINE = "#101214", "#1a1d20", "#33383d"
 TEXT, FAINT, OFF = "#e6e8ea", "#8f979e", "#50565c"

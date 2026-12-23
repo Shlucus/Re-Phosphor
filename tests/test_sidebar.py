@@ -89,7 +89,7 @@ def test_steps_stay_inside_what_there_is() -> None:
 
 
 def test_a_bar_is_as_long_as_its_picture_is_clear() -> None:
-    assert length(None) == length(0.0) == length(0.01) == length(-1.0) == 0.0
+    assert length(None) == length(0.0) == length(0.005) == length(-1.0) == 0.0
     assert 0 < length(0.03) < length(0.1) < length(1.0) < length(10.0) == length(100.0) == 1.0
     assert abs((length(2.0) - length(1.0)) - (length(0.4) - length(0.2))) < 1e-9
     assert "no picture" in about(Mark(4, 160e6, 40.0, 0.0))
