@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import queue
+import re
 import shutil
 import socket
 import struct
@@ -21,6 +22,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -346,13 +348,53 @@ def _stop(proc: subprocess.Popen | None) -> None:
             proc.kill()
 
 
+@dataclass(frozen=True)
+class Found:
+    which: str                      # for open_radio()
+    name: str                       # for the user
+
+
+def _said(*command: str) -> str:
+    """Everything a radio's own tool prints, "" when it is not installed or hangs."""
+    exe = shutil.which(command[0])
+    if exe is None:
+        return ""
+    try:
+        done = subprocess.run([exe, *command[1:]], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (done.stdout + done.stderr).decode(errors="replace")
+
+
+def find_radios() -> list[Found]:
+    """The radios that are plugged in, without starting any of them."""
+    out = []
+    # a device that doesn't exist: rtl_test then lists those that do and leaves them alone
+    for n, name in re.findall(r"^ +(\d+): +(.+?),? SN:", _said("rtl_test", "-d", "none"), re.M):
+        out.append(Found(f"rtl:{n}", f"RTL-SDR ({name.strip(' ,')})" if name.strip(" ,") else "RTL-SDR"))
+    said = _said("hackrf_info")
+    if "Found HackRF" in said:
+        board = re.search(r"^Board ID Number: \d+ \((.+)\)", said, re.M)
+        out.append(Found("hackrf", board[1] if board and "HackRF" in board[1] else "HackRF"))
+    try:
+        import SoapySDR
+
+        for d in map(dict, SoapySDR.Device.enumerate()):
+            if d.get("driver") not in (None, "rtlsdr", "hackrf", "audio", "remote", "null"):
+                serial = f",serial={d['serial']}" if d.get("serial") else ""
+                out.append(Found(f"soapy:driver={d['driver']}{serial}", d.get("label") or d["driver"]))
+    except Exception:                            # not installed, or one of its drivers fails
+        pass
+    return out
+
+
 def open_radio(which: str = "auto", rate_sps: float | None = None, device: int = 0,
                ppm: int = 0) -> Radio:
-    """which: auto, rtl, rtl_tcp://host:port, hackrf, soapy or soapy:driver=..."""
+    """which: auto, rtl, rtl:NUMBER, rtl_tcp://host:port, hackrf, soapy or soapy:driver=..."""
     kind, _, rest = which.partition(":")
     if kind == "rtl_tcp":
         return RtlTcpRadio(rate_sps or 2.5e6, address=rest.lstrip("/"), ppm=ppm)
-    makers = {"rtl": lambda: RtlTcpRadio(rate_sps or 2.5e6, device=device, ppm=ppm),
+    makers = {"rtl": lambda: RtlTcpRadio(rate_sps or 2.5e6, device=int(rest or device), ppm=ppm),
               "hackrf": lambda: HackRfRadio(rate_sps or 4e6),
               "soapy": lambda: SoapyRadio(rate_sps or 2.5e6, rest)}
     if kind in makers:

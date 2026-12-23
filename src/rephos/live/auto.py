@@ -248,16 +248,26 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
              everything: bool = False, first: bool = False) -> Screen | None:
     """pick: number of the screen in the list, from 1 (default: ask, or take the first one with a
     picture). first: show the first screen found at once, without a search for the others."""
-    log = log or (lambda m: print(m, flush=True))
+    said = log or (lambda m: print(m, flush=True))
     radio, base, keys = finder.radio, base or LiveConfig(), Keys()
     sidebar, mine = sidebar_of(sinks), threading.current_thread()
 
     def alive() -> bool:
         return all([not hasattr(s, "poll") or s.poll() for s in sinks])
 
+    def tell_sinks(m: str) -> None:
+        for s in sinks:
+            if hasattr(s, "tell"):
+                s.tell(m)
+
+    def log(m: str) -> None:
+        said(m)
+        tell_sinks(m)
+
     def progress(m: str) -> None:
         sys.stderr.write(f"\r{m:70s}")
         sys.stderr.flush()
+        tell_sinks(m)
         if threading.current_thread() is not mine:
             return                           # a window can only be touched by the thread that made it
         if sidebar is not None:
@@ -319,6 +329,9 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         if sidebar is None or max_seconds is not None:
             return None
         sidebar.say("no screen found: move the\nantenna, then Find screens")
+        for s in sinks:
+            if hasattr(s, "nothing"):
+                s.nothing()
         while not ((asked := sidebar.take()) and asked.what == "search"):
             if not alive():
                 return None                  # window closed

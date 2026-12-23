@@ -64,6 +64,9 @@ rephos live --full-search      # list every screen in reach first, then pick one
 rephos scan --pictures found/  # just list them, with a small picture of each
 ```
 
+The window first asks which radio to use (it remembers the last one; `--radio` skips the question),
+then shows what the search is doing, and changes to the live picture as soon as there is one.
+
 Nothing has to be typed in. The finder knows about 180 video modes. It listens near the multiples of
 their pixel clocks for the steady tone every HDMI link leaks, which is much easier to hear than the
 picture. Screens of the same kind are told apart by the few ppm their clocks differ. The chosen one
@@ -76,8 +79,9 @@ and Enter.
 
 The strip beside the picture shows what the radio hears. On top is the band it is tuned to, live,
 with the tone the picture is locked on in green. Below is every multiple of the screen's pixel clock:
-the longer the bar, the stronger its signal when it was last measured, and light bars gave a clear
-picture. A strong signal alone does not make one. Click a bar to go there.
+the longer the bar, the clearer its picture when it was last measured. The thin outline is the
+strength of its signal, which alone does not make a picture. A dot is not measured yet, and a dark bar
+is from before the signal changed. Click one to go there.
 
 | Control | Keys | |
 |---|---|---|
@@ -94,7 +98,7 @@ in use is measured, and a recording (`--file`) can only change its averaging.
 
 | Radio | `--radio` | Needs |
 |---|---|---|
-| RTL-SDR | `rtl` | `rtl_tcp` (package `rtl-sdr`) |
+| RTL-SDR | `rtl`, or `rtl:1` for the second one | `rtl_tcp` (package `rtl-sdr`) |
 | RTL-SDR on another machine | `rtl_tcp://HOST:PORT` | a tunnel: `rtl_tcp` has no password |
 | HackRF (not tried on the device yet) | `hackrf` | `hackrf_transfer` |
 | Airspy, SDRplay, LimeSDR, USRP, ... (not tried yet) | `soapy:driver=...` | SoapySDR's Python module |
