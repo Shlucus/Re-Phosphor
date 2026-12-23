@@ -264,11 +264,14 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
 
     def search() -> list[Screen]:
         nonlocal partial
-        partial = False
+
+        def found(s: Screen) -> None:
+            log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
+
         log("looking for screens...")
-        finder.screens = []
-        out = finder.sweep(everything=everything,
-                           found=lambda s: log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)"))
+        out = finder.more(found) if finder.unfinished else \
+            finder.sweep(everything=everything, found=found)
+        partial = finder.unfinished
         sys.stderr.write("\n")
         return out
 

@@ -17,7 +17,7 @@ while the radio is already at the next, and nothing is listened to twice that wa
 from __future__ import annotations
 
 import math
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
@@ -257,6 +257,19 @@ def plan(timings: dict[str, Timing], fs: float, low_hz: float, high_hz: float, e
     return out
 
 
+def _new_looks(hops: list[Hop]) -> list[int]:
+    """For every hop: how many looks every timing has had after it, where that just went up, or 0."""
+    total = Counter(n for hop in hops for n in {n for n, _ in hop.targets})
+    seen: Counter[str] = Counter()
+    out, before = [], 0
+    for hop in hops:
+        seen.update({n for n, _ in hop.targets})
+        now = min((seen[n] for n in total if seen[n] < total[n]), default=max(total.values(), default=0))
+        out.append(now if now > before else 0)
+        before = max(now, before)
+    return out
+
+
 def _listen(radio, freq_hz: float, gain_db: float, seconds: float) -> tuple[np.ndarray, float]:
     """Samples at freq_hz, with less gain if the radio is overloaded there."""
     while True:
@@ -309,23 +322,49 @@ class Finder:
 
     def sweep(self, seconds: float = TONE_S, each: int = 4,
               found: Callable[[Screen], None] | None = None, everything: bool = False) -> list[Screen]:
-        """The screens in reach. The rarer modes are only looked for when no common one is there,
-        or with `everything`."""
-        told: set[int] = set()
-        for _ in self._hops(seconds, each, everything):
+        """The screens in reach, from a new search. The rarer modes are only looked for when no
+        common one is there, or with `everything`."""
+        self.screens, self._going = [], self._hops(seconds, each, everything)
+        while self._going is not None:
+            self.more(found, thorough=True)
+        self.screens = self.confirmed()
+        return self.screens
+
+    @property
+    def unfinished(self) -> bool:
+        """A search stopped before its end: more() goes on with it."""
+        return self._going is not None
+
+    def more(self, found: Callable[[Screen], None] | None = None, thorough: bool = False
+             ) -> list[Screen]:
+        """The screens in reach, going on with the search that another() began. It stops once every
+        common mode was looked at twice, which shows nearly all screens; calling it again, or
+        `thorough`, looks at the rest."""
+        told = {id(s) for s in self.confirmed()}
+        while (looks := self._next()) is not None:
             for s in self.confirmed():
                 if found and id(s) not in told:
                     told.add(id(s))
                     found(s)
-        self.screens = self.confirmed()
-        return self.screens
+            if looks == 2 and self.confirmed() and not thorough:
+                break
+        return self.confirmed()
+
+    def _next(self) -> int | None:
+        """One frequency further. The number of looks every common mode has now had, only when it
+        just went up (0: it did not); None at the end of the search."""
+        going, self._going = self._going, None      # a search broken off in here can't go on
+        looks = next(going, None) if going is not None else None
+        if looks is not None:
+            self._going = going
+        return looks
 
     def another(self) -> Screen | None:
         """The next screen, sweeping no further than it takes to find one. None: that was all."""
         if self._going is None:
             self._going, self._offered = self._hops(TONE_S, 4, False), []
         while True:
-            swept = next(self._going, self) is self
+            swept = self._next() is None
             new = [s for s in self.confirmed()
                    if not any(s is o or s.name == o.name and abs(s.ppm - o.ppm) < SAME_PPM
                               for o in self._offered) and (swept or not self._undecided(s))]
@@ -333,7 +372,6 @@ class Finder:
                 self._offered.append(max(new, key=lambda s: max(x.power for x in s.sightings.values())))
                 return self._offered[-1]
             if swept:
-                self._going = None
                 return None
 
     def _undecided(self, s: Screen) -> bool:
@@ -341,13 +379,14 @@ class Finder:
         return any(_whole(s.timing.line_rate / o.timing.line_rate) > 1
                    and abs(o.ppm - s.ppm) < SAME_PPM and o.score > 0.7 * s.score for o in self.screens)
 
-    def _hops(self, seconds: float, each: int, everything: bool) -> Iterator[None]:
+    def _hops(self, seconds: float, each: int, everything: bool) -> Iterator[int]:
         """Works through the plan and stops after every frequency, with what it showed in
-        `screens`. The radio may be used for something else before going on."""
+        `screens`. The radio may be used for something else before going on. See _next()."""
         common = {n: t for n, t in self.timings.items() if n in COMMON_MODES or "-rb" not in n}
         rest = {n: t for n, t in self.timings.items() if n not in common}
         for group, times in ((common, each), (rest, max(2, each // 2))):
             hops = plan(group, self.radio.rate_sps, self.low, self.high, times) if group else []
+            new = _new_looks(hops)
             job = None
             for i, hop in enumerate(hops):
                 self.log(f"looking at {hop.freq_hz / 1e6:.1f} MHz ({i + 1} of {len(hops)})")
@@ -355,15 +394,15 @@ class Finder:
                 freq = self.radio.freq_hz
                 if job is not None:
                     self._wait(job)
-                    yield
+                    yield new[i - 1]
                 if len(x) == 0:
                     return
                 job = self._beside.submit(self.look, x, freq, gain, hop.targets)
             if job is not None:
                 self._wait(job)
-                yield
+                yield new[-1]
             self._again()
-            yield
+            yield 0
             if self.confirmed() and not everything:
                 return
 
@@ -420,6 +459,11 @@ class Finder:
                     twin.others.append(name)
                 continue
             s = self._known(name, tone.ppm)
+            faster = next((o for o in self.screens if self.roots[o.name] == name
+                           and abs(o.ppm - tone.ppm) < SAME_PPM), None)
+            if faster is not None:           # known already, by the clock it turned out to have
+                taken.append((tone, faster))
+                continue
             if s is None:
                 s = Screen(name, t, tone.ppm)
                 self.screens.append(s)

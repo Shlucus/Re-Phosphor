@@ -302,6 +302,23 @@ def test_live_shows_the_first_screen_without_searching_on(monkeypatch) -> None:
     assert len(looked) < len(more) == len(set(more))
 
 
+def test_a_search_goes_on_where_it_stopped() -> None:
+    room = Room([("1280x720@60", 5.0, {2: (0.3, 1.0), 3: (0.3, 1.0)}),
+                 ("800x600@60", -12.0, {3: (0.2, 1.0), 4: (0.2, 1.0)})])
+    finder = Finder(room, SOME)
+    looked = []
+    look = finder.look
+    finder.look = lambda x, freq, *a: looked.append(freq) or look(x, freq, *a)
+    first = finder.another()
+    assert first is not None and finder.survey(first) and finder.unfinished
+    names = {s.name for s in finder.more()}
+    assert names == {"1280x720@60", "800x600@60"} and first in finder.screens
+    some = len(looked)
+    assert finder.unfinished
+    assert {s.name for s in finder.more()} == names and not finder.unfinished
+    assert some < len(looked) == len(set(looked))        # nowhere twice
+
+
 def test_a_half_done_search_is_thrown_away_without_waiting_for_threads(monkeypatch) -> None:
     """Python may do that at any moment, and in the middle of another thread's start it hangs."""
     finder = Finder(Room([("800x600@60", -12.0, {3: (0.2, 1.0), 4: (0.12, 1.0)})], high_hz=250e6), SOME)

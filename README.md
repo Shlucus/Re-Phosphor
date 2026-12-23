@@ -69,9 +69,10 @@ their pixel clocks for the steady tone every HDMI link leaks, which is much easi
 picture. Screens of the same kind are told apart by the few ppm their clocks differ. The chosen one
 is then shown at the frequency where its picture (not just its tone) stands out most, with as much
 gain as the radio takes. When the antenna moves and the signal fades, frequency and gain are picked
-again for the same screen. The first screen with a picture is shown at once; `--full-search` lists every
-screen first (about half a minute more), and so does More screens in the window. Then step through
-them with Screen, or type a number and Enter.
+again for the same screen. The first screen with a picture is shown at once. More screens in the window
+goes on with the search for a few seconds, and pressed again it looks more thoroughly; `--full-search`
+does all of it first (about half a minute). Then step through the screens with Screen, or type a number
+and Enter.
 
 The strip beside the picture shows what the radio hears. On top is the band it is tuned to, live,
 with the tone the picture is locked on in green. Below is every multiple of the screen's pixel clock:
@@ -85,7 +86,7 @@ picture. A strong signal alone does not make one. Click a bar to go there.
 | Average | `[`, `]` | longest averaging: longer is cleaner, shorter follows faint changes sooner |
 | Automatic | `a` | back to picking band and gain by itself, after you set one by hand |
 | Measure all | | listen at every multiple once, which takes some seconds |
-| More screens / Find screens | | search for every screen in reach |
+| More screens / Find screens | | go on with the search for other screens / start a new one |
 | Save picture | | a `.png` in the current folder |
 
 Tab hides the strip, `--no-sidebar` leaves it out. With `--freq` there is no search, so only the band

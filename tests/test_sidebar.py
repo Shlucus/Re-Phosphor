@@ -112,7 +112,7 @@ def test_first_screen_comes_at_once_and_the_others_when_asked() -> None:
     run_auto(Finder(room, both), [Window(strip)], LiveConfig(), first=True)
     quick, full = strip.told[:2]
     assert quick.partial and len(quick.screens) == 1
-    assert not full.partial and sorted(full.screens) == sorted(both)
+    assert sorted(full.screens) == sorted(both)
     assert full.screens[full.screen] == quick.screens[0]         # still the same one on show
     assert {t.screens[t.screen] for t in strip.told[2:]} == set(both)
 
