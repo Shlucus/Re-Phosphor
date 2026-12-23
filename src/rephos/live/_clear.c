@@ -286,41 +286,61 @@ static PyObject *surprise(PyObject *self, PyObject *args) {
     return PyFloat_FromDouble(enough);
 }
 
-/* fold(x, out, start, step): mean of the samples that land in each bin of out, sample i in bin
- * floor(start + step * i) mod bins */
+/* fold(x, out, taps, start, step): the signal at the middle of every bin it passes, averaged where it
+ * passes one more than once. Sample i sits at bin start + step * i, mod bins. taps: one row of WIDE
+ * weights for every part of the way from one sample to the next */
+#define WIDE 8
 static PyObject *fold(PyObject *self, PyObject *args) {
-    Py_buffer x, out;
+    Py_buffer x, out, taps;
     double start, step;
-    N n, bins, i;
+    N n, bins, parts, i;
     unsigned char *seen;
-    if (!PyArg_ParseTuple(args, "y*w*dd", &x, &out, &start, &step)) return NULL;
+    if (!PyArg_ParseTuple(args, "y*w*y*dd", &x, &out, &taps, &start, &step)) return NULL;
     n = x.len / 8;
     bins = out.len / 8;
-    seen = bins > 0 && start >= 0 && step > 0 && step < bins
-           && (n * step / bins + 2) * (1 / step + 1) < 255         /* counted in bytes */
+    parts = taps.len / (4 * WIDE);
+    seen = n > 0 && bins > 0 && parts > 0 && start >= 0 && step > 0 && step < bins
+           && n * step / bins + 2 < 255         /* counted in bytes */
            ? calloc(bins, 1) : NULL;
     if (!seen) {
-        PyBuffer_Release(&x); PyBuffer_Release(&out);
+        PyBuffer_Release(&x); PyBuffer_Release(&out); PyBuffer_Release(&taps);
         PyErr_SetString(PyExc_ValueError, "fold: sizes do not fit");
         return NULL;
     }
     Py_BEGIN_ALLOW_THREADS
-    const float *v = x.buf;
+    const float *v = x.buf, *table = taps.buf;
     float *o = out.buf;
-    N base = (N)floor(start / bins) * bins;
+    double first = ceil(start - 0.5 * step - 0.5), at = (first + 0.5 - start) / step, by = 1 / step;
+    N b = (N)fmod(first + bins, (double)bins), k;
     memset(o, 0, 8 * bins);
-    for (i = 0; i < n; i++) {
-        N b = (N)(start + step * i) - base;
-        while (b >= bins) { b -= bins; base += bins; }
-        o[2 * b] += v[2 * i];
-        o[2 * b + 1] += v[2 * i + 1];
+    for (i = 0;; i++) {
+        double here = at + by * i;
+        if (here >= n - 0.5) break;
+        N from = (N)floor(here), part = (N)((here - from) * parts);
+        const float *t = table + WIDE * (part < parts ? part : parts - 1);
+        float re = 0, im = 0;
+        from -= WIDE / 2 - 1;
+        if (from >= 0 && from + WIDE <= n)
+            for (k = 0; k < WIDE; k++) {
+                re += t[k] * v[2 * (from + k)];
+                im += t[k] * v[2 * (from + k) + 1];
+            }
+        else                                    /* past an end: the last sample there */
+            for (k = 0; k < WIDE; k++) {
+                N at_end = from + k < 0 ? 0 : from + k < n ? from + k : n - 1;
+                re += t[k] * v[2 * at_end];
+                im += t[k] * v[2 * at_end + 1];
+            }
+        o[2 * b] += re;
+        o[2 * b + 1] += im;
         seen[b]++;
+        if (++b == bins) b = 0;
     }
     for (i = 0; i < bins; i++)
         if (seen[i] > 1) { o[2 * i] /= seen[i]; o[2 * i + 1] /= seen[i]; }
     Py_END_ALLOW_THREADS
     free(seen);
-    PyBuffer_Release(&x); PyBuffer_Release(&out);
+    PyBuffer_Release(&x); PyBuffer_Release(&out); PyBuffer_Release(&taps);
     Py_RETURN_NONE;
 }
 
@@ -377,7 +397,7 @@ static PyObject *differ(PyObject *self, PyObject *args) {
 static PyMethodDef methods[] = {
     {"lean", lean, METH_VARARGS, "lean(total, x, by)"},
     {"differ", differ, METH_VARARGS, "differ(recent, total, out, a, b, rows, bins, tile)"},
-    {"fold", fold, METH_VARARGS, "fold(x, out, start, step)"},
+    {"fold", fold, METH_VARARGS, "fold(x, out, taps, start, step)"},
     {"clean", clean, METH_VARARGS, "clean(x, var, out, rows, bins, levels)"},
     {"surprise", surprise, METH_VARARGS, "surprise(d, sure, out, rows, bins, tile, patches, steps, wrong)"},
     {NULL, NULL, 0, NULL}};
@@ -385,6 +405,6 @@ static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_clear", NULL, -1, m
 PyMODINIT_FUNC PyInit__clear(void) {
     PyObject *m = PyModule_Create(&module);
     /* raise it together with C_VERSION in still.py when a function here changes how it is called */
-    if (m && PyModule_AddIntConstant(m, "VERSION", 2) < 0) { Py_DECREF(m); return NULL; }
+    if (m && PyModule_AddIntConstant(m, "VERSION", 3) < 0) { Py_DECREF(m); return NULL; }
     return m;
 }

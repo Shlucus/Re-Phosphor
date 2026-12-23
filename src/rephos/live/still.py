@@ -27,9 +27,7 @@ import numpy as np
 from scipy.fft import fft, fft2, ifft, ifft2
 from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, uniform_filter1d
 
-from rephos.raster.fold import fold
-
-C_VERSION = 2
+C_VERSION = 3
 try:
     from rephos.live import _clear as compiled
     if getattr(compiled, "VERSION", 0) != C_VERSION:
@@ -204,6 +202,37 @@ class Rider:
         self.wide = int(np.clip(np.ceil(8 * noise / max(self.level, noise / 10)), 1, 8))
 
 
+def _taps(parts: int = 128, wide: int = 8) -> np.ndarray:
+    """(parts, wide) weights that read a signal between its samples, one row for every part of the
+    way from one to the next."""
+    x = np.arange(wide) - (wide // 2 - 1) - (np.arange(parts)[:, None] + 0.5) / parts
+    taps = np.sinc(x) * np.sinc(2 * x / (wide + 1))
+    return (taps / taps.sum(1, keepdims=True)).astype(np.float32)
+
+
+TAPS = _taps()
+
+
+def fold(x: np.ndarray, out: np.ndarray, start: float, step: float) -> None:
+    """The signal at the middle of every bin it passes, averaged where it passes one more than once.
+    Sample i sits at bin start + step * i. A bin is about as wide as a sample is long, so putting
+    each sample in its nearest bin would move the picture to and fro by up to half a bin while the
+    two drift past each other."""
+    if compiled is not None:
+        compiled.fold(x, out, TAPS, start, step)
+        return
+    parts, wide = TAPS.shape
+    first = int(np.ceil(start - 0.5 * step - 0.5))
+    at = (np.arange(int(len(x) * step) + 2) + first + 0.5 - start) / step
+    at = at[at < len(x) - 0.5]
+    near = np.floor(at).astype(int)
+    read = np.clip(near[:, None] + np.arange(wide) - (wide // 2 - 1), 0, len(x) - 1)
+    y = (x[read] * TAPS[np.minimum(((at - near) * parts).astype(int), parts - 1)]).sum(1)
+    b = (first + np.arange(len(at))) % len(out)
+    count = np.maximum(np.bincount(b, minlength=len(out)), 1)
+    out[:] = (np.bincount(b, y.real, len(out)) + 1j * np.bincount(b, y.imag, len(out))) / count
+
+
 def _box(a: np.ndarray, size: int) -> np.ndarray:
     return (uniform_filter1d(a.real, size, mode="nearest")
             + 1j * uniform_filter1d(a.imag, size, mode="nearest"))
@@ -273,12 +302,9 @@ class StillFolder:
         harmonic / pixels per frame, plus a slide in bins per second and an offset in bins."""
         start = ((self.freq / self.fs * p.at + p.cycles) * self.per_cycle + offset) % self.n
         step = (self.freq / self.fs + p.rate) * self.per_cycle + slide / self.fs
-        if compiled is not None:
-            out = np.empty(self.n, np.complex64)
-            compiled.fold(np.ascontiguousarray(p.y), out, start, step)
-            return out
-        total, count = fold(start, step, self.n, p.y)
-        return total / np.maximum(count, 1)
+        out = np.zeros(self.n, np.complex64)
+        fold(np.ascontiguousarray(p.y, np.complex64), out, start, step)
+        return out
 
     def _sharpness(self, z: np.ndarray, t: np.ndarray, k: np.ndarray, slides: np.ndarray
                    ) -> np.ndarray:
