@@ -125,7 +125,7 @@ def choose(screens: list[Screen], keys: Keys, log, wait_s: float = 15.0) -> int 
     return None
 
 
-PICTURE = 0.25          # detail that says picture: other devices mostly stay under half of it
+PICTURE = 0.12          # detail that says picture: other devices mostly stay under it
 
 
 def with_a_picture(finder: Finder, screens: list[Screen], log) -> int:
