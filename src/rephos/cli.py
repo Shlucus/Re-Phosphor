@@ -234,6 +234,14 @@ def _finder(args, which: str | None = None):
                   low_hz=args.low, high_hz=args.high)
 
 
+def _hz(text: str) -> float:
+    """A frequency from the command line. Nothing leaks below 1 MHz: that was meant in MHz."""
+    hz = float(text)
+    if hz < 1e6:
+        raise argparse.ArgumentTypeError(f"{text} Hz is too low. For {text} MHz type {text}e6")
+    return hz
+
+
 def _at_freq(text: str) -> tuple[float, str]:
     freq, _, path = text.partition("=")
     if not path:
@@ -270,12 +278,12 @@ def cmd_scan(args) -> int:
     return 0
 
 
-def _start(window, args):
+def _start(window, args, problem: str = ""):
     """The pages before the first picture: asks for the radio, unless the command line says which.
     The finder with that radio, or None when the window was closed."""
     from rephos.live.start import remember
 
-    pages, problem = window.welcome(), ""
+    pages = window.welcome()
     given = args.radio or args.recordings
     while True:
         which = None if given else pages.choose(problem)
@@ -303,9 +311,12 @@ def _live_auto(args) -> int:
     from threading import Thread
 
     from rephos.live.io import FfplaySink, Mp4Sink, PngSink, TkSink
+    from rephos.live.radio import RadioStopped
 
     print(LEGAL_NOTICE)
-    finder, sinks = None, []
+    if args.screen is not None and args.screen < 1:
+        raise ValueError("--screen counts from 1")
+    finder, sinks, problem = None, [], ""
     try:
         vw, vh = args.view_width, round(args.view_width * 9 / 16)
         if not args.no_window:
@@ -314,19 +325,29 @@ def _live_auto(args) -> int:
         # the maths libraries take a second or so on a small computer: they load behind the window,
         # while a radio is chosen and started
         Thread(target=import_module, args=("rephos.live.auto",), daemon=True).start()
-        finder = _start(sinks[0], args) if sinks and args.viewer == "tk" else _finder(args)
-        if finder is None:
-            return 0                         # window closed
+        asks = bool(sinks) and args.viewer == "tk"
         if args.png:
             sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
         if args.mp4:
             sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
-        from rephos.live.auto import run_auto
-        from rephos.live.run import LiveConfig
+        while True:
+            finder = _start(sinks[0], args, problem) if asks else _finder(args)
+            if finder is None:
+                return 0                     # window closed
+            from rephos.live.auto import run_auto
+            from rephos.live.run import LiveConfig
 
-        base = LiveConfig(refresh_s=args.every, crop=not args.no_crop)
-        run_auto(finder, sinks, base, max_s=args.max_memory, max_seconds=args.seconds,
-                 pick=args.screen, everything=args.all, first=not args.full_search)
+            base = LiveConfig(refresh_s=args.every, crop=not args.no_crop)
+            try:
+                run_auto(finder, sinks, base, max_s=args.max_memory, max_seconds=args.seconds,
+                         pick=args.screen, everything=args.all, first=not args.full_search)
+                break
+            except RadioStopped as e:
+                if not asks or args.radio or args.recordings:
+                    raise
+                problem = str(e)             # back to the page that asks for a radio
+                finder.radio.close()
+                finder = None
     except KeyboardInterrupt:
         pass
     finally:
@@ -546,8 +567,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="sample rate (S/s); default 2.5e6, HackRF 4e6")
         sp.add_argument("--gain", type=float,
                         help="gain in dB; default: as high as the signal lets it, 40 with --freq")
-        sp.add_argument("--low", type=float, default=100e6, help="search from here (Hz)")
-        sp.add_argument("--high", type=float, default=1000e6, help="search up to here (Hz)")
+        sp.add_argument("--low", type=_hz, default=100e6, help="search from here (Hz)")
+        sp.add_argument("--high", type=_hz, default=1000e6, help="search up to here (Hz)")
         sp.add_argument("--all", action="store_true",
                         help="search the rarer video modes too, even when a common one is found")
         sp.add_argument("--device", type=int, default=0, help="RTL-SDR device index")
@@ -568,7 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--full-search", action="store_true",
                     help="list every screen in reach before showing one (default: show the first one "
                          "that has a picture)")
-    sp.add_argument("--freq", type=float, help="stay on this frequency (Hz), e.g. 320.2e6; needs "
+    sp.add_argument("--freq", type=_hz, help="stay on this frequency (Hz), e.g. 320.2e6; needs "
                                                "--mode. With --file: what it was tuned to")
     sp.add_argument("--file", help="replay a .cu8 recording instead of the radio")
     sp.add_argument("--envelope", action="store_true",

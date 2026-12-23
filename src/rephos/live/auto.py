@@ -12,12 +12,14 @@ import queue
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 import numpy as np
 
 from rephos.live.mode import Timing
+from rephos.live.radio import RadioStopped
 from rephos.live.run import LiveConfig, run_clear, sidebar_of
 from rephos.live.scan import (
     BESIDE,
@@ -48,6 +50,9 @@ def describe(s: Screen) -> str:
             clear = "maybe " + clear
         text += f"  picture {clear}"
     return text
+
+
+TRIES = 3           # to hear the screen on show again, before looking for all screens
 
 
 class Watch:
@@ -133,6 +138,33 @@ def choose(screens: list[Screen], keys: Keys, log, wait_s: float = 15.0) -> int 
         if n and n <= len(screens):
             return n - 1
     return None
+
+
+def same(a: Screen, b: Screen) -> bool:
+    return a.name == b.name and abs(a.ppm - b.ppm) < SAME_PPM
+
+
+def number(screens: list[Screen], before: Sequence[Screen] = ()) -> None:
+    """Tells screens of the same mode apart. Who had a number keeps it, however the list is sorted."""
+    taken: dict[str, set[int]] = {}
+    new = []
+    for s in screens:
+        old = next((o for o in before if same(o, s)), None)
+        if old is None or old.number in taken.setdefault(s.name, set()):
+            new.append(s)
+        else:
+            s.number = old.number
+            taken[s.name].add(s.number)
+    for s in new:
+        used = taken.setdefault(s.name, set())
+        s.number = next(n for n in range(1, len(screens) + 1) if n not in used)
+        used.add(s.number)
+
+
+def names(screens: list[Screen]) -> list[str]:
+    """For the window: with a number where the name alone fits several."""
+    many = Counter(s.name for s in screens)
+    return [f"{s.name} #{s.number}" if many[s.name] > 1 else s.name for s in screens]
 
 
 def nearest(finder: Finder, log) -> tuple[list[Screen], bool]:
@@ -295,6 +327,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         tell_sinks(m)
 
     def progress(m: str) -> None:
+        gone = misses >= TRIES
         sys.stderr.write(f"\r{m:70s}")
         sys.stderr.flush()
         tell_sinks(m)
@@ -304,7 +337,8 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             sidebar.looking(m, radio.freq_hz)
         for s in sinks:
             if hasattr(s, "note"):
-                s.note(f"signal lost: move the antenna closer\n{m}" if lost else m)
+                s.note(f"{shown.screen.name} is gone: switched off, or too far away\n{m}" if gone else
+                       f"signal lost: move the antenna closer\n{m}" if lost else m)
         idle()
 
     def idle() -> None:
@@ -317,7 +351,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         if shown is not None and asked is not None and asked.what != "average":
             raise Interrupted
 
-    lost, shown = False, None
+    lost, shown, misses = False, None, 0
     finder.log, radio.idle = progress, idle
     partial = False                          # stopped at the first screen: there may be more
 
@@ -341,8 +375,12 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         if partial:
             log("\nthere may be more screens: "
                 + ("press More screens" if sidebar else "--full-search lists them all first"))
+        if screens and not screens[0].has_picture:
+            log("no clear picture anywhere: an empty page, copy-protected video, a device that is no "
+                "screen, or too faint from here. Showing the likeliest one")
     else:
         screens = search()
+    number(screens)
     while not screens:
         known = False
         log("no screen found. Move the antenna closer to the screen's cable, or say what it is "
@@ -358,6 +396,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
                 return None                  # window closed
             time.sleep(0.05)
         screens = search()
+        number(screens)
     at = 0 if known else min(pick, len(screens)) - 1 if pick else choose(screens, keys, log)
     if at is None and len(screens) > 1:
         at, known = with_a_picture(finder, screens, log), True
@@ -379,7 +418,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         if sidebar is not None:
             sidebar.tuned(Tuning(
                 radio.freq_hz, shown.at.harmonic, shown.at.gain_db, shown.marks(), finder.low,
-                finder.high, radio.max_gain_db, longest(), [s.name for s in screens], at,
+                finder.high, radio.max_gain_db, longest(), names(screens), at,
                 automatic=shown.by_hand is None, partial=partial))
 
     def act(asked: Request) -> None:
@@ -397,15 +436,46 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         elif asked.what in ("screen", "search"):
             place = int(asked.value)
             if asked.what == "search":       # stays with the screen on show, if it is still there
-                old = shown.screen
+                old, listed = shown.screen, screens
                 screens = search() or screens
-                place = next((i for i, s in enumerate(screens) if s.name == old.name
-                              and abs(s.ppm - old.ppm) < SAME_PPM), 0)
+                number(screens, listed)
+                place = next((i for i, s in enumerate(screens) if same(s, old)), 0)
             at = place
             shown = Shown(finder, screens[at])
         if asked.what in ("harmonic", "gain"):
             shown.by_hand = finder.visit(shown.screen, shown.by_hand)
         watch, before = Watch(), None
+
+    def look_again() -> bool:
+        """The screen on show stays silent: a new search, in case it was switched off or changed to
+        another mode. Back to it as soon as it is heard. Otherwise on to a screen that was not there
+        before and has a picture. Is one of the two there."""
+        nonlocal screens, at, shown, partial
+        old, new = shown.screen, []
+        log(f"{old.name} is gone, looking for all screens")
+        for back in finder.again(old):
+            if back:
+                return shown.survey(True)
+        for s in finder.confirmed():
+            if not any(same(s, o) for o in screens) and finder.survey(s) and s.has_picture:
+                new.append(s)
+        partial = finder.unfinished
+        if not new:
+            return False
+        listed = screens
+        screens = [*(s for s in listed if s is not old), *new, old]
+        number(screens, listed)
+        at = screens.index(max(new, key=lambda s: s.best.detail))
+        shown = Shown(finder, screens[at])
+        shown.heard = dict(shown.screen.sightings)
+        return True
+
+    def follow(tone_hz: float, harmonic: int) -> None:
+        """The clock of the radio drifts while it warms up, and all screens seem to drift with it."""
+        clock = (radio.freq_hz + tone_hz) / harmonic
+        by = (clock / shown.screen.timing.pixel_clock_hz - 1) * 1e6 - shown.screen.ppm
+        for s in {id(s): s for s in (*screens, *finder.screens)}.values():
+            s.ppm += by
 
     def wish() -> Request | None:
         """What the user typed or clicked, but for what needs no new start."""
@@ -427,6 +497,9 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
                 act(asked)
             s = shown.screen
             heard = shown.by_hand is not None or known or shown.survey(moved, few=few)
+            if not heard and misses + 1 >= TRIES:
+                heard = look_again()
+                s = shown.screen
         except Interrupted:
             sys.stderr.write("\n")
             known, todo = False, wish()
@@ -434,12 +507,14 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         sys.stderr.write("\n")
         few, lost = False, not heard
         if lost:
+            misses += 1
             log(f"can't hear {s.name} any more, looking again")
             if end is not None and time.monotonic() > end:
                 return s
             todo = wish()
             continue
         moved = known = False
+        misses = 0
         best = shown.at
         now = (best.harmonic, best.gain_db)
         watch.picked(better=now != before)
@@ -457,9 +532,14 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         why: list[Request | str | bool] = []
         learnt: list[float | None] = [None]
 
-        def stop(folder, why=why, learnt=learnt, watch=watch, by_hand=shown.by_hand is not None) -> bool:
+        def stop(folder, why=why, learnt=learnt, watch=watch, by_hand=shown.by_hand is not None,
+                 harmonic=best.harmonic) -> bool:
             asked = wish()
             folder.max_n = longest() / folder.beat_s
+            # only while it is surely this screen: noise would lead anywhere
+            if folder.locked and (proven(folder.detail, folder.looked_s) if folder.looks else
+                                  watch.usual and watch.faint_since is None):
+                follow(folder.start.rider.tone, harmonic)
             if folder.looks and folder.detail != learnt[0]:
                 learnt[0] = folder.detail
                 shown.learn(folder.detail, folder.looked_s)
@@ -472,8 +552,13 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         left = None if end is None else max(0.0, end - time.monotonic())
         run_clear(config_for(s, base, radio.rate_sps), radio, sinks, radio.freq_hz, max_s=longest(),
                   max_seconds=left, log=log, stop=stop, start=start)
+        if not why and radio.stopped and alive() and (left is None or time.monotonic() < end):
+            if time.monotonic() - watch.began < 10:
+                raise RadioStopped
+            known = True                     # once it may have been a hiccup
+            continue
         if not why:
-            return s                         # window closed, time is up, or the radio stopped
+            return s                         # window closed or time is up
         if isinstance(why[0], Request):
             todo = why[0]
         else:

@@ -215,7 +215,8 @@ class Start:
         self.box.see("end")
 
     def nothing(self) -> None:
-        self.title.configure(text="No screen found. Move the antenna closer to the screen's cable.")
+        self.title.configure(text="No screen found, or it is too faint from here.\n"
+                             "Move the antenna closer to the screen's cable.")
         self.retry.pack(side="bottom", before=self.box, anchor="w", pady=(12, 0))
         self.root.update_idletasks()             # the text box is lower now
         self.box.see("end")

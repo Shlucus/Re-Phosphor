@@ -30,6 +30,13 @@ import numpy as np
 BLOCK_S = 0.05
 
 
+class RadioStopped(ConnectionError):
+    """Unplugged, or its program ended. Not the same as hearing nothing."""
+
+    def __init__(self) -> None:
+        super().__init__("the radio stopped. Is it still plugged in?")
+
+
 class Radio:
     """What the finder and the live view need. Subclasses fill in tune() and _start()."""
 
@@ -46,6 +53,7 @@ class Radio:
         self.gain_db = 0.0
         self.last_gap_bytes = 0
         self.dropped_s = 0.0
+        self.stopped = False            # no more samples will come
         self._queue: queue.Queue = queue.Queue(maxsize=max(2, round(backlog_s / BLOCK_S)))
         self._run = 0                   # goes up at every change: older blocks are thrown away
 
@@ -87,7 +95,7 @@ class Radio:
     def chunks(self, nbytes: int) -> Iterator[bytes]:
         """Unbroken pieces of exactly `nbytes`; last_gap_bytes were lost before each."""
         have, gap = bytearray(), 0
-        run = self._run
+        run, self.stopped = self._run, False
         while True:
             r, lost, b = self._queue.get()
             if r != self._run:
@@ -97,6 +105,7 @@ class Radio:
                 self.dropped_s += lost / 2 / self.rate_sps
                 run, have = r, bytearray()
             if b is None:
+                self.stopped = True
                 return
             have += b
             while len(have) >= nbytes:
@@ -106,8 +115,17 @@ class Radio:
                 yield out
 
     def read(self, seconds: float) -> bytes:
-        """One unbroken stretch, b"" when the radio has stopped."""
+        """One unbroken stretch. RadioStopped when none comes, also after starting afresh."""
         n = 2 * int(round(self.rate_sps * seconds))
+        b = self._read_once(n, seconds)
+        if not b:
+            self.tune(self.freq_hz, self.gain_db)
+            b = self._read_once(n, seconds)
+        if not b:
+            raise RadioStopped
+        return b
+
+    def _read_once(self, n: int, seconds: float) -> bytes:
         if self.idle is None or not self.realtime:
             return next(self.chunks(n), b"")
         self.idle()
@@ -174,7 +192,10 @@ class RtlTcpRadio(Radio):
         self._reader: threading.Thread | None = None
 
     def _command(self, code: int, value: int) -> None:
-        self.sock.sendall(struct.pack(">BI", code, value & 0xFFFFFFFF))
+        try:
+            self.sock.sendall(struct.pack(">BI", code, value & 0xFFFFFFFF))
+        except OSError as e:
+            raise RadioStopped from e
 
     def tune(self, freq_hz: float, gain_db: float) -> None:
         self._run += 1
@@ -320,7 +341,7 @@ class Recordings(Radio):
         self.gain_db = float(gain_db)
 
     def chunks(self, nbytes: int) -> Iterator[bytes]:
-        self.last_gap_bytes = 0
+        self.last_gap_bytes, self.stopped = 0, False
         while True:
             f = self.freq_hz
             if f not in self.files:
@@ -331,6 +352,7 @@ class Recordings(Radio):
                 b = h.read(nbytes)
             if len(b) < nbytes:
                 if self._at.pop(f, 0) == 0:
+                    self.stopped = True
                     return                       # shorter than one piece
                 continue                         # from the start again
             self._at[f] = self._at.get(f, 0) + nbytes

@@ -24,6 +24,7 @@ from rephos.live.folder import (
     search_line_rate,
     to_gray8,
 )
+from rephos.live.scan import proven
 from rephos.live.sidebar import BINS, PIECES, Status
 from rephos.live.still import BlankingFinder, CarrierFinder, Notch
 
@@ -310,7 +311,9 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             g = to_gray8(np.abs(img))
             if sidebar is not None:
                 sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost,
-                                      cfg.rate_sps, tone, newest))
+                                      cfg.rate_sps, tone, newest,
+                                      proven(folder.detail, folder.looked_s) > 0 if folder.looks
+                                      else None))
                 if crop_locked and signal_t >= due_detail:
                     due_detail = signal_t + DETAIL_S
                     folder.look(lambda r, at=crop.origin: active_view(
