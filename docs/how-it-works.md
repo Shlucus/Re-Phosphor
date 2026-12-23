@@ -62,6 +62,20 @@ Long averages are clean but smear anything that moves. So every spot of the pict
 
 All of this is a running update, so it keeps up on a Raspberry Pi CM4.
 
+## The pictures in the README
+
+They come from real recordings of one monitor at 800x600, made with an RTL-SDR about 2 ft from the cable
+(520.2 MHz) and about 12 ft from it (280.2 MHz). The recordings were replayed through the live averaging.
+Two things differ from what version 0.1.0 shows live:
+
+- The replay used the development version, which reads the signal between two samples. That stops the
+  picture from wobbling sideways, and it can average a faint picture for longer than 30 seconds.
+- The demo and the 12 ft picture are drawn smoothly between samples. The averaged wave has a limited
+  bandwidth, so its values between two samples can be calculated instead of guessed. The live window
+  still draws each sample as a block, 16 pixels wide at 800x600, as its screenshots show.
+
+Gray levels are stretched to the full range in all of them. Nothing else was retouched.
+
 ## Color (experimental)
 
 The three color channels reach the radio mixed into one signal. At a single frequency most colors look

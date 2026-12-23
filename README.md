@@ -8,13 +8,15 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/demo-1m.gif" width="860" alt="Left: a test page reading HELLO LUCAS 800x600. Right: the same words appearing out of noise as the radio signal is averaged.">
+  <img src="docs/images/demo.gif" width="864" alt="Three pictures side by side. Left: a test page reading HELLO LUCAS 800x600. Middle: the same words received from 2 ft away, sharp within two seconds. Right: received from 12 ft away, coming out of the noise over half a minute.">
 </p>
 
 Every HDMI cable leaks a faint radio copy of the picture it carries. Re-Phosphor finds that signal,
-works out which kind of screen it comes from, and rebuilds the picture while you watch. The
-recording above was made with an RTL-SDR 1 m from the cable, on a Raspberry Pi CM4. It shows the 42
-seconds after the first picture, at four times the speed.
+works out which kind of screen it comes from, and rebuilds the picture while you watch.
+
+Above are two real recordings of the same test page, made with an RTL-SDR and replayed at four times
+the speed. The time counts from the start of averaging, once the signal is found. The gray levels are
+stretched, because the page itself is dark. [How these pictures were made](docs/how-it-works.md#the-pictures-in-the-readme)
 
 It is for security researchers, radio amateurs and anyone who wants to know how much their own setup
 leaks. The effect has been known since Wim van Eck's paper of 1985, and the wider field is called
@@ -61,10 +63,9 @@ cable, a test page with large letters.
 | 1 m | 800x600, 1280x720, 1920x1080 | Large text readable |
 | About 3.7 m (12 ft) | 800x600 | Large text readable after about 30 s of averaging, first picture after about 90 s |
 
-<img src="docs/images/live-12ft.png" width="420" alt="The words HELLO LUCAS 800x600, blurred but readable, with a few gray patches">
+<img src="docs/images/live-12ft.png" width="600" alt="The words HELLO LUCAS 800x600, slightly rough at the edges and easy to read">
 
-*About 12 ft away, 30 s of averaging, 280.2 MHz. The gray patches are places where noise was taken for
-a change on the screen.*
+*About 12 ft away after 60 s of averaging, at 280.2 MHz. Replayed from a recording.*
 
 Small text is out of reach with this radio. An RTL-SDR hears about 2.5 MHz of a signal that is
 hundreds of MHz wide, so one sample covers 16 pixels at 800x600 and about 60 at 1080p. A radio with
@@ -99,7 +100,9 @@ nothing to tune by hand.
 
 ## The live window
 
-<img src="docs/images/live-window.png" width="760" alt="The live window: the picture on the left, a radio graph and controls on the right">
+<img src="docs/images/live-window.png" width="774" alt="The live window: the picture on the left, a radio graph and controls on the right">
+
+*A recording from about 2 ft away, replayed. Only two frequencies were recorded, so only two have a bar.*
 
 The strip on the right shows what the radio hears. Each bar is one frequency where this screen leaks:
 the filled part is how clear the picture is there, the outline is how strong the signal is. Click a

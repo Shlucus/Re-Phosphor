@@ -72,7 +72,7 @@ goes for Apply on the **Manual** tab.
 
 Tab hides the strip, and `--no-sidebar` leaves it out.
 
-![The live window with the heat view on](images/live-window-heat.png)
+<img src="images/live-window-heat.png" width="774" alt="The live window with the heat view on">
 
 ## Radios
 
