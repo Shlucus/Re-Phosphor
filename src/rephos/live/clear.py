@@ -405,7 +405,8 @@ class ClearFolder:
             z = 1 + (z - max(1.0, float(b) / mid)) / max(1.0, float(b - a) / (mid - low))
             z = np.maximum(z, 1)
             z = 6 / (top - 1 - np.log(top)) * (z - 1 - np.log(z)) * on
-            found += [np.count_nonzero(z > t) for t in STEPS]
+            # patches overlap: one that is found is found at all the tiles it covers
+            found += [np.count_nonzero(z > t) / np.prod(size) for t in STEPS]
             # all of the patch is in doubt
             for axis, n in enumerate(size):
                 if n > 1:

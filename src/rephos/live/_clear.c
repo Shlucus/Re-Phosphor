@@ -191,7 +191,7 @@ static PyObject *surprise(PyObject *self, PyObject *args) {
     PyObject *patches, *steps;
     N h, w, tile, i, r, c, k, t, count, n, few, ons = 0, levels;
     double pt[8][6], st[32], wrong, enough = 99;
-    N found[32] = {0};
+    double found[32] = {0};
     float *stat[2], *lv, *lb, *z, *y, *line, *on, *part;
     float *sum;
     if (!PyArg_ParseTuple(args, "y*y*w*nnnO!O!d", &d, &sure, &out, &h, &w, &tile, &PyTuple_Type,
@@ -268,8 +268,11 @@ static PyObject *surprise(PyObject *self, PyObject *args) {
             float v = 1 + (z[c] - zero) * by;
             z[c] = on[c] > 0 && v > least ? scale * (v - 1 - logf(v)) : 0;
         }
-        for (k = 0; k < levels; k++)
-            for (c = 0; c < n; c++) found[k] += z[c] > (float)st[k];
+        for (k = 0; k < levels; k++) {
+            N over = 0;
+            for (c = 0; c < n; c++) over += z[c] > (float)st[k];
+            found[k] += (double)over / (rows * bins);       /* patches overlap: one is found that often */
+        }
         if (rows > 1) { most_rows(z, y, t, w, rows); memcpy(z, y, 4 * n); }
         if (bins > 1) most_bins(z, t, w, bins, line);
         for (c = 0; c < n; c++) o[c] = o[c] > z[c] ? o[c] : z[c];
