@@ -1,0 +1,31 @@
+name: Bug report
+description: Something crashes, hangs or does the wrong thing.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      placeholder: |
+        1. rephos live --radio rtl
+        2. press More screens
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or error message
+      render: text
+  - type: input
+    id: system
+    attributes:
+      label: Version, system and radio
+      description: "`rephos --version`, operating system, Python version, radio"
+    validations:
+      required: true

@@ -5,9 +5,21 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rephos"
 version = "0.1.0"
-description = "Re-Phosphor: TEMPEST / van Eck HDMI screen reconstruction (SDR capture -> raster -> stack -> restore)."
+description = "Finds screens by the radio signal their HDMI cable leaks and shows the picture live, with a cheap SDR."
 readme = "README.md"
 requires-python = ">=3.10"
+authors = [{ name = "Shlucus" }]
+keywords = ["tempest", "van-eck-phreaking", "sdr", "rtl-sdr", "hackrf", "hdmi", "side-channel", "security"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: X11 Applications",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: C",
+  "Topic :: Communications :: Ham Radio",
+  "Topic :: Security",
+]
 license = { text = "Proprietary - see README (authorized use only)" }
 dependencies = [
   "numpy>=1.24",
@@ -20,11 +32,17 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=7.4", "ruff>=0.4"]
-# Phase B+ (restore / eval). Install torch from the CUDA index that matches your GPU, not from here.
+# Restoring and training. Install torch from the CUDA index that matches your GPU, not from here.
 restore = ["torch>=2.1"]
 # OCR scoring (CER) for eval-hint; also needs the tesseract binary (apt install tesseract-ocr)
 ocr = ["pytesseract>=0.3.10"]
 # SoapySDR has no reliable PyPI wheel: install python3-soapysdr (apt) or PothosSDR (Windows) / conda-forge.
+
+[project.urls]
+Homepage = "https://github.com/Shlucus/Re-Phosphor"
+Documentation = "https://github.com/Shlucus/Re-Phosphor/tree/main/docs"
+Issues = "https://github.com/Shlucus/Re-Phosphor/issues"
+Changelog = "https://github.com/Shlucus/Re-Phosphor/blob/main/CHANGELOG.md"
 
 [project.scripts]
 rephos = "rephos.cli:main"
