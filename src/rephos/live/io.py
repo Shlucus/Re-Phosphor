@@ -166,8 +166,11 @@ class TkSink:
         im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
         im = im.resize(self.size, Image.BOX)   # BOX: shrinking 1080 lines keeps them all
         self._picture = im
-        self._photo = ImageTk.PhotoImage(im)
-        self.label.configure(image=self._photo)
+        if self._photo is not None and (self._photo.width(), self._photo.height()) == im.size:
+            self._photo.paste(im)            # a new one each time makes Tk lay the window out again
+        else:
+            self._photo = ImageTk.PhotoImage(im)
+            self.label.configure(image=self._photo)
         return self.poll()
 
     def save(self) -> str:
