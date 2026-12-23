@@ -433,9 +433,12 @@ class Finder:
 
     def _best(self, screen: Screen, top: int, seconds: float) -> float:
         """Measures the `top` strongest sightings; the detail of the best one."""
-        for s in sorted(screen.sightings.values(), key=_promise)[:top]:
-            if s.detail is None:
-                self._measure(s, seconds, screen)
+        # the sums for one frequency run while the radio already listens at the next
+        with ThreadPoolExecutor(1) as beside:
+            jobs = [beside.submit(self._judge, self._take(s, seconds), s, screen)
+                    for s in sorted(screen.sightings.values(), key=_promise)[:top] if s.detail is None]
+            for job in jobs:
+                job.result()
         # a burst from something else can look like a picture once: the winner has to win twice
         checked: set[int] = set()
         while screen.best.detail is not None and screen.best.harmonic not in checked:
@@ -484,8 +487,13 @@ class Finder:
             s.tone_hz = t.hz
 
     def _measure(self, s: Sighting, seconds: float, screen: Screen) -> None:
+        self._judge(self._take(s, seconds), s, screen)
+
+    def _take(self, s: Sighting, seconds: float) -> np.ndarray:
         self.radio.tune(s.freq_hz, s.gain_db)
-        x = cu8_to_complex(self.radio.read(seconds))
+        return cu8_to_complex(self.radio.read(seconds))
+
+    def _judge(self, x: np.ndarray, s: Sighting, screen: Screen) -> None:
         self._follow(x, s, screen)
         s.detail, name = measure(x, self.radio.rate_sps, s, screen,
                                  {n: self.timings[n] for n in (screen.name, *screen.others)})

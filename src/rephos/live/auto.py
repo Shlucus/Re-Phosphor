@@ -115,11 +115,14 @@ def choose(screens: list[Screen], keys: Keys, log, wait_s: float = 15.0) -> int 
     return None
 
 
+PICTURE = 0.25          # detail that says picture: other devices mostly stay under half of it
+
+
 def with_a_picture(finder: Finder, screens: list[Screen], log) -> int:
     """The first screen with a clear picture, or else the clearest. The strongest signal
     can be an empty page, a protected video or a device that is no screen at all."""
     for i, s in enumerate(screens):
-        if finder.survey(s) and (s.best.detail or 0.0) >= 1:
+        if finder.survey(s) and (s.best.detail or 0.0) >= PICTURE:
             return i
         if i + 1 < len(screens):
             log(f"\nno clear picture on {s.name}, trying {screens[i + 1].name}")
