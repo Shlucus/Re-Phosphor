@@ -239,6 +239,21 @@ def test_a_screen_that_comes_back_is_shown_again_and_not_another_one(monkeypatch
     assert [m.split()[1] for m in said if m.startswith("showing")] == [NAME, NAME]
 
 
+def test_the_neighbour_does_not_take_over_when_the_antenna_moves(monkeypatch) -> None:
+    """The screen is still there, but only at multiples that were not heard before."""
+    def move(room: Room) -> None:
+        room.screens[0][2].clear()
+        room.screens[0][2].update({13: (0.3, 1.0)})
+        room.screens[1][2].update({h: (0.5, 1.0) for h in (2, 3, 4, 6, 7)})
+
+    room = Changing([(NAME, -11.0, {h: (0.3, 1.0) for h in (3, 4, 6, 7, 8, 9)}),
+                     ("1280x720@60", 5.0, {})], at=[(12.0, move)])
+    room.high_hz = 560e6
+    _, said = live(room, monkeypatch, 60.0)
+    shown = [m for m in said if m.startswith("showing")]
+    assert len(shown) == 2 and NAME in shown[1] and "520.2 MHz" in shown[1]
+
+
 def test_a_radio_that_warms_up_does_not_lose_the_screen(monkeypatch) -> None:
     room = Changing([(NAME, -11.0, {3: (0.2, 1.0), 4: (0.12, 1.0)})], drift=0.15,
                     at=[(25.0, lambda r: r.screens[0][2].update({3: (0.004, 1.0), 4: (0.2, 1.0)}))])
