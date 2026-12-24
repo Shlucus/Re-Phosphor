@@ -837,5 +837,6 @@ def deinterfere(fold_img: np.ndarray, peak: float = 8.0) -> np.ndarray:
 def to_gray8(img: np.ndarray, lo_pct: float = 1.0, hi_pct: float = 99.0) -> np.ndarray:
     flat = img.ravel()
     lo, hi = np.percentile(flat[:: max(1, flat.size // 20000)], [lo_pct, hi_pct])
-    g = (img - lo) / max(hi - lo, 1e-9)
-    return (np.clip(g, 0, 1) * 255).astype(np.uint8)
+    g = img - np.float32(lo)           # a double here would turn the whole picture into doubles
+    g *= np.float32(255 / max(hi - lo, 1e-9))
+    return np.clip(g, 0, 255, out=g).astype(np.uint8)

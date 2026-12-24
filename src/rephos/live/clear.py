@@ -15,6 +15,7 @@ Everything is a running update on one raster, so it costs far less than solving 
 
 from __future__ import annotations
 
+import cmath
 import math
 from collections import deque
 from collections.abc import Callable
@@ -73,7 +74,7 @@ class ClearFolder:
         are; then the share of its detail that is not noise, seen over areas as high as wide."""
         if not self.locked:
             return self.start.agreement() if self.start.half else 0.0
-        detail = float(np.var(self.shown))
+        detail = self.contrast
         return detail / (detail + float(np.mean(1 / self.known)) / 12)
 
     def look(self, view: Callable[[np.ndarray], np.ndarray]) -> None:
@@ -106,6 +107,8 @@ class ClearFolder:
         self.rider.steps = round(self.rider.frame)      # from here on frame by frame
         self.layer: tuple[np.ndarray, np.ndarray] | None = None
         self.lost = 0
+        self.seen: tuple = (-99, None, None)        # the picture's spectrum, and when it was taken
+        self.contrast = 0.0
         self.speed = np.zeros(2)       # of what moves on the screen, rows and bins per frame
         self.slide, self.offset = s.slide, 0.0
         self.sum = np.zeros((self.vt, self.nc), np.complex64)
@@ -147,8 +150,7 @@ class ClearFolder:
                 self.offset += self.slide * (p.at - self.at) / self.fs
                 self.at = p.at
                 y = self.start.raster(p, self.slide, self.offset)
-                y *= np.complex64(np.exp(-1j * self.turned))
-                self._piece(y.reshape(self.vt, self.nc).astype(np.complex64, copy=False))
+                self._piece(y.reshape(self.vt, self.nc), turn=self.turned)
                 continue
             s = self.start
             s.take(p)
@@ -160,33 +162,41 @@ class ClearFolder:
 
     # ---- picture
 
-    def _piece(self, y: np.ndarray, beat: int = 0) -> None:
+    def _piece(self, y: np.ndarray, beat: int = 0, turn: float = 0.0) -> None:
+        """turn: how far to turn all of it back, in radians."""
         lock = not beat
         beat = beat or self.BEAT
         if self.beats:
             # the tone's phase is also the mean colour of the screen: hold on to the picture
             # itself, where that is not changing. A weak one needs a few pieces for that
-            self.match = self.match * self.hold + complex(np.vdot(self.ref, y))
-            turn = float(np.angle(self.match))
-            y *= np.complex64(np.exp(-1j * turn))
+            self.match = self.match * self.hold + complex(np.vdot(self.ref, y)) * cmath.exp(-1j * turn)
+            off = cmath.phase(self.match)
+            turn += off
             if lock:
-                self.turned += 0.3 * turn
-                self.match *= np.exp(-0.3j * turn)
+                self.turned += 0.3 * off
+                self.match *= cmath.exp(-0.3j * off)
+        if turn:
+            y *= np.complex64(cmath.exp(-1j * turn))
         self.held.append(y)
         if len(self.held) == beat:
-            first, last = sum(self.held[:beat // 2]), sum(self.held[beat // 2:])
+            first, last = _total(self.held[:beat // 2]), _total(self.held[beat // 2:])
             d = first - last
             self._listen(d)
             self._beat((first + last) / beat,
-                       float(np.median(power(d[::2])) / np.log(2)) / beat ** 2, lock)
+                       float(np.median(power(d[::4])) / np.log(2)) / beat ** 2, lock)
             self.held = []
+
+    def _settled(self) -> bool:
+        """Nothing has moved or changed for a few seconds."""
+        return self.all_calm and self.layer is None and self.beats > 2 * self.LOOKS
 
     def _listen(self, d: np.ndarray) -> None:
         """How loud the noise is in each few rows, against the rest: usually, as what a display's own
         power supply sends out goes with the brightness of the lines on it, and in this beat, as
         interference also comes in bursts. Either would look like a change. d: noise and what just
         moved. What moves is seldom three quarters of a line wide, and is let through if it is."""
-        quiet = np.percentile(self._energies(d)[0], 25, axis=1)[:, None]
+        k = self.nc // 4
+        quiet = np.partition(self._tile(power(d)), k, axis=1)[:, k:k + 1]
         quiet = box(quiet, (3, 1))
         quiet /= np.median(quiet) + 1e-30
         self.loud += (quiet - self.loud) / min(self.beats + 1, 40)
@@ -218,10 +228,14 @@ class ClearFolder:
         self.ring.append((b, w))
         self.beats += 1
         self.mean = self.sum / self.known
+        # one more beat adds next to nothing to a still picture
+        if self._settled() and self.beats % 2:
+            return
         self.shown = clean(self.mean, self.loud[self.tile_of] / self.known)
+        self.contrast = float(np.var(self.shown))
         self.ref = self.shown if self.all_calm else self.shown * self.calm
         # one beat brings a strong picture back, a faint one loses half a minute of averaging
-        self.wrong = float(np.clip(0.1 * np.var(self.shown) / self.usual, *WRONG))
+        self.wrong = float(np.clip(0.1 * self.contrast / self.usual, *WRONG))
         # pieces to look at for a phase good to about 0.1 radian
         sure = float(np.vdot(self.ref, self.ref).real) / (noise * len(self.held))
         self.hold = max(0.0, 1 - sure / 50)
@@ -268,11 +282,8 @@ class ClearFolder:
     def _slide(self, b: np.ndarray) -> None:
         """How far this beat sits beside the picture: the part of the difference that looks like
         the picture's own slope."""
-        wide = np.concatenate([self.shown[:, -1:], self.shown, self.shown[:, :1]], 1)
-        g = wide[:, 2:] - wide[:, :-2]
-        g *= 0.5 * self.calm
-        total = float(np.vdot(g, g).real)
-        off = -float(np.vdot(g, b - self.shown).real) / max(total, 1e-30)
+        total, fits = slope(self.shown, self.calm, b)
+        off = -fits / max(total, 1e-30)
         # as much trust as the slope stands out from the noise
         self.late = float(np.clip(off, -0.5, 0.5)) * total / (total + 200 * self.noise)
         self.offset -= 0.3 * self.late
@@ -286,8 +297,10 @@ class ClearFolder:
         n = len(self.held)
         shown = self.shown if self.layer is None else clean(self.layer[0] / self.layer[1],
                                                             1 / self.layer[1])
-        look = np.conj(fft2((shown - shown.mean())[:self.fast]))
-        spectrum = power(look)
+        if not self._settled() or self.beats >= self.seen[0] + 8:
+            look = np.conj(fft2((shown - shown.mean())[:self.fast]))
+            self.seen = self.beats, look, power(look)
+        _, look, spectrum = self.seen
         energy = float(spectrum.sum()) / look.size ** 2
         # divided by the picture's own spectrum, as far as that is above the noise, the match is
         # a sharp point even for wide strokes and does not lean on what stands still
@@ -528,6 +541,23 @@ def add(total: np.ndarray, x: np.ndarray, by: float) -> None:
         total += by * x
 
 
+def _total(xs: list[np.ndarray]) -> np.ndarray:
+    out = xs[0].copy()
+    for x in xs[1:]:
+        out += x
+    return out
+
+
+def slope(shown: np.ndarray, calm: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """Energy of the picture's slope along the lines, and how much b - shown looks like it."""
+    if compiled is not None:
+        x, b = (np.ascontiguousarray(v, np.complex64) for v in (shown, b))
+        return compiled.slope(x, np.ascontiguousarray(calm, np.float32), b, *x.shape)
+    g = np.roll(shown, -1, 1) - np.roll(shown, 1, 1)
+    g *= 0.5 * calm
+    return float(np.vdot(g, g).real), float(np.vdot(g, b - shown).real)
+
+
 def box(x: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     for axis, n in enumerate(size):
         if n > 1:
@@ -549,8 +579,11 @@ def clean(x: np.ndarray, var: np.ndarray) -> np.ndarray:
     for rows, bins, share, strict in LEVELS:
         low = smooth(x, rows, bins)
         d = x - low
-        p = box(power(d), (4 * rows + 1, 3))
-        out += d * np.maximum(0, 1 - strict * share * var / (p + 1e-30))
+        # coarse detail is as strong a few rows on: one look for all of those
+        step = max(1, rows // 4)
+        p = box(power(d[::step]), (4 * rows // step + 1, 3))
+        keep = np.maximum(0, 1 - strict * share * var[::step] / (p + 1e-30))
+        out += d * np.repeat(keep, step, 0)[:len(d)]
         x = low
     return out + x
 

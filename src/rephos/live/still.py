@@ -27,7 +27,7 @@ import numpy as np
 from scipy.fft import fft, ifft
 from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, uniform_filter1d
 
-C_VERSION = 5
+C_VERSION = 6
 try:
     from rephos.live import _clear as compiled
     if getattr(compiled, "VERSION", 0) != C_VERSION:
@@ -181,7 +181,7 @@ class Rider:
         fine = np.exp(-2j * np.pi * turn * np.arange(m)).astype(np.complex64)
         steps = np.exp(-2j * np.pi * ((self.cycles + turn * m * np.arange(n)) % 1))
         body = x[:n * m].reshape(n, m)
-        tone = (body @ fine) / m * steps
+        tone = tone_levels(body, fine[:, None])[:, 0] * steps
         seen = np.concatenate([self.past, tone])
         smooth = _box(seen, size)[len(self.past):]
         used = count * self.steps
@@ -268,6 +268,31 @@ def fold(x: np.ndarray, out: np.ndarray, start: float, step: float) -> None:
     b = (first + np.arange(len(at))) % len(out)
     count = np.maximum(np.bincount(b, minlength=len(out)), 1)
     out[:] = (np.bincount(b, y.real, len(out)) + 1j * np.bincount(b, y.imag, len(out))) / count
+
+
+def tone_levels(body: np.ndarray, fine: np.ndarray) -> np.ndarray:
+    """Mean over each row of body times each tone, a column of fine."""
+    m, count = fine.shape
+    if compiled is None or m % 2:
+        return (body @ fine) / m
+    out = np.empty((len(body), count), np.complex64)
+    compiled.tones(np.ascontiguousarray(body, np.complex64), *_parts(fine), out, m)
+    return out
+
+
+def take_out(body: np.ndarray, fine: np.ndarray, level: np.ndarray) -> None:
+    """Subtracts from each row the tones, columns of fine, at its levels. In place."""
+    level = level.astype(np.complex64)
+    if compiled is None or fine.shape[0] % 2:
+        body -= level @ np.conj(fine).T
+    else:
+        compiled.less(body, *_parts(fine), level, fine.shape[0])
+
+
+def _parts(fine: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The tones row by row, real and imaginary parts, each value twice."""
+    return (np.repeat(fine.T.real, 2, axis=1).astype(np.float32),
+            np.repeat(fine.T.imag, 2, axis=1).astype(np.float32))
 
 
 def turned(x: np.ndarray, fine: np.ndarray, coarse: np.ndarray) -> np.ndarray:
@@ -541,15 +566,10 @@ class Notch:
         if keep:
             x = x.copy()
         body = x[:n * m].reshape(n, m)
-        level = (body @ fine) / m * coarse
+        level = tone_levels(body, fine) * coarse
         level = (uniform_filter1d(level.real, size, axis=0, mode="reflect")
                  + 1j * uniform_filter1d(level.imag, size, axis=0, mode="reflect"))
-        back = (level * np.conj(coarse)).astype(np.complex64)
-        if compiled is None or len(f) > 2:         # many at once are what BLAS is made for
-            body -= back @ np.conj(fine).T
-        else:
-            for i in range(len(f)):
-                compiled.less(body, fine[:, i].copy(), back[:, i].copy())
+        take_out(body, fine, level * np.conj(coarse))
         if n > 2 * size:           # follow them when they wander
             turn = np.angle((np.conj(level[:-size]) * level[size:]).sum(0))
             self.tones = list(f + 0.5 * turn * self.fs / (2 * np.pi * size * m))
