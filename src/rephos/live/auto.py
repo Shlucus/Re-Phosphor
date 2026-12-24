@@ -410,6 +410,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
     before: tuple[int, float] | None = None
     moved = few = False
     todo: Request | None = None
+    gone: list[Screen] = []                  # in the list, but silent when last listened for
 
     def longest() -> float:
         return max_s or average_for(shown.at.detail)
@@ -448,22 +449,25 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
 
     def look_again() -> bool:
         """The screen on show stays silent: a new search, in case it was switched off or changed to
-        another mode. Back to it as soon as it is heard. Otherwise on to a screen that was not there
-        before and has a picture. Is one of the two there."""
+        another mode. Back to it as soon as it is heard. Otherwise on to one with a picture that was
+        not there before, or was gone too: a monitor may change its mode back. Is one of them there."""
         nonlocal screens, at, shown, partial
         old, new = shown.screen, []
         log(f"{old.name} is gone, looking for all screens")
         for back in finder.again(old):
             if back:
                 return shown.survey(True)
+        gone[:] = [o for o in gone if any(o is s for s in screens) and o is not old]
+        stayed = [o for o in screens if not any(o is g for g in gone)]
         for s in finder.confirmed():
-            if not any(same(s, o) for o in screens) and finder.survey(s) and s.has_picture:
+            if not any(same(s, o) for o in stayed) and finder.survey(s) and s.has_picture:
                 new.append(s)
         partial = finder.unfinished
         if not new:
             return False
         listed = screens
-        screens = [*(s for s in listed if s is not old), *new, old]
+        screens = [*(o for o in listed if o is not old and not any(same(s, o) for s in new)), *new, old]
+        gone.append(old)
         number(screens, listed)
         at = screens.index(max(new, key=lambda s: s.best.detail))
         shown = Shown(finder, screens[at])

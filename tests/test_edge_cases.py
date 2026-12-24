@@ -216,6 +216,19 @@ def test_a_screen_that_changes_its_mode_is_followed(monkeypatch) -> None:
     assert NAME in said[0] and "1280x720@60" in said[-1]
 
 
+def test_a_mode_that_is_changed_back_is_followed_too(monkeypatch) -> None:
+    def to(mode: int):
+        def change(room: Room) -> None:
+            room.screens[1 - mode][2].clear()
+            room.screens[mode][2].update(leak())
+        return change
+
+    room = Changing([(NAME, -11.0, leak()), ("1280x720@60", -11.0, {})],
+                    at=[(12.0, to(1)), (60.0, to(0)), (108.0, to(1))])
+    _, said = live(room, monkeypatch, 156.0)
+    assert [m.split()[1] for m in said if m.startswith("showing")] == [NAME, "1280x720@60"] * 2
+
+
 def test_a_screen_that_comes_back_is_shown_again_and_not_another_one(monkeypatch) -> None:
     """The neighbour's screen was in the list all along."""
     room = Changing([(NAME, -11.0, leak()), ("1280x720@60", 5.0, {})],
