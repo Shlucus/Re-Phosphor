@@ -12,11 +12,16 @@ from collections.abc import Callable
 from pathlib import Path
 
 from rephos import LEGAL_NOTICE
+from rephos.live import dither
 from rephos.live.radio import Found, find_radios
 from rephos.live.sidebar import BACK, CLEAR, FAINT, FIELD, LINE, LOCKED, OFF, TEXT
 
 LINES = 500                     # kept in the text box
 AGAIN_S = 2.0                   # between two looks for a radio while there is none
+FRAME_MS = 80                   # of the dots
+SYNC_S = 0.7                    # the name takes that long to fall into place
+STIR_S = 0.6                    # the dots move that long for every line the search writes
+GLOW_S = 1.2                    # and shine that long when it found something
 
 
 def _memory() -> Path:
@@ -48,16 +53,16 @@ class Start:
 
         self.tk, self.root, self.poll, self.again, self.find = tk, root, poll, again, find
         self.small = font.nametofont("TkDefaultFont").copy()
-        self.big = self.small.copy()
-        self.big.configure(size=20, weight="bold")
         self.mono = font.nametofont("TkFixedFont").copy()
         self.mono.configure(size=9)
         self.frame = tk.Frame(root, bg=BACK, padx=24, pady=20)
         self.frame.place(relwidth=1, relheight=1)
-        tk.Label(self.frame, text="Re-Phosphor", font=self.big, fg=LOCKED, bg=BACK).pack(anchor="w")
+        self.art = _Art(tk, self.frame)
+        self.art.name.pack(anchor="w", pady=(4, 6))
         self.title = self._label(self.frame, TEXT)
         self.title.pack(anchor="w", pady=(2, 14))
         self.page = tk.Frame(self.frame, bg=BACK)
+        self.frame.bind("<Configure>", lambda _e: self.art.stir())
         self.radios: list[Found] = []
         self.picked: Found | None = None
         self.box = None
@@ -81,12 +86,14 @@ class Start:
         b.configure(bg=back, fg=front, activebackground=back, activeforeground=front,
                     disabledforeground=OFF, state="normal" if on else "disabled")
 
-    def _new_page(self, title: str) -> None:
+    def _new_page(self, title: str, wide: bool) -> None:
+        """wide: the page needs the whole width, so the dots stay above it."""
         self.title.configure(text=title)
         self.page.destroy()
         self.box = None
         self.page = self.tk.Frame(self.frame, bg=BACK)
-        self.page.pack(fill="both", expand=True)
+        self.page.pack(fill="both" if wide else "y", expand=True, anchor="w")
+        self.art.show([self.title] if wide else [self.title, self.page], self.page if wide else None)
 
     # -- which radio ------------------------------------------------------------------------------
 
@@ -94,7 +101,7 @@ class Start:
         """Waits for the user. What to give open_radio(), or None when the window was closed.
         problem: why the last choice did not work."""
         tk = self.tk
-        self._new_page("Which radio do you want to use?")
+        self._new_page("Which radio do you want to use?", wide=False)
         self.picked = None
         drop = tk.Menubutton(self.page, font=self.small, fg=TEXT, bg=FIELD, relief="flat", anchor="w",
                              activebackground=LINE, activeforeground=TEXT, disabledforeground=FAINT,
@@ -124,8 +131,8 @@ class Start:
         look = self._button(buttons, "Look again", lambda: start())
         look.pack(side="left", padx=8)
         notice = self._label(self.page, FAINT, LEGAL_NOTICE)
-        notice.pack(side="bottom", anchor="w", fill="x")
-        notice.bind("<Configure>", lambda e: notice.configure(wraplength=e.width))
+        notice.configure(wraplength=drop.winfo_reqwidth())
+        notice.pack(side="bottom", anchor="w")
         self.root.bind("<Return>", go)
         following.focus_set()
 
@@ -188,7 +195,7 @@ class Start:
     # -- what the search does ---------------------------------------------------------------------
 
     def loading(self, title: str) -> None:
-        self._new_page(title)
+        self._new_page(title, wide=True)
         self.retry = self._button(self.page, "Search again", self._again, main=True)
         self.box = self.tk.Text(self.page, font=self.mono, fg=CLEAR, bg=FIELD, relief="flat", bd=0,
                                 padx=10, pady=8, highlightthickness=1, highlightbackground=LINE,
@@ -208,6 +215,7 @@ class Start:
         for m in lines:
             good = m.startswith(("found", "showing"))
             self.box.insert("end", m + "\n", ("good",) if good else ())
+            self.art.stir(glow=good)
         extra = int(self.box.index("end-1c").split(".")[0]) - LINES
         if extra > 0:
             self.box.delete("1.0", f"{extra + 1}.0")
@@ -220,9 +228,86 @@ class Start:
         self.retry.pack(side="bottom", before=self.box, anchor="w", pady=(12, 0))
         self.root.update_idletasks()             # the text box is lower now
         self.box.see("end")
+        self.art.stir()
 
     def close(self) -> None:
+        self.art.stop()
         self.frame.destroy()
+
+
+class _Art:
+    """The name and the dots. They move by themselves on the page that waits for the user. During the
+    search the computer has better things to do: there they only move when a line is written."""
+
+    def __init__(self, tk, frame) -> None:
+        from PIL import ImageTk
+
+        self.new = ImageTk.PhotoImage
+        self.frame = frame
+        self.cell = max(2, round(frame.winfo_fpixels("1i") / 24))
+        self.name = tk.Label(frame, bg=BACK, bd=0)
+        self.back = tk.Label(frame, bg=BACK, bd=0)
+        self.beside, self.above = [self.name], None
+        self.dots, self.place = None, None
+        self.moved = 0.0                         # seconds the dots have been moving
+        self.last = self.sync = time.monotonic()    # sync: when the name began to fall into place
+        self.in_step = False
+        self.until = self.shine = 0.0
+        self.job = None
+        text = dither.picture(dither.name(), self.cell)
+        self.text = self.new("RGB", text.size)
+        self.name.configure(image=self.text)
+
+    def show(self, beside: list, above) -> None:
+        """The dots fill what is free to the right of `beside`, down to `above` or to the bottom."""
+        self.beside, self.above = [self.name, *beside], above
+        self.sync, self.in_step = time.monotonic(), False
+        self.stir()
+
+    def stir(self, glow: bool = False) -> None:
+        now = time.monotonic()
+        self.until = max(self.until, now + STIR_S)
+        if glow:
+            self.shine = self.until = now + GLOW_S
+        if self.job is None:
+            self.last = now
+            self.job = self.frame.after(1, self._step)
+
+    def stop(self) -> None:
+        if self.job is not None:
+            self.frame.after_cancel(self.job)
+            self.job = None
+
+    def _step(self) -> None:
+        now = time.monotonic()
+        self.moved += min(now - self.last, 2 * FRAME_MS / 1000)
+        self.last = now
+        left = 1 - (now - self.sync) / SYNC_S
+        if not self.in_step:
+            self.in_step = left <= 0
+            self.text.paste(dither.picture(dither.name(slip=9 * max(0.0, left) ** 3), self.cell))
+        self._draw(max(0.0, (self.shine - now) / GLOW_S))
+        waits = self.above is None or now < self.until or not self.in_step
+        self.job = self.frame.after(FRAME_MS, self._step) if waits else None
+
+    def _draw(self, glow: float) -> None:
+        c = self.cell
+        left = max(w.winfo_x() + w.winfo_reqwidth() for w in self.beside) + 6 * c
+        width = self.frame.winfo_width() - left
+        height = self.above.winfo_y() - 2 * c if self.above else self.frame.winfo_height()
+        rows, cols = -(-height // c), -(-width // c)
+        if rows < 4 or cols < 8:                 # no room
+            self.back.place_forget()
+            self.place = None
+            return
+        if self.place != (left, rows, cols):
+            self.place = left, rows, cols
+            self.dots = dither.Dots(rows, cols)
+            self.photo = self.new("RGB", (cols * c, rows * c))
+            self.back.configure(image=self.photo)
+            self.back.place(x=left, y=0, bordermode="ignore")
+            self.back.lower()
+        self.photo.paste(dither.picture(self.dots.cells(self.moved, glow), c))
 
 
 class _Beside:

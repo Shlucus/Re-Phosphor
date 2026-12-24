@@ -34,6 +34,7 @@ from rephos.live.still import BlankingFinder, CarrierFinder, Notch
 FINER = 4                       # bins shown for each bin of the raster, at most: 4 pixels each is enough
 DETAIL_S = 1.5                  # between two looks at how clear the picture is
 WAIT_S = 0.015                  # between two looks at what the user does
+SILENT_S = 1.0                  # a live radio never pauses this long: say so
 
 
 @dataclass
@@ -276,6 +277,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     more = min(FINER, math.ceil(cfg.h_total / folder.nc / 4))
     crop, crop_locked = None, False
     signal_t = due = due_crop = sum(map(len, heard)) / cfg.rate_sps
+    del finder, start, heard, block   # a second and more of samples
     busy, frames, wall = 0.0, 0, time.monotonic()
     lost, due_detail = 0.0, 0.0
     phases, last = None, None         # only while they are asked for; the picture on show
@@ -297,17 +299,29 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             gap = getattr(source, "last_gap_bytes", 0)
             if gap:
                 folder.skip(gap // 2)
-            x = cu8_to_complex(b)
             if sidebar is not None:
-                newest = x[:PIECES * BINS].copy()
-            yield (folder.ride(notch.clean(x, keep=False)), (len(b) + gap) / (2 * cfg.rate_sps),
+                newest = cu8_to_complex(b[:2 * PIECES * BINS])
+            yield (folder.ride(notch.raw(b)), (len(b) + gap) / (2 * cfg.rate_sps),
                    gap / (2 * cfg.rate_sps))
 
     def alive_now() -> bool:
         return all([not hasattr(s, "poll") or s.poll() for s in sinks])
 
-    for pieces, took, gone in _ahead(ridden(), lambda: folder.locked, alive_now):
-        t0 = time.monotonic()
+    came = time.monotonic()
+    paced = getattr(source, "realtime", False)
+
+    def waiting() -> bool:
+        """While no samples come. The picture that stays must not look as if it were live."""
+        if paced and time.monotonic() - came > SILENT_S:
+            for s in sinks:
+                if hasattr(s, "note"):
+                    s.note("nothing comes from the radio")
+            if sidebar is not None:
+                sidebar.say("nothing comes from the radio")
+        return alive_now()
+
+    for pieces, took, gone in _ahead(ridden(), lambda: folder.locked, waiting):
+        t0 = came = time.monotonic()
         folder.take(pieces)
         signal_t += took
         # as a share of the last ten seconds. What was missed before the first piece is no loss

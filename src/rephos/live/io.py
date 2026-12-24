@@ -141,6 +141,9 @@ class TkSink:
         self.label = tk.Label(self.root, background="black", borderwidth=0)
         self.label.pack(side="left", expand=True)
         self.alive = True
+        self._stopped = False
+        self._report = self.root.report_callback_exception
+        self.root.report_callback_exception = self._failed
         self.root.protocol("WM_DELETE_WINDOW", self._closed)
         self.root.bind("<Escape>", lambda _e: self._closed())
         # over the picture: says why it stands still
@@ -150,6 +153,7 @@ class TkSink:
         self.redraw: Callable[[bool], np.ndarray] | None = None
         self.start = None                    # the pages before the first picture
         self._told: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._pages: list = []
         if sidebar:
             # a black picture, so the window doesn't jump when the first real one comes
             self.show(np.zeros((1, 1), np.uint8))
@@ -158,6 +162,13 @@ class TkSink:
 
     def _closed(self) -> None:
         self.alive = False
+
+    def _failed(self, kind, value, where) -> None:
+        """Tk only prints what goes wrong in something it calls. Ctrl+C must still end the program."""
+        if issubclass(kind, KeyboardInterrupt):
+            self._stopped = True
+        else:
+            self._report(kind, value, where)
 
     def poll(self) -> bool:
         if self.alive:
@@ -170,6 +181,9 @@ class TkSink:
                 self.root.update()
             except self._tk.TclError:
                 self.alive = False
+        if self._stopped:
+            self._stopped = False
+            raise KeyboardInterrupt
         return self.alive
 
     def show(self, frame: np.ndarray) -> bool:
@@ -217,7 +231,7 @@ class TkSink:
         self.start = Start(self._tk, self.root, self.poll,
                            lambda: self.sidebar and self.sidebar.ask("search"))
         # held to the end: Python may clear away what nobody holds on another thread, and Tk can't
-        self._pages = self.start
+        self._pages.append(self.start)
         return self.start
 
     def tell(self, text: str) -> None:

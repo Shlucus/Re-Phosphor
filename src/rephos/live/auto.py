@@ -52,9 +52,6 @@ def describe(s: Screen) -> str:
     return text
 
 
-TRIES = 3           # to hear the screen on show again, before looking for all screens
-
-
 class Watch:
     """Decides from the strength of the leak's tone when it is time to pick again."""
 
@@ -63,17 +60,38 @@ class Watch:
     GOOD = 0.5          # picture quality worth staying for: looking elsewhere makes it stand still
     GONE = 0.15         # of its usual strength: what is on show is only the average from before
     FADED = "the signal faded"
+    WORSE = "the picture got lost"
+    STRONGER = "the signal is much stronger now"
+    LOST = 0.25         # of the clearest this picture was
+    RISEN = 4.0         # times the strength it was picked at
     LOCK_S = 20.0       # long enough for a lock on anything that can be shown
 
-    def __init__(self, clock=time.monotonic) -> None:
-        self.clock = clock
+    def __init__(self, clock: Callable[[], float] | None = None) -> None:
+        self.clock = clock or time.monotonic
         self.hold = 10.0                # seconds between two picks, doubled when picking didn't help
         self.start()
 
     def start(self) -> None:
         self.began = self.locked = self.clock()
-        self.usual = 0.0
+        self.usual = self.first = 0.0
+        self.clear = 0.0                # the most detail the picture had here
+        self.dipped = False
         self.faint_since: float | None = None
+        self.poor_since: float | None = None
+
+    def _poor(self, folder, strength: float) -> str:
+        """The tone alone does not tell: with the antenna at another place it can be as strong as
+        before, and the picture be at other frequencies. Without a fade only a picture that is gone
+        altogether counts, as a darker page has less detail too."""
+        if folder.looks < 3:
+            return ""
+        detail = proven(folder.detail, folder.looked_s)
+        self.clear = max(self.clear, detail)
+        if detail >= FAINT:
+            return ""
+        if self.clear and detail < (self.LOST * self.clear if self.dipped else 1e-9):
+            return self.WORSE
+        return self.STRONGER if strength > self.RISEN * self.first else ""
 
     def again(self, folder) -> str:
         """Why to pick again, or an empty string."""
@@ -85,8 +103,16 @@ class Watch:
         rider = folder.start.rider
         strength = max(rider.level, 0.0) / max(rider.noise, 1e-30)
         if now - self.began < 3.0 or self.usual == 0.0:
-            self.usual = max(self.usual, strength)
+            self.usual = self.first = max(self.usual, strength)
             return ""
+        if strength <= self.FADE * self.usual:
+            self.dipped = True
+        elif why := self._poor(folder, strength):
+            self.poor_since = self.poor_since or now
+            if now - self.poor_since > self.PATIENCE_S and now - self.began > self.hold:
+                return why
+        else:
+            self.poor_since = None
         if folder.quality > self.GOOD and self.GONE < strength / self.usual <= self.FADE:
             self.faint_since = None
             return ""
@@ -176,7 +202,7 @@ def nearest(finder: Finder, log) -> tuple[list[Screen], bool]:
         faint: list[Screen] = []
         while (s := finder.another(pause=bool(faint))) is not None:
             log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
-            if finder.survey(s, hasty=True) and (s.best.detail or 0.0) >= FAINT:
+            if finder.survey(s, hasty=True) and finder.is_clear(s):
                 return [s], True
             faint.append(s)
         for s in faint:
@@ -327,7 +353,6 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         tell_sinks(m)
 
     def progress(m: str) -> None:
-        gone = misses >= TRIES
         sys.stderr.write(f"\r{m:70s}")
         sys.stderr.flush()
         tell_sinks(m)
@@ -337,8 +362,8 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             sidebar.looking(m, radio.freq_hz)
         for s in sinks:
             if hasattr(s, "note"):
-                s.note(f"{shown.screen.name} is gone: switched off, or too far away\n{m}" if gone else
-                       f"signal lost: move the antenna closer\n{m}" if lost else m)
+                s.note(f"{shown.screen.name} is gone: too far away, switched off or changed\n{m}"
+                       if lost else m)
         idle()
 
     def idle() -> None:
@@ -351,7 +376,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         if shown is not None and asked is not None and asked.what != "average":
             raise Interrupted
 
-    lost, shown, misses = False, None, 0
+    lost, shown = False, None
     finder.log, radio.idle = progress, idle
     partial = False                          # stopped at the first screen: there may be more
 
@@ -448,20 +473,29 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         watch, before = Watch(), None
 
     def look_again() -> bool:
-        """The screen on show stays silent: a new search, in case it was switched off or changed to
-        another mode. Back to it as soon as it is heard. Otherwise on to one with a picture that was
-        not there before, or was gone too: a monitor may change its mode back. Is one of them there."""
+        """The screen on show is silent: a new search, in case it was switched off or changed to
+        another mode. Back to it as soon as it is heard. Otherwise on to one that was not there before,
+        or was gone too: a monitor may change its mode back. The first with a clear picture, or else
+        the clearest. Is one of them there."""
         nonlocal screens, at, shown, partial
         old, new = shown.screen, []
         log(f"{old.name} is gone, looking for all screens")
-        for back in finder.again(old):
-            if back:
-                return shown.survey(True)
         gone[:] = [o for o in gone if any(o is s for s in screens) and o is not old]
         stayed = [o for o in screens if not any(o is g for g in gone)]
-        for s in finder.confirmed():
-            if not any(same(s, o) for o in stayed) and finder.survey(s) and s.has_picture:
+        for s in finder.again(old):
+            if s is old:
+                return shown.survey(True)
+            if not any(same(s, o) for o in stayed) and finder.survey(s, hasty=True):
                 new.append(s)
+                if finder.is_clear(s):
+                    break
+        else:
+            for s in new:
+                finder.closer(s)
+            new = [s for s in new if s.has_picture]
+        # a neighbour's screen may be clear too: only leave once the old one is silent everywhere
+        if new and shown.survey(True):
+            return True
         partial = finder.unfinished
         if not new:
             return False
@@ -501,7 +535,8 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
                 act(asked)
             s = shown.screen
             heard = shown.by_hand is not None or known or shown.survey(moved, few=few)
-            if not heard and misses + 1 >= TRIES:
+            if not heard:
+                lost = True
                 heard = look_again()
                 s = shown.screen
         except Interrupted:
@@ -511,14 +546,12 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         sys.stderr.write("\n")
         few, lost = False, not heard
         if lost:
-            misses += 1
             log(f"can't hear {s.name} any more, looking again")
             if end is not None and time.monotonic() > end:
                 return s
             todo = wish()
             continue
         moved = known = False
-        misses = 0
         best = shown.at
         now = (best.harmonic, best.gain_db)
         watch.picked(better=now != before)
@@ -567,7 +600,8 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             todo = why[0]
         else:
             log(f"{why[0]}: picking the frequency again")
-            moved, few = why[0] == Watch.FADED, bool(why[1])
+            moved = why[0] in (Watch.FADED, Watch.WORSE, Watch.STRONGER)
+            few = bool(why[1]) and why[0] == Watch.FADED
 
 
 def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: float,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 import time
 from types import SimpleNamespace
@@ -126,13 +127,13 @@ def test_bars_from_before_a_move_look_old_until_measured_again() -> None:
 def test_the_picture_on_show_tells_how_clear_it_is() -> None:
     """On the same scale as the short listen, and next to nothing for an empty page."""
     t = T["800x600@60"]
-    for contrast, low, high in ((0.3, 0.6, 1.7), (0.0, 0.0, 0.0)):
+    for contrast, low, high in ((1.0, 0.6, 1.7), (0.0, 0.0, 0.0)):
         room = Room([("800x600@60", 0.0, {4: (0.2, contrast)})])
         room.tune(160.2e6, 0.0)
         folder = run_clear(LiveConfig(pixel_clock_hz=t.pixel_clock_hz), room,
                            [Window(Strip([], pictures=10**6))], 160.2e6, max_seconds=8.0,
                            log=lambda m: None)
-        s = Sighting(4, 160.2e6, -0.2e6, 20.0)
+        s = Sighting(4, 160.2e6, 4 * t.pixel_clock_hz - 160.2e6, 20.0)
         x = cu8_to_complex(room.read(0.5))
         short = measure(x, FS, s, Screen("800x600@60", t, 0.0))[0]
         if contrast:
@@ -193,11 +194,12 @@ def test_first_screen_comes_at_once_and_the_others_when_asked() -> None:
                  ("1280x720@60", 20.0, {2: (0.2, 1.0), 3: (0.2, 1.0)})], high_hz=290e6)
     strip = Strip([Request("search"), Request("screen", 0), Request("screen", 1)], pictures=2)
     run_auto(Finder(room, both), [Window(strip)], LiveConfig(), first=True)
-    quick, full = strip.told[:2]
+    quick = strip.told[0]
+    full = next(t for t in strip.told if len(t.screens) > 1)      # it may tell of its picture before
     assert quick.partial and len(quick.screens) == 1
     assert sorted(full.screens) == sorted(both)
     assert full.screens[full.screen] == quick.screens[0]         # still the same one on show
-    assert {t.screens[t.screen] for t in strip.told[2:]} == set(both)
+    assert {t.screens[t.screen] for t in strip.told[strip.told.index(full) + 1:]} == set(both)
 
 
 def test_nothing_found_can_be_looked_for_again() -> None:
@@ -242,7 +244,7 @@ def test_a_fainter_signal_with_a_good_picture_is_left_alone() -> None:
     now = [0.0]
 
     class Folder:
-        locked, quality = True, 0.8
+        locked, quality, looks = True, 0.8, 0
         start = SimpleNamespace(rider=SimpleNamespace(level=10.0, noise=1.0))
 
     def watch(seconds: float) -> str:
@@ -344,6 +346,8 @@ def window():
         pytest.skip(str(e))
     yield w
     w.close()
+    del w
+    gc.collect()                             # here, not on a thread of the next test: Tk breaks
 
 
 def tuning(**kw) -> Tuning:

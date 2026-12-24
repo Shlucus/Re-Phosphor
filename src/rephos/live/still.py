@@ -20,6 +20,7 @@ from __future__ import annotations
 import itertools
 import warnings
 from collections import deque
+from collections.abc import Callable
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -27,7 +28,9 @@ import numpy as np
 from scipy.fft import fft, ifft
 from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, uniform_filter1d
 
-C_VERSION = 4
+from rephos.live.folder import cu8_to_complex
+
+C_VERSION = 7
 try:
     from rephos.live import _clear as compiled
     if getattr(compiled, "VERSION", 0) != C_VERSION:
@@ -91,26 +94,41 @@ class CarrierFinder:
 
     def others(self, tone_hz: float, share: float = 0.01, most: int = 6) -> list[float]:
         """Strong tones of other devices: `share` of the whole noise or more, and not on the
-        frame-rate steps where everything of the picture is."""
-        p, n = self.power, len(self.power)
+        frame-rate steps where everything of the picture is. Taking one of those out takes large
+        areas of the page with it. But no part of a picture is much stronger than the leak's own
+        tone, so one that is only happens to be on a step."""
+        n = len(self.power)
         df = self.fs / n
         near = max(1, round(20 / df) | 1)
-        p = convolve1d(p, np.ones(near), mode="wrap")
+        p = convolve1d(self.power, np.ones(near), mode="wrap")
         total = float(np.median(self.power[::7])) * n        # of a million, more than enough
-        frame = (self.freq + tone_hz) / self.harmonic / self.h_total / self.v_total
+        # the tone may have wandered since it was found
+        k = round(tone_hz / df) + np.arange(-near, near + 1)
+        tone = self._centre(float(k[self.power[k % n].argmax()]) * df)
+        own = float(p[k % n].max())
+        frame = (self.freq + tone) / self.harmonic / self.h_total / self.v_total
         out: list[float] = []
         while len(out) < most:
             i = int(p.argmax())
             if p[i] < share * total:
                 break
-            f = (i if i < n // 2 else i - n) * df
-            steps = (f - tone_hz) / frame
-            lines = (f - tone_hz) / (frame * self.v_total)
-            if (abs(steps - round(steps)) * frame > max(3.0, 2 * df)
+            f = self._centre((i if i < n // 2 else i - n) * df)
+            steps = (f - tone) / frame
+            lines = (f - tone) / (frame * self.v_total)
+            if ((abs(steps - round(steps)) * frame > max(2.5, 1.5 * df) or p[i] > 4 * own)
                     and abs(lines - round(lines)) * self.v_total > 0.7):
                 out.append(f)
             p[np.arange(i - round(60 / df), i + round(60 / df) + 1) % n] = 0
         return out
+
+    def _centre(self, f: float) -> float:
+        """Where within 10 Hz of f the power is. The strongest place of a wide sum is anywhere
+        around a sharp tone."""
+        n = len(self.power)
+        df = self.fs / n
+        k = round(f / df) + np.arange(-round(10 / df), round(10 / df) + 1)
+        p = self.power[k % n]
+        return float((k * p).sum() / p.sum()) * df
 
 
 class Piece(NamedTuple):
@@ -129,10 +147,14 @@ class Rider:
     by frame, and over more frames when it is weak."""
 
     STEP = 250                         # samples turned by the same phase
+    # Hz the tone may be from its home, and the seconds its home takes to follow: a receiver that warms
+    # up drifts slowly. In a fade another device's tone would lead away from there for good
+    REACH, FOLLOW_S = 40.0, 0.8
 
     def __init__(self, fs: float, freq_hz: float, tone_hz: float, harmonic: int, h_total: int,
                  v_total: int, piece_s: float) -> None:
         self.fs, self.freq, self.tone = fs, freq_hz, tone_hz
+        self.home = tone_hz
         self.steps = max(1, round(piece_s * fs / self.STEP))        # per piece
         frame = harmonic * h_total * v_total / (freq_hz + tone_hz)
         self.frame = frame * fs / self.STEP
@@ -150,36 +172,56 @@ class Rider:
         samples += len(self.left)
         self.reset(self.at + samples, self.cycles + (self.angle or 0.0) + self.tone * samples / self.fs)
 
-    def push(self, x: np.ndarray) -> list[Piece]:
-        x = np.concatenate([self.left, x]) if len(self.left) else x
+    def push(self, x: np.ndarray | Raw) -> list[Piece]:
         m, turn = self.STEP, self.tone / self.fs
-        n = len(x) // m
+        kept = 0                        # rows of `left`, when x is still raw
+        if not isinstance(x, Raw):
+            x = np.concatenate([self.left, x]) if len(self.left) else x
+        elif len(self.left) % m:
+            x = np.concatenate([self.left, x.rows()])
+        else:
+            kept = len(self.left) // m
+        raw = isinstance(x, Raw)
+        n = kept + x.n if raw else len(x) // m
         size = max(3, round(self.wide * self.frame) | 1)
         count = (n - size // 2) // self.steps       # pieces that can be finished
         if count < 1:
-            self.left = x.copy()
+            self.left = np.concatenate([self.left, x.rows()]) if raw else x.copy()
             return []
         fine = np.exp(-2j * np.pi * turn * np.arange(m)).astype(np.complex64)
         steps = np.exp(-2j * np.pi * ((self.cycles + turn * m * np.arange(n)) % 1))
-        body = x[:n * m].reshape(n, m)
-        tone = (body @ fine) / m * steps
+        body = self.left.reshape(kept, m) if raw else x[:n * m].reshape(n, m)
+        tone = tone_levels(body, fine[:, None])[:, 0]
+        few = body[::8]
+        if raw:
+            tone = np.concatenate([tone, x.level(fine)])
+            few = np.concatenate([few, x.rows(-kept % 8, 8).reshape(-1, m)])
+        tone = tone * steps
         seen = np.concatenate([self.past, tone])
         smooth = _box(seen, size)[len(self.past):]
         used = count * self.steps
         turns = np.unwrap(np.angle(smooth[:used + 1])) / (2 * np.pi)
         if self.angle is not None:
             turns += round(self.angle - turns[0])
-        y = turned(body[:used], fine, steps[:used] * np.exp(-2j * np.pi * turns[:used]))
+        heard = self._tune(few, _box(seen, max(3, round(self.frame) | 1)))
+        took = used * m / self.fs
+        faster = float(turns[min(used, len(turns) - 1)] - turns[0]) / took
+        speed = self._leash(faster, took, heard) / self.fs
+        if abs(speed * self.fs - faster) > 1e-9:    # those turns are another tone's: they would move
+            turns[:] = turns[0] if self.angle is None else self.angle       # the picture sideways
+        coarse = steps[:used] * np.exp(-2j * np.pi * turns[:used])
+        y = np.empty((used, m), np.complex64)
+        turned(body[:used], fine, coarse[:kept] if raw else coarse, y[:kept] if raw else y)
+        if raw and used > kept:
+            x.turned(fine, coarse[kept:], y[kept:])
         out, k = [], self.steps
         ends = turns[np.minimum(np.arange(count + 1) * k, len(turns) - 1)]
         for i in range(count):
             out.append(Piece(y[i * k:(i + 1) * k].ravel(), self.at + i * k * m,
                              self.cycles + turn * i * k * m + float(ends[i]),
                              turn + float(ends[i + 1] - ends[i]) / (k * m)))
-        self._tune(body, _box(seen, max(3, round(self.frame) | 1)))
         self.past = seen[:len(self.past) + used][-(size + round(12 * self.frame)):]
         # carry on with a copy that turns as fast as the tone did here
-        speed = float(ends[-1] - ends[0]) / (used * m)
         gone = turn * used * m
         self.past = self.past * np.exp(2j * np.pi * speed * m * np.arange(-len(self.past), 0))
         self.at += used * m
@@ -188,17 +230,29 @@ class Rider:
         # `past` is kept against the new copy, which starts in step with the old one
         self.past = self.past * np.exp(-4j * np.pi * speed * m * np.arange(-len(self.past), 0))
         self.tone += speed * self.fs
-        self.left = x[used * m:].copy()
+        self.left = np.concatenate([self.left[used * m:], x.rows(max(0, used - kept))]) if raw else \
+            x[used * m:].copy()
         return out
 
-    def _tune(self, body: np.ndarray, frame: np.ndarray) -> None:
-        """Average over as few frames as give a phase good to about a quarter radian."""
-        few = body[::8]
+    def _leash(self, faster: float, seconds: float, heard: bool) -> float:
+        """That change of the tone, in Hz, or the way back home if it leads too far away. heard: there
+        was a tone to go by."""
+        off = self.tone + faster - self.home
+        if abs(off) > self.REACH:
+            return self.home - self.tone
+        if heard:
+            self.home += off * min(1.0, seconds / self.FOLLOW_S)
+        return faster
+
+    def _tune(self, few: np.ndarray, frame: np.ndarray) -> bool:
+        """Average over as few frames as give a phase good to about a quarter radian. True if there is
+        a tone just now. few: enough of the samples to tell how loud it all is."""
         noise = float((few.real ** 2 + few.imag ** 2).mean()) / (self.frame * self.STEP)
         level = float((np.abs(frame) ** 2).mean()) - noise
         self.level += (level - self.level) * (0.3 if self.level else 1)
         self.noise = noise
         self.wide = int(np.clip(np.ceil(8 * noise / max(self.level, noise / 10)), 1, 8))
+        return level > noise
 
 
 def _taps(parts: int = 128, wide: int = 8) -> np.ndarray:
@@ -235,16 +289,79 @@ def fold(x: np.ndarray, out: np.ndarray, start: float, step: float) -> None:
     out[:] = (np.bincount(b, y.real, len(out)) + 1j * np.bincount(b, y.imag, len(out))) / count
 
 
-def turned(x: np.ndarray, fine: np.ndarray, coarse: np.ndarray) -> np.ndarray:
-    """x * fine[sample in the row] * coarse[row]"""
+def tone_levels(body: np.ndarray, fine: np.ndarray) -> np.ndarray:
+    """Mean over each row of body times each tone, a column of fine."""
+    m, count = fine.shape
+    if compiled is None or m % 2:
+        return (body @ fine) / m
+    out = np.empty((len(body), count), np.complex64)
+    compiled.tones(np.ascontiguousarray(body, np.complex64), *_parts(fine), out, m)
+    return out
+
+
+def take_out(body: np.ndarray, fine: np.ndarray, level: np.ndarray) -> None:
+    """Subtracts from each row the tones, columns of fine, at its levels. In place."""
+    level = level.astype(np.complex64)
+    if compiled is None or fine.shape[0] % 2:
+        body -= level @ np.conj(fine).T
+    else:
+        compiled.less(body, *_parts(fine), level, fine.shape[0])
+
+
+def _parts(fine: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The tones row by row, real and imaginary parts, each value twice."""
+    return (np.repeat(fine.T.real, 2, axis=1).astype(np.float32),
+            np.repeat(fine.T.imag, 2, axis=1).astype(np.float32))
+
+
+def turned(x: np.ndarray, fine: np.ndarray, coarse: np.ndarray, y: np.ndarray) -> None:
+    """y = x * fine[sample in the row] * coarse[row]"""
     coarse = coarse.astype(np.complex64)
     if compiled is None:
-        y = x * fine
+        np.multiply(x, fine, out=y)
         y *= coarse[:, None]
-        return y
-    y = np.empty(x.shape, np.complex64)
-    compiled.turn(np.ascontiguousarray(x, np.complex64), y, fine, coarse)
-    return y
+    elif len(x):
+        compiled.turn(np.ascontiguousarray(x, np.complex64), y, fine, coarse)
+
+
+class Raw:
+    """Samples as the radio sends them, in 8 bits, less the tones of other devices. They only become
+    floats, four times as large, a row at a time where they are needed: a small computer spends
+    longer on fetching large arrays than on calculating with them."""
+
+    def __init__(self, x: bytes, m: int, tones: np.ndarray, levels: np.ndarray) -> None:
+        """tones: a column for each, m long; levels: each row's."""
+        self.x, self.m, self.n = np.frombuffer(x, np.uint8), m, len(x) // (2 * m)
+        self.fine, self.parts = tones, _parts(tones)
+        self.levels = np.ascontiguousarray(levels, np.complex64)
+
+    def level(self, fine: np.ndarray) -> np.ndarray:
+        """Mean over each row times this tone."""
+        both = raw_levels(self.x, fine[:, None])[:, 0]
+        return both - self.levels @ (np.conj(self.fine).T @ fine / self.m).astype(np.complex64)
+
+    def rows(self, start: int = 0, every: int = 1) -> np.ndarray:
+        """The samples of every so many rows, one after the other."""
+        out = np.empty((max(0, -((start - self.n) // every)), self.m), np.complex64)
+        self._turn(np.ones(self.m, np.complex64), np.ones(len(out), np.complex64), out, start, every)
+        return out.ravel()
+
+    def turned(self, fine: np.ndarray, coarse: np.ndarray, y: np.ndarray) -> None:
+        """y = the first rows * fine[sample in the row] * coarse[row]"""
+        self._turn(fine, coarse.astype(np.complex64), y)
+
+    def _turn(self, fine, coarse, y, start: int = 0, every: int = 1) -> None:
+        if len(y):
+            compiled.raw_turn(self.x[2 * self.m * start:], *self.parts, self.levels[start:], y, fine,
+                              coarse, self.m, every)
+
+
+def raw_levels(x: np.ndarray, fine: np.ndarray) -> np.ndarray:
+    """tone_levels() straight from 8-bit samples."""
+    m, count = fine.shape
+    out = np.empty((len(x) // (2 * m), count), np.complex64)
+    compiled.raw_tones(x, *_parts(fine), out, m)
+    return out
 
 
 def _box(a: np.ndarray, size: int) -> np.ndarray:
@@ -322,12 +439,16 @@ class StillFolder:
 
     def _sharpness(self, z: np.ndarray, t: np.ndarray, k: np.ndarray, slides: np.ndarray
                    ) -> np.ndarray:
-        turns = np.exp(-2j * np.pi / self.n * np.outer(t, k) * (slides[1] - slides[0]))
-        x = z * np.exp(-2j * np.pi / self.n * slides[0] * np.outer(t, k))
+        """How well the pieces fit each other at each slide. Two pieces are compared whatever turn all
+        their terms share: when the tone's phase is a little off, or the page changes, that turn grows
+        with time, and where one side of the spectrum is stronger it looks like a slide."""
+        turns = np.exp(-2j * np.pi / self.n * np.outer(t, k) * (slides[1] - slides[0])
+                       ).astype(np.complex64)
+        x = (z * np.exp(-2j * np.pi / self.n * slides[0] * np.outer(t, k))).astype(np.complex64)
         out = np.empty(len(slides))
         for i in range(len(slides)):
-            s = x.sum(0)
-            out[i] = np.vdot(s, s).real
+            pairs = np.abs(x @ np.conj(x.T))
+            out[i] = pairs.sum() - np.trace(pairs)
             x *= turns
         return out
 
@@ -488,33 +609,43 @@ class Notch:
     def __init__(self, fs: float, tones: list[float]) -> None:
         self.fs, self.tones = fs, list(tones)
 
+    def raw(self, b: bytes) -> np.ndarray | Raw:
+        """clean() for samples straight from the radio, which stay as small as they are if they can."""
+        m, n = self.STEP, len(b) // (2 * self.STEP)
+        if compiled is None or len(b) != 2 * m * n or n < 8:
+            return self.clean(cu8_to_complex(b), keep=False)
+        x = np.frombuffer(b, np.uint8)
+        return Raw(b, m, *self._levels(n, lambda fine: raw_levels(x, fine)))
+
     def clean(self, x: np.ndarray, keep: bool = True) -> np.ndarray:
         """keep: False if nobody needs x as it was."""
         m = self.STEP
         n = len(x) // m
         if not self.tones or n < 8:
             return x
-        size = min(n, max(3, round(self.KEEP * self.fs / m)))
-        f = np.array(self.tones)
-        # all tones in one go: (looks, samples) x (samples, tones) and back
-        fine = np.exp(-2j * np.pi / self.fs * np.outer(np.arange(m), f)).astype(np.complex64)
-        coarse = np.exp(-2j * np.pi * (np.outer(np.arange(n), f * m / self.fs) % 1))
         if keep:
             x = x.copy()
         body = x[:n * m].reshape(n, m)
-        level = (body @ fine) / m * coarse
+        take_out(body, *self._levels(n, lambda fine: tone_levels(body, fine)))
+        return x
+
+    def _levels(self, n: int, measure: Callable[[np.ndarray], np.ndarray]
+                ) -> tuple[np.ndarray, np.ndarray]:
+        """The tones, (samples, tones), and how strong each is in each of n rows."""
+        m, f = self.STEP, np.array(self.tones, float)
+        # all tones in one go: (looks, samples) x (samples, tones) and back
+        fine = np.exp(-2j * np.pi / self.fs * np.outer(np.arange(m), f)).astype(np.complex64)
+        if not self.tones:
+            return fine, np.zeros((n, 0), np.complex64)
+        size = min(n, max(3, round(self.KEEP * self.fs / m)))
+        coarse = np.exp(-2j * np.pi * (np.outer(np.arange(n), f * m / self.fs) % 1))
+        level = measure(fine) * coarse
         level = (uniform_filter1d(level.real, size, axis=0, mode="reflect")
                  + 1j * uniform_filter1d(level.imag, size, axis=0, mode="reflect"))
-        back = (level * np.conj(coarse)).astype(np.complex64)
-        if compiled is None or len(f) > 2:         # many at once are what BLAS is made for
-            body -= back @ np.conj(fine).T
-        else:
-            for i in range(len(f)):
-                compiled.less(body, fine[:, i].copy(), back[:, i].copy())
         if n > 2 * size:           # follow them when they wander
             turn = np.angle((np.conj(level[:-size]) * level[size:]).sum(0))
             self.tones = list(f + 0.5 * turn * self.fs / (2 * np.pi * size * m))
-        return x
+        return fine, level * np.conj(coarse)
 
 
 def inside(img: np.ndarray) -> np.ndarray:

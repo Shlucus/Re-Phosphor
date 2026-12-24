@@ -374,6 +374,59 @@ def test_the_first_screen_found_does_not_win_by_being_first(other, wanted, clear
     assert clear != any("longer look" in m for m in said)
 
 
+def test_a_picture_that_reads_well_opens_without_searching_on() -> None:
+    """A dark page is fainter than a bright one, but clear within seconds all the same."""
+    room = Room([("800x600@60", -11.0, {h: (0.2, 1.0) for h in (9, 11, 12)})])
+    finder, said = Finder(room, SOME), []
+    finder.log = said.append
+    screens, chosen = auto.nearest(finder, said.append)
+    assert chosen and 0.4 < screens[0].best.detail < 1.0
+    assert not any("longer look" in m for m in said) and finder.unfinished
+    assert not any(m.startswith("listening") for m in said[said.index(next(
+        m for m in said if "found" in m)):])
+    assert finder.last[0] is screens[0].best and room.freq_hz == screens[0].best.freq_hz
+
+
+def test_luck_in_a_short_look_does_not_open_a_screen(monkeypatch) -> None:
+    room = Room([("800x600@60", -11.0, {h: (0.12, 1.0) for h in (9, 11, 12)})])
+    finder = Finder(room, SOME)
+    s = finder.another()
+    probe = finder._probe
+
+    def lucky(*args):
+        seen, x = probe(*args)
+        if seen is not None:
+            seen.detail += 0.5
+        return seen, x
+    monkeypatch.setattr(finder, "_probe", lucky)
+    assert finder.survey(s, hasty=True)
+    assert not finder.is_clear(s) and 0.05 < s.best.detail < 0.4
+
+
+def test_a_short_look_that_came_out_low_gets_a_longer_one() -> None:
+    room = Room([("800x600@60", -11.0, {h: (0.2, 1.0) for h in (9, 11, 12)})])
+    finder, said = Finder(room, SOME), []
+    s = finder.another()
+    assert finder.survey(s, hasty=True)
+    best = s.best
+    for x in s.sightings.values():
+        x.detail = 0.3 if x is best else 0.1
+    finder.log = said.append
+    assert finder.is_clear(s) and 0.4 < s.best.detail < 1.0
+    assert sum("longer look" in m for m in said) == 1 and finder.last[0] is best
+
+
+def test_a_fifth_multiple_only_wins_when_the_others_show_next_to_nothing() -> None:
+    def at(h: int, detail: float) -> Sighting:
+        return Sighting(h, h * 40e6, 0.0, 12.0, detail=detail)
+
+    s = Screen("800x600@60", T["800x600@60"], 0.0, sightings={h: at(h, d) for h, d in (
+        (5, 0.60), (8, 0.46), (17, 0.56))})
+    assert s.best.harmonic == 17                  # as it was measured live: 200 MHz broke up
+    s.sightings = {5: at(5, 0.9), 8: at(8, 0.05)}
+    assert s.best.harmonic == 5
+
+
 def test_rare_modes_wait_when_a_screen_is_there_without_a_clear_picture() -> None:
     """Better to show the one that was found than to search on for minutes."""
     room = Room([("800x600@60", 5.0, {7: (0.1, 0.0), 13: (0.1, 0.0)})], high_hz=1000e6)

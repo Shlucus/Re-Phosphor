@@ -9,8 +9,9 @@ import numpy as np
 import pytest
 
 from rephos.live import LiveConfig, clear, run_clear, still
+from rephos.live.folder import cu8_to_complex, finer
 from rephos.live.run import _ahead
-from rephos.live.still import CarrierFinder, find_steady_blanking
+from rephos.live.still import CarrierFinder, Rider, find_steady_blanking
 
 FS, FREQ, H = 1.0e6, 280.2e6, 7
 HT, VT, W, HGT = 1056, 628, 800, 600
@@ -103,6 +104,20 @@ def test_lost_samples_do_not_break_it():
     assert match(frames[-1]) > 0.8
 
 
+def test_a_turn_that_all_terms_share_is_not_a_slide():
+    """The tone's phase can be off by more and more, from another tone beside it or a new page."""
+    folder = still.StillFolder(FS, FREQ, H * 40e6 * (1 - 4e-6) - FREQ + 150, H, HT, VT)
+    folder.push(leak(1.2, 0, drift=0.0, wander=0.0).astype(np.complex64))
+    folder.solve()
+    slide, folder.known = folder.slide, None
+    one_side = folder.k.ravel() < 0
+    for i, z in enumerate(folder.z):
+        z.reshape(-1)[one_side] *= 3                  # as a colour's edges can be
+        z.reshape(-1)[folder.k.ravel() != 0] *= np.exp(0.12j * i)
+    folder.solve()
+    assert folder.slide == pytest.approx(slide, abs=0.3)
+
+
 def test_noise_alone_does_not_lock():
     rng = np.random.default_rng(3)
     x = rng.standard_normal(int(6 * FS)) + 1j * rng.standard_normal(int(6 * FS))
@@ -123,6 +138,48 @@ def test_a_stronger_tone_from_another_device_is_not_taken():
 def test_a_tone_stronger_than_all_the_noise_is_taken_out():
     folder, frames = run(leak(5, -12, spur=8.0))
     assert match(frames[-1]) > 0.8
+
+
+def test_only_tones_of_other_devices_are_taken_out():
+    """The picture's own lines are a whole number of frame rates from its tone, however they fall
+    on the steps of the spectrum. One of another device can be a few Hz beside such a place."""
+    n, rng = 1_500_000, np.random.default_rng(5)
+    frame, t = 40e6 / HT / VT, np.arange(n) / FS
+    for tone in (-202078.3, -200921.1):
+        rate = (FREQ + tone) / (H * 40e6) * frame
+        other = tone + 7 * rate - 4
+        x = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / 2 ** 0.5
+        for f in [tone + k * rate for k in (-3, -2, 0, 3, 4)] + [other]:
+            x += 0.2 * np.exp(2j * np.pi * (f * t + rng.random()))
+        finder = CarrierFinder(FS, FREQ, 40e6, HT, VT)
+        finder.push(x.astype(np.complex64))
+        for found in (tone - 8, tone, tone + 8):         # it wanders after it was found
+            assert finder.others(found) == pytest.approx([other], abs=1)
+
+
+def test_a_tone_much_stronger_than_the_leak_is_never_the_picture():
+    """Wherever another device's tone falls, now and then that is on a step of the frame rate."""
+    n, rng, tone = 1_500_000, np.random.default_rng(6), -201157.5
+    rate = (FREQ + tone) / (H * 40e6) * 40e6 / HT / VT
+    other, t = tone + 123 * rate - 1.2, np.arange(n) / FS
+    x = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / 2 ** 0.5
+    for f, size in ((tone, 0.2), (tone + 5 * rate, 0.15), (tone + VT * rate, 0.5), (other, 1.6)):
+        x += size * np.exp(2j * np.pi * f * t)
+    finder = CarrierFinder(FS, FREQ, 40e6, HT, VT)
+    finder.push(x.astype(np.complex64))
+    assert finder.others(tone) == pytest.approx([other], abs=1)
+
+
+def test_bursts_of_noise_are_not_taken_for_changes():
+    """What runs off the mains is loud 60 times a second, so on nearly the same lines for a while."""
+    x = leak(8, -8)
+    rng = np.random.default_rng(11)
+    loud = (np.arange(len(x)) / FS * 60.0) % 1 < 0.05
+    x[loud] += 2.0 * (rng.standard_normal(loud.sum()) + 1j * rng.standard_normal(loud.sum()))
+    folder, frames = run(x)
+    assert folder.seconds > 6
+    assert float((folder.known < 0.5 * np.median(folder.known)).mean()) < 0.02
+    assert match(frames[-1]) > 0.85
 
 
 def test_a_new_picture_replaces_the_old_one_at_once():
@@ -230,14 +287,25 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
     var = rng.uniform(0.2, 2, (h, w)).astype(np.float32)
     tiles = len(folder.tiles), w
     a, b = rng.uniform(0.1, 1, (2, *tiles)).astype(np.float32)
+    tones, levels = noise(250, 3), noise(40, 3)
+    coarse = noise(40)
     signal = noise(3 * h * w)
     piece = still.Piece(signal, 12345, 77.7, 1e-5)
 
     def run():
         total = x.copy()
         clear.add(total, y, 0.37)
+        left, straight = np.ones((40, 250), np.complex64), np.empty((40, 250), np.complex64)
+        still.take_out(left, tones, levels)
+        still.turned(left, tones[:, 0].copy(), coarse, straight)
+        folder.nc = w
+        folder.shown, folder.held = x, [x, y, x, y, x, y]
+        folder.mean, folder.known = 0.9 * x, var
         return (clear.clean(x, var), folder._differ(x, y, a, b), *folder._surprise(x, a),
-                folder.start.raster(piece, 0.6, -2.5), total)
+                folder.start.raster(piece, 0.6, -2.5), finer(x, 2), finer(x, 4), total,
+                left, straight, still.tone_levels(left, tones), np.array(clear.slope(x, var, y)) / 1e4,
+                folder._along(np.array([1.3, -0.4])),
+                folder._rather(y, x + y, y, 2 * var, 1.7, (-3, 2)) / 100)
 
     fast = run()
     monkeypatch.setattr(clear, "compiled", None)
@@ -249,6 +317,25 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
             assert np.mean(np.abs(f - s) > 0.05 * s + 0.1) < 0.01     # nor percentiles interpolated
         else:
             np.testing.assert_allclose(f, s, atol=2e-4)
+
+
+def test_samples_can_stay_as_the_radio_sent_them() -> None:
+    x = leak(1.0, 0, spur=1.5)
+    raw = Source(x).data.tobytes()
+    size, tone = 2 * 250 * 700, H * 40e6 * (1 - 4e-6) - FREQ + 150
+    out = []
+    for small in (True, False):
+        notch = still.Notch(FS, [5400.0 + H * 40e6 - FREQ])
+        rider = Rider(FS, FREQ, tone, H, HT, VT, 1 / 60)
+        pieces = []
+        for i in range(0, len(raw), size):
+            b = raw[i:i + size]
+            pieces += rider.push(notch.raw(b) if small else notch.clean(cu8_to_complex(b)))
+        out.append(pieces)
+    assert len(out[0]) == len(out[1]) > 40
+    for a, b in zip(*out, strict=True):
+        assert a.at == b.at and abs(a.cycles - b.cycles) < 1e-4
+        np.testing.assert_allclose(a.y, b.y, atol=0.02)
 
 
 def test_ahead_keeps_order_passes_errors_and_stops():
@@ -311,3 +398,38 @@ def test_a_slow_drift_does_not_make_the_picture_jump(c_code, monkeypatch) -> Non
         there = np.exp(2j * np.pi * 0.2 * (np.arange(bins) + 0.5))
         late.append(np.angle(np.vdot(there[50:-200], out[50:-200])) / (2 * np.pi * 0.2))
     assert np.abs(late).max() < 0.02        # bins; the nearest bin would be off by up to 0.5
+
+def test_a_fade_does_not_hand_over_to_another_devices_tone() -> None:
+    """Seen at 240 MHz: ten times stronger, a kilohertz away, and it never came back from there."""
+    fs, tone, rng = 2.5e6, -201150.0, np.random.default_rng(3)
+    rider = Rider(fs, 240.2e6, tone, 6, 1056, 628, 0.02)
+    t, n, off = np.arange(int(3.2 * fs)) / fs, 250_000, []
+    ours = 0.03 * np.exp(2j * np.pi * tone * t).astype(np.complex64)
+    ours[int(1.0 * fs):int(1.6 * fs)] = 0
+    x = ours + (0.3 * np.exp(2j * np.pi * (tone + 1085) * t)).astype(np.complex64)
+    x += rng.normal(0, 0.7, (len(t), 2)).astype(np.float32).view(np.complex64)[:, 0]
+    for i in range(0, len(x), n):
+        off += [p[2] - tone * p[1] / fs for p in rider.push(x[i:i + n])]
+        assert abs(rider.tone - tone) < 100
+    assert abs(rider.tone - tone) < 2
+    assert abs(off[-1] - off[10]) < 24           # turns: a column of the picture at most
+
+
+@pytest.mark.parametrize("samples", [28, 94, 5000])
+def test_a_few_samples_lost_without_a_word_do_not_move_the_picture(samples: int) -> None:
+    x, at = leak(6, 0), 4_030_000
+    folder, frames = run(np.concatenate([x[:at], x[at + samples:]]))
+    assert folder.slips == 1 and folder.seconds > 4
+    assert min(match(g) for g in frames[-6:]) > 0.85
+
+
+def test_a_new_page_or_a_scrolled_one_is_not_a_slip() -> None:
+    page = (np.random.default_rng(5).random((50, 20)) < 0.4).repeat(30, 0).repeat(40, 1).astype(float)
+
+    def shows(t: float) -> np.ndarray:
+        if t < 4:
+            return page[int(max(0.0, t - 3.0) * 180):][:HGT]
+        return np.roll(page[700:700 + HGT], 330 if t < 5 else 0, 1)       # the same, further along
+
+    folder, _ = run(leak(6, 0, shows=shows))
+    assert folder.slips == 0

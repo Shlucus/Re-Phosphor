@@ -53,6 +53,8 @@ LOOK_S = 0.5            # and the detail of the picture is known to about 0.05 i
 ROUGH = 0.025           # / seconds of listening: how far chance moves the detail
 PICTURE = 0.12          # detail that says picture even after a short look
 FAINT = 1.0             # below this detail that is too rough to choose by, so the best ones get
+FIFTH = 0.3             # what detail at every fifth multiple is worth
+READS = 0.4             # detail that is readable within seconds: enough to show a screen at once
 CLOSER = ((2.0, 6), (5.0, 2))       # (seconds, how many): longer looks, until one is clearly best
 
 
@@ -91,9 +93,11 @@ class Screen:
 
     @property
     def best(self) -> Sighting:
-        """Most picture detail; where none was measured, the clearest tone."""
+        """Most picture detail; where none was measured, the clearest tone. Every fifth multiple leaks
+        little more than the frame around the picture, which rings into it and passes for detail."""
         return max(self.sightings.values(),
-                   key=lambda s: (s.detail is not None, s.detail or 0.0, s.score))
+                   key=lambda s: (s.detail is not None,
+                                  (s.detail or 0.0) * (1.0 if s.harmonic % 5 else FIFTH), s.score))
 
     @property
     def has_picture(self) -> bool:
@@ -386,22 +390,33 @@ class Finder:
         self.screens, self._duds, self._looks, self._over = [], [], 0, False
         self._going = self._hops(seconds, each, everything)
 
-    def again(self, gone: Screen) -> Iterator[bool]:
-        """A new search because `gone` can't be heard any more, one frequency at a time. True: there
-        it is again. It is listened for all the time, a search alone would take long to come by."""
+    def again(self, gone: Screen) -> Iterator[Screen]:
+        """A new search because `gone` can't be heard any more: the screens as they turn up, `gone`
+        itself when it is there again. It is listened for in between, so that it need not wait for
+        its turn. Ends once every common mode was looked at twice."""
         likely = sorted(gone.sightings.values(), key=_promise)[:3]
         self._restart()
-        n = 0
-        while self._looks < 2 and self._next() is not None:
+        told: list[Screen] = []
+        n, more = 0, True
+        while more:
+            more = self._looks < 2 and self._next() is not None
             n += 1
-            if n % 8 == 0:
+            back = False
+            if likely and n % 8 == 0:
                 heard: dict[int, Sighting] = {}
-                for s in likely:
-                    self._hear(s.harmonic, gone, heard)
-                if sum(s.score for s in heard.values()) > SURE:
-                    yield True
-                    return
-            yield False
+                self._hear(likely[n // 8 % len(likely)].harmonic, gone, heard)
+                back = any(s.score > SURE for s in heard.values())
+            for s in self.confirmed():
+                if any(s is o for o in told) or more and self._undecided(s):
+                    continue
+                told.append(s)
+                if s.name == gone.name and abs(s.ppm - gone.ppm) < SAME_PPM:
+                    back = True
+                else:
+                    yield s
+            if back:
+                yield gone
+                return
 
     @property
     def unfinished(self) -> bool:
@@ -648,7 +663,7 @@ class Finder:
         old, screen.sightings = screen.sightings, found
         if self._faster(screen, clearest):
             return self.survey(screen, everything, hasty=hasty)     # other multiples now: not `only`
-        if screen.best.detail < FAINT:
+        if screen.best.detail < (READS if hasty else FAINT):
             for h, s in old.items():        # a weak tone is not heard every time
                 if h % 5 and s.detail is None and h not in found:
                     found[h] = replace(s, detail=0.0)
@@ -675,6 +690,23 @@ class Finder:
         best = screen.best
         screen.ppm = ((best.freq_hz + best.tone_hz) / best.harmonic
                       / screen.timing.pixel_clock_hz - 1) * 1e6
+
+    def is_clear(self, screen: Screen) -> bool:
+        """After a hasty survey: is the picture good enough to show it without looking for better
+        ones. Where the short looks came out just below that, a longer one decides."""
+        s = screen.best
+        if not READS / 2 <= (s.detail or 0.0) < READS:
+            return (s.detail or 0.0) >= READS
+        self.log(f"a longer look at {s.freq_hz / 1e6:.0f} MHz")
+        self.radio.tune(s.freq_hz, s.gain_db)
+        x = cu8_to_complex(self.radio.read(CLOSER[0][0]))
+        if not len(x):
+            return False
+        self.last = s, x
+        self._wait(self._beside.submit(self._judge, x, s, screen))
+        self.log(f"{s.freq_hz / 1e6:.1f} MHz: picture {s.detail:.3f}")
+        self._retime(screen)
+        return s.detail >= READS
 
     def closer(self, screen: Screen) -> None:
         """Listens longer at the frequencies that could be the best one, and stays there. Far away
@@ -870,15 +902,3 @@ def _misfit(picture: np.ndarray, where: tuple[int, int], size: Timing) -> float:
     blank[:size.height, :max(1, round(nc * size.width / size.h_total))] = False
     out, inside = img[blank], img[~blank]
     return float(out.size * np.log(out.var() + 1e-30) + inside.size * np.log(inside.var() + 1e-30))
-
-
-def identify(x: np.ndarray, fs: float, freq_hz: float, timings: dict[str, Timing] | None = None,
-             ppm: float = 100.0) -> Screen | None:
-    """The clearest screen in a piece of signal from one known frequency."""
-    timings = timings or known_timings()
-    finder = Finder(None, timings, gain_db=0.0, ppm=ppm, low_hz=0, high_hz=math.inf)
-    targets = [(n, h) for n, t in timings.items()
-               for h in {max(1, round(freq_hz / t.pixel_clock_hz))}
-               if abs(h * t.pixel_clock_hz - freq_hz) < reach(t, fs)]
-    finder.look(x, freq_hz, 0.0, targets, fs)
-    return max(finder.screens, key=lambda s: s.score, default=None)

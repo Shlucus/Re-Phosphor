@@ -25,9 +25,10 @@ import itertools
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
-from scipy.fft import fft, fft2, ifft, irfft2, next_fast_len
+from scipy.fft import fft2, irfft2
 
 from rephos.raster.fold import fold
 
@@ -742,18 +743,36 @@ def active_view(img: np.ndarray, width: int, height: int, h_total: int, v_total:
     return out[:height, : max(1, int(round(c * width / h_total)))]
 
 
+@lru_cache
+def _between_taps(k: int, count: int = 16, beta: float = 3.0) -> np.ndarray:
+    """(k - 1, count) weights of the samples around each point between two samples. On real
+    pictures the strength is within 0.5 % (rms) of what a Fourier transform of it all gives."""
+    off = np.arange(1, k)[:, None] / k - np.arange(1 - count // 2, count // 2 + 1)
+    window = np.i0(beta * np.sqrt(np.clip(1 - (2 * off / count) ** 2, 0, 1)))
+    h = np.sinc(off) * window
+    return (h / h.sum(1, keepdims=True)).astype(np.float32)
+
+
 def finer(raster: np.ndarray, k: int) -> np.ndarray:
     """The complex raster with k bins for every one. It is one long signal, so what lies between two
     bins is known. Take the strength only after this: it has more detail than the bins can hold."""
     if k == 1:
         return raster
-    n = next_fast_len(raster.size)         # a few samples from the start follow the end
-    spec = fft(np.resize(raster, n))
-    wide = np.zeros(n * k, spec.dtype)
-    wide[:(n + 1) // 2] = spec[:(n + 1) // 2]
-    wide[-(n // 2):] = spec[-(n // 2):]
-    wide *= k
-    return ifft(wide, overwrite_x=True)[:raster.size * k].reshape(raster.shape[0], -1)
+    from rephos.live.still import compiled
+
+    taps = _between_taps(k)
+    n, count = raster.size, taps.shape[1]
+    before = np.arange(1 - count // 2, 0) % n          # the end goes on at the start
+    x = np.concatenate([raster.ravel()[before], np.resize(raster, n + count // 2)])
+    x = x.astype(np.complex64, copy=False)
+    out = np.empty((n, k), np.complex64)
+    if compiled is not None:
+        compiled.between(x, out, taps, count)
+    else:
+        out[:, 0] = raster.ravel()
+        for j, h in enumerate(taps, 1):
+            out[:, j] = np.convolve(x, h[::-1], "valid")
+    return out.reshape(raster.shape[0], -1)
 
 
 class CropLock:
@@ -818,5 +837,6 @@ def deinterfere(fold_img: np.ndarray, peak: float = 8.0) -> np.ndarray:
 def to_gray8(img: np.ndarray, lo_pct: float = 1.0, hi_pct: float = 99.0) -> np.ndarray:
     flat = img.ravel()
     lo, hi = np.percentile(flat[:: max(1, flat.size // 20000)], [lo_pct, hi_pct])
-    g = (img - lo) / max(hi - lo, 1e-9)
-    return (np.clip(g, 0, 1) * 255).astype(np.uint8)
+    g = img - np.float32(lo)           # a double here would turn the whole picture into doubles
+    g *= np.float32(255 / max(hi - lo, 1e-9))
+    return np.clip(g, 0, 255, out=g).astype(np.uint8)
