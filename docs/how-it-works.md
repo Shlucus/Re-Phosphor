@@ -62,19 +62,24 @@ Long averages are clean but smear anything that moves. So every spot of the pict
 
 All of this is a running update, so it keeps up on a Raspberry Pi CM4.
 
+## 5. Draw what lies between the samples
+
+At 800x600 an RTL-SDR takes one sample every 16 pixels. Drawn as they are, the samples make wide blocks.
+But the averaged wave has a limited bandwidth, so its values between two samples can be calculated. This
+has to happen before the wave is turned into a strength, because that step loses the phase the
+calculation needs.
+
+By default the picture shows the strength of the wave at every spot. Two colors can be equally strong and
+still differ in phase, and then text disappears into its page. The phase view finds the most common value
+on the screen, takes it as the background, and shows how far every spot is from it.
+
 ## The pictures in the README
 
 They come from real recordings of one monitor at 800x600, made with an RTL-SDR about 2 ft from the cable
-(520.2 MHz) and about 12 ft from it (280.2 MHz). The recordings were replayed through the live averaging.
-Two things differ from what version 0.1.0 shows live:
-
-- The replay used the development version, which reads the signal between two samples. That stops the
-  picture from wobbling sideways, and it can average a faint picture for longer than 30 seconds.
-- The demo and the 12 ft picture are drawn smoothly between samples. The averaged wave has a limited
-  bandwidth, so its values between two samples can be calculated instead of guessed. The live window
-  still draws each sample as a block, 16 pixels wide at 800x600, as its screenshots show.
-
-Gray levels are stretched to the full range in all of them. Nothing else was retouched.
+(520.2 MHz) and about 12 ft from it (280.2 MHz). The recordings were replayed through the live averaging,
+and the values between two samples were calculated as described above. The screenshots of the live window
+show exactly what the program draws. The demo and the 12 ft picture were drawn by a separate script that
+stretches the gray levels a little more. Nothing else was retouched.
 
 ## Color (experimental)
 

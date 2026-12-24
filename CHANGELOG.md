@@ -16,7 +16,10 @@ Everything below will be the first release, 0.1.0.
 - Takes out steady tones from other devices.
 - Picks frequency and gain again when the signal fades.
 - Window with a radio graph, clarity bars for every frequency, and controls for band, gain and averaging.
-- Heat colors and inverted colors.
+- Phase view, heat colors and inverted colors.
+- Calculates the values between two samples, so the picture has no blocks.
+- Averages faint pictures for up to two minutes.
+- Says so when the radio is unplugged or the page is empty, and follows a monitor that changes its mode.
 - RTL-SDR support. HackRF and SoapySDR radios are supported in code but not tested on the device.
 - `rephos scan` lists the screens in reach. Recordings can be replayed in place of a radio.
 - `install.sh` for Linux, with a menu icon.
@@ -24,6 +27,7 @@ Everything below will be the first release, 0.1.0.
 ### Offline pipeline
 
 - Capture, raster, stack and restore stages with cached results and SHA-256 hashes of every file.
+- `raster.method: live` turns a real recording into one clear picture with the lock of the live view.
 - Restoring with the pretrained Deep-TEMPEST network.
 - Simulation of what an HDMI cable leaks, for tests and training.
 

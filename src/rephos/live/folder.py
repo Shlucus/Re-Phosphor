@@ -26,9 +26,8 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import cv2
 import numpy as np
-from scipy.fft import fft2, irfft2
+from scipy.fft import fft, fft2, ifft, irfft2, next_fast_len
 
 from rephos.raster.fold import fold
 
@@ -37,7 +36,7 @@ def cu8_to_complex(buf: bytes | np.ndarray) -> np.ndarray:
     """Interleaved unsigned 8-bit I/Q (rtl_sdr format) -> complex64."""
     a = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
     a -= 127.5
-    return (a[0::2] + 1j * a[1::2]).astype(np.complex64)
+    return a[:len(a) // 2 * 2].view(np.complex64)
 
 
 def envelope(iq: np.ndarray) -> np.ndarray:
@@ -664,6 +663,8 @@ class _Slice:
 
 def _wsum2c(z: np.ndarray, h: int, w: int) -> np.ndarray:
     """Sum of the wrapped h x w window centred on each element."""
+    import cv2  # slow to load, and only the strength view needs it
+
     up, left = h // 2, w // 2
     around = cv2.copyMakeBorder(z, up, h - 1 - up, left, w - 1 - left, cv2.BORDER_WRAP)
     out = cv2.boxFilter(around, -1, (w, h), normalize=False, anchor=(0, 0),
@@ -741,6 +742,20 @@ def active_view(img: np.ndarray, width: int, height: int, h_total: int, v_total:
     return out[:height, : max(1, int(round(c * width / h_total)))]
 
 
+def finer(raster: np.ndarray, k: int) -> np.ndarray:
+    """The complex raster with k bins for every one. It is one long signal, so what lies between two
+    bins is known. Take the strength only after this: it has more detail than the bins can hold."""
+    if k == 1:
+        return raster
+    n = next_fast_len(raster.size)         # a few samples from the start follow the end
+    spec = fft(np.resize(raster, n))
+    wide = np.zeros(n * k, spec.dtype)
+    wide[:(n + 1) // 2] = spec[:(n + 1) // 2]
+    wide[-(n // 2):] = spec[-(n // 2):]
+    wide *= k
+    return ifft(wide, overwrite_x=True)[:raster.size * k].reshape(raster.shape[0], -1)
+
+
 class CropLock:
     """Debounced blanking position: a new origin must repeat `confirm` times before it is used.
 
@@ -781,6 +796,8 @@ def deinterfere(fold_img: np.ndarray, peak: float = 8.0) -> np.ndarray:
     while a crop smears it over many. Spectral bins more than `peak` x the median of their 5x5
     neighbourhood are zeroed, except where content lives in a line-wide or column-wide shape
     (|fx| <= 2, or fy = 0: vertical bars). Two FFTs, ~7 ms for 628 x 264."""
+    import cv2  # slow to load, and only the strength view needs it
+
     x = fold_img.astype(np.float64)
     m = float(x.mean())
     spec = fft2(x - m)

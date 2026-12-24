@@ -15,6 +15,7 @@ Everything is a running update on one raster, so it costs far less than solving 
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Callable
 
@@ -110,7 +111,8 @@ class ClearFolder:
         self.match, self.hold = 0j, 0.0
         self.ring: deque[tuple[np.ndarray, float]] = deque(maxlen=max(self.SPANS))
         self.held: list[np.ndarray] = []
-        self.calm = np.ones((self.vt, self.nc), np.float32)
+        self.calm = np.ones((self.vt, self.nc), np.float32)      # 0 where it just changed
+        self.all_calm = True
         m = min(len(s.phase), len(s.full))
         full = list(s.full)[-m:]
         k = np.fft.fftfreq(self.n, 1 / self.n)
@@ -162,7 +164,7 @@ class ClearFolder:
             # itself, where that is not changing. A weak one needs a few pieces for that
             self.match = self.match * self.hold + complex(np.vdot(self.ref, y))
             turn = float(np.angle(self.match))
-            y = y * np.complex64(np.exp(-1j * turn))
+            y *= np.complex64(np.exp(-1j * turn))
             if lock:
                 self.turned += 0.3 * turn
                 self.match *= np.exp(-0.3j * turn)
@@ -171,7 +173,7 @@ class ClearFolder:
             first, last = sum(self.held[:beat // 2]), sum(self.held[beat // 2:])
             d = first - last
             self._beat((first + last) / beat,
-                       float(np.median(power(d)[::2]) / np.log(2)) / beat ** 2, lock)
+                       float(np.median(power(d[::2])) / np.log(2)) / beat ** 2, lock)
             self.held = []
 
     def _beat(self, b: np.ndarray, noise: float, lock: bool) -> None:
@@ -182,8 +184,9 @@ class ClearFolder:
         if self.beats >= 2:
             if lock:
                 self._slide(b)
-            if lock:
-                b = self._carry(b, w)
+                # while nothing moves, every second look is soon enough to see it start
+                if self.layer is not None or self.beats % 2:
+                    b = self._carry(b, w)
             self._change(b, w)
         self.sum += w * b
         self.known += w
@@ -197,7 +200,7 @@ class ClearFolder:
         self.beats += 1
         self.mean = self.sum / self.known
         self.shown = clean(self.mean, 1 / self.known)
-        self.ref = self.shown * self.calm
+        self.ref = self.shown if self.all_calm else self.shown * self.calm
         # one beat brings a strong picture back, a faint one loses half a minute of averaging
         self.wrong = float(np.clip(0.1 * np.var(self.shown) / self.usual, *WRONG))
         # pieces to look at for a phase good to about 0.1 radian
@@ -207,7 +210,9 @@ class ClearFolder:
     def _slide(self, b: np.ndarray) -> None:
         """How far this beat sits beside the picture: the part of the difference that looks like
         the picture's own slope."""
-        g = (np.roll(self.shown, -1, 1) - np.roll(self.shown, 1, 1)) / 2 * self.calm
+        wide = np.concatenate([self.shown[:, -1:], self.shown, self.shown[:, :1]], 1)
+        g = wide[:, 2:] - wide[:, :-2]
+        g *= 0.5 * self.calm
         total = float(np.vdot(g, g).real)
         off = -float(np.vdot(g, b - self.shown).real) / max(total, 1e-30)
         # as much trust as the slope stands out from the noise
@@ -337,8 +342,7 @@ class ClearFolder:
     def _change(self, b: np.ndarray, w: float) -> None:
         """Forget what no longer holds: per tile, the last n beats against all before them."""
         # what the lock's own small errors can do: a little of the level, a little of the slope
-        shown = self._tile(power(self.shown))
-        slope = self._tile(power(np.roll(self.shown, -1, 1) - np.roll(self.shown, 1, 1)))
+        shown, slope = self._energies(self.shown)
         own = 0.04 ** 2 * shown + 0.06 ** 2 * slope
         known = self._tile(self.known)
         best: np.ndarray | float = 0.0
@@ -361,9 +365,13 @@ class ClearFolder:
             since = np.where((sure > enough) & (sure > best) & old, n, since)
             best = np.maximum(best, sure)
         self.resets = float((since > 0).mean())
-        self.calm += 0.3 * ((since == 0)[self.tile_of] - self.calm)
         if not self.resets:
+            if not self.all_calm:
+                self.calm += 0.3 * (1 - self.calm)
+                self.all_calm = bool(self.calm.min() > 0.999)
             return
+        self.all_calm = False
+        self.calm += 0.3 * ((since == 0)[self.tile_of] - self.calm)
         since = since[self.tile_of]
         for n in self.SPANS:
             hit = since == n
@@ -376,6 +384,15 @@ class ClearFolder:
         """Mean over each few rows."""
         return np.add.reduceat(x, self.tiles, axis=0, dtype=np.result_type(x, np.float32)
                                ) / self.tile_rows
+
+    def _energies(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Power per tile, of x and of its slope along the line."""
+        if compiled is None:
+            return (self._tile(power(x)),
+                    self._tile(power(np.roll(x, -1, 1) - np.roll(x, 1, 1))))
+        out = np.empty((2, len(self.tiles), self.nc), np.float32)
+        compiled.energies(np.ascontiguousarray(x, np.complex64), out[0], out[1], *x.shape, self.TILE)
+        return out[0], out[1]
 
     def _differ(self, x: np.ndarray, y: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
         """x * a - y * b, with a and b per tile."""
@@ -403,13 +420,17 @@ class ClearFolder:
         stats = (self._tile(power(d)) * sure,
                  power(box(self._tile(d) * np.sqrt(3 * self.tile_rows * sure), (3, 1))))
         out, found = np.zeros(sure.shape, np.float32), np.zeros(len(STEPS))
+        # a few thousand values tell what is normal, taken so that they come from every column
+        every = max(3, np.count_nonzero(on) // 3500)
+        while every > 3 and math.gcd(every, self.nc) > 1:
+            every += 1
         for which, *size, top, low, mid in PATCHES:
             z = box(stats[which], size)
             if size != [1, 1]:
                 z = z / np.maximum(box(on.astype(np.float32), size), 0.3)
             # interference comes in stripes and bursts, so what is normal is read off the calmest
             # part: the blanking alone is more than that
-            a, b = np.percentile(z[on][::3], (5, 15))
+            a, b = np.percentile(z[on][::every], (5, 15))
             z = 1 + (z - max(1.0, float(b) / mid)) / max(1.0, float(b - a) / (mid - low))
             z = np.maximum(z, 1)
             z = 6 / (top - 1 - np.log(top)) * (z - 1 - np.log(z)) * on

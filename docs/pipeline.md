@@ -31,11 +31,23 @@ changes any setting, and `rephos stage stack -c ...` runs a single stage.
 A file from `rtl_sdr` works as it is:
 
 ```bash
-rtl_sdr -f 402.8e6 -s 2.4e6 -n 24000000 data/cap_480p.cu8
+rtl_sdr -f 403e6 -s 2.4e6 -n 24000000 data/cap_480p.cu8
 rephos run -c configs/poc_rtlsdr_480p.yaml --set capture.backend=file_replay \
-  --set capture.source_path=data/cap_480p.cu8 --set stack.n_frames=60
-cat runs/poc_rtlsdr_480p/01_raster/sync_meta.json   # measured refresh rate, offset and lock
+  --set capture.source_path=data/cap_480p.cu8 --set capture.duration_s=null
+cat runs/poc_rtlsdr_480p/01_raster/sync_meta.json   # measured refresh rate, averaging, lock
 ```
+
+`capture.center_freq_hz` must be the frequency the radio was tuned to, and `target` the mode of the
+screen. The picture is `02_stack/stacked.png`. With a faint leak a longer recording gives a clearer one.
+
+`raster.method` picks how the frames are found:
+
+| Method | Use it for |
+|---|---|
+| `live` | real recordings: the lock and averaging of the live view, one clear picture per recording |
+| `gr_tempest` | strong or simulated recordings: single frames with their phase, which the Deep-TEMPEST model expects |
+| `builtin` | simulated recordings and quick tests |
+| `import_frames` | frames another tool has already cut |
 
 Start from `configs/default.yaml`, which has every setting with its default.
 
@@ -60,7 +72,7 @@ rephos demo     -c configs/demo_restore.yaml     # runs/demo_restore/demo.png, s
 
 ```bash
 rephos run -c configs/hackrf_1080p.yaml --set capture.backend=file_replay \
-  --set capture.source_path=data/cap_1080p.cf32 --set stack.n_frames=30
+  --set capture.source_path=data/cap_1080p.cf32
 # runs/hackrf_1080p/03_restore/restored.png
 ```
 

@@ -64,6 +64,7 @@ measured.
 
 | Control | Keys | |
 |---|---|---|
+| Strength / Phase | `p` | Strength shows how strong the signal is at every spot. Phase uses the timing of its waves too: the background is dark, and other colors stand out from it, even equally strong ones |
 | Heat / Gray | `h` | dark is purple, bright is orange and yellow |
 | Invert | `i` | dark becomes bright: light text on a dark page is often easier to make out |
 
@@ -72,7 +73,13 @@ goes for Apply on the **Manual** tab.
 
 Tab hides the strip, and `--no-sidebar` leaves it out.
 
-<img src="images/live-window-heat.png" width="774" alt="The live window with the heat view on">
+<img src="images/live-window-phase.png" width="783" alt="The live window with the phase view on: bright letters on a black page">
+
+*Phase view. A recording from about 2 ft away, replayed.*
+
+<img src="images/live-window-heat.png" width="783" alt="The live window with heat colors on">
+
+*The same recording in heat colors.*
 
 ## Radios
 

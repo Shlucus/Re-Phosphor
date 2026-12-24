@@ -21,16 +21,15 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 
 import numpy as np
-from scipy.fft import fft
 
 from rephos.live.look import Look
-from rephos.live.scan import CLEAR as CLEAR_AT
+from rephos.live.mode import CLEAR as CLEAR_AT
 
 BINS = 1024                     # of the live graph
 PIECES = 16                     # averaged for one look
 AVERAGES_S = (1, 2, 3, 5, 10, 20, 30, 60, 120)
 GAIN_STEP_DB = 4.0
-LONGEST = "1920x1080@59.94"     # name of a screen: there has to be room for it
+LONGEST = "1920x1080@59.94 #2"     # name of a screen: there has to be room for it
 HOLD_S = 3.0                    # an answer to the user stays that long
 LEAST, MOST = 0.005, 10.0       # detail of the shortest and the longest bar
 
@@ -84,6 +83,7 @@ class Status:
     rate_sps: float
     tone_hz: float                  # from the tuned frequency
     samples: np.ndarray = field(repr=False)     # the newest few, for the live graph
+    picture: bool | None = None     # more than chance is inside the frame; None: not known yet
 
 
 @dataclass(frozen=True)
@@ -95,12 +95,20 @@ class Request:
     value: float = 0.0
 
 
+def doing(s: Status) -> str:
+    """The line at the bottom. A signal can be locked and carry no picture: an empty page, or a
+    device that is no screen. How sure the frame around it is would then promise too much."""
+    text = "searching" if not s.locked else "signal locked" if s.picture is None else \
+        f"locked, {100 * s.quality:.0f}% sure" if s.picture else "signal locked, no picture yet"
+    return f"{text}\naveraging {s.seconds:.1f} s, lost {100 * s.lost:.0f}%"
+
+
 def spectrum(x: np.ndarray) -> np.ndarray:
     """Power in dB from the lowest to the highest frequency in `x`, BINS values."""
     n = min(PIECES, len(x) // BINS)
     if n == 0:
         return np.zeros(BINS, np.float32)
-    z = fft(x[:n * BINS].reshape(n, BINS) * np.hanning(BINS).astype(np.float32), axis=1)
+    z = np.fft.fft(x[:n * BINS].reshape(n, BINS) * np.hanning(BINS).astype(np.float32), axis=1)
     p = (z.real ** 2 + z.imag ** 2).mean(0)
     return np.fft.fftshift(10 * np.log10(p + 1e-12))
 
@@ -213,6 +221,7 @@ class Sidebar:
                         ("a", lambda: self.ask("automatic")),
                         ("i", lambda: self.show_as(invert=not self.look.invert)),
                         ("h", lambda: self.show_as(heat=not self.look.heat)),
+                        ("p", lambda: self.show_as(phase=not self.look.phase)),
                         ("<Tab>", self.toggle)):
             root.bind(key, lambda _e, do=do: do())
         root.bind("<Button-1>", self._leave_field, add="+")
@@ -273,6 +282,9 @@ class Sidebar:
         self._button(row, "Save picture", lambda: self.answer(save()))
 
     def _picture_page(self, page, _save) -> None:
+        row = self._row(page, "Signal")
+        self.strength = self._button(row, "Strength", lambda: self.show_as(phase=False))
+        self.phase = self._button(row, "Phase", lambda: self.show_as(phase=True))
         row = self._row(page, "Colors")
         self.grey = self._button(row, "Gray", lambda: self.show_as(heat=False))
         self.heat = self._button(row, "Heat", lambda: self.show_as(heat=True))
@@ -336,8 +348,10 @@ class Sidebar:
         self.pages[name].place(relwidth=1, relheight=1)
 
     def show_as(self, **change: bool) -> None:
-        """invert, heat: what is not named stays as it is."""
+        """invert, heat, phase: what is not named stays as it is."""
         look = replace(self.look, **change)
+        self._paint(self.strength, chosen=not look.phase)
+        self._paint(self.phase, chosen=look.phase)
         self._paint(self.grey, chosen=not look.heat)
         self._paint(self.heat, chosen=look.heat)
         self._paint(self.invert, chosen=look.invert)
@@ -478,8 +492,7 @@ class Sidebar:
         if not self.visible:
             return
         if time.monotonic() > self.held:
-            self.say(f"{'locked' if s.locked else 'searching'}, {100 * s.quality:.0f}% sure\n"
-                     f"averaging {s.seconds:.1f} s, lost {100 * s.lost:.0f}%")
+            self.say(doing(s))
         new = spectrum(s.samples)
         self.level = new if self.level is None else self.level + 0.3 * (new - self.level)
         h = self.live.winfo_height()

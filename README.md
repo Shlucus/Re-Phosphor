@@ -91,6 +91,8 @@ nothing to tune by hand.
   readable.
 - **Every part of the picture has its own averaging time.** A still area keeps getting cleaner. An area
   that changes starts over at once, and scrolled content takes its average along.
+- **It uses the phase, not only the strength.** Two colors can leak equally strongly and still differ in
+  the timing of their waves. The phase view shows how far each spot is from the background in both.
 - **It removes other devices.** Steady tones from power supplies and other electronics are taken out
   before averaging.
 - **It estimates color from more than one frequency.** This part is experimental. It needs a test card
@@ -100,7 +102,7 @@ nothing to tune by hand.
 
 ## The live window
 
-<img src="docs/images/live-window.png" width="774" alt="The live window: the picture on the left, a radio graph and controls on the right">
+<img src="docs/images/live-window.png" width="783" alt="The live window: the picture on the left, a radio graph and controls on the right">
 
 *A recording from about 2 ft away, replayed. Only two frequencies were recorded, so only two have a bar.*
 

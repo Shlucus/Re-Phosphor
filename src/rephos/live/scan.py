@@ -28,7 +28,7 @@ from scipy.fft import fft, ifft, next_fast_len
 from scipy.ndimage import convolve1d
 
 from rephos.live.folder import active_view, cu8_to_complex
-from rephos.live.mode import COMMON_MODES, Timing, known_timings
+from rephos.live.mode import CLEAR, COMMON_MODES, Timing, known_timings
 from rephos.live.still import (
     CarrierFinder,
     Notch,
@@ -48,7 +48,6 @@ PLENTY = 4.0            # detail that makes a better frequency not worth looking
 BESIDE = 0.08           # radios are noisy at their exact centre: tune this far next to a tone
 THROUGH = 0.8, 0.25     # share of the multiples that come through close by, and far away
 MIDDLE_HZ = 420e6       # a leak is most likely to carry far around here
-CLEAR = 0.8             # detail x seconds of averaging at which big text reads well
 TONE_S = 0.3            # a tone and its copies stand out in this much signal
 LOOK_S = 0.5            # and the detail of the picture is known to about 0.05 in this much
 ROUGH = 0.025           # / seconds of listening: how far chance moves the detail
@@ -80,6 +79,7 @@ class Screen:
     others: list[str] = field(default_factory=list)     # modes with the same totals
     twice: bool = False             # still there on a second listen
     chased: bool = False            # looked for at other multiples after one clear tone
+    number: int = 1                 # among those with the same name
 
     @property
     def pixel_clock_hz(self) -> float:
@@ -127,16 +127,27 @@ class Spectrum:
         z = fft(x * hann(len(x)), n)
         p = z.real ** 2 + z.imag ** 2
         self.fs, self.n, self.df = fs, n, fs / n
+        self.plain = p
         wide = max(1, round(6 / self.df) | 1)      # a tone may wander a little while we listen
         if wide > 1:
             p = convolve1d(p, np.full(wide, 1 / wide, np.float32), mode="wrap")
         cell = max(64, int(3000 / self.df))
         cells = n // cell
-        floor = np.median(p[:cells * cell].reshape(cells, cell), axis=1)
+        # with neighbours averaged already, every second one says the same
+        floor = np.median(p[:cells * cell].reshape(cells, cell)[:, ::min(2, wide)], axis=1)
         floor = convolve1d(floor, np.ones(5) / 5, mode="wrap") + 1e-30
-        floor = np.interp(np.arange(n), (np.arange(cells) + 0.5) * cell, floor)
+        # and straight lines from the middle of one cell to the next
+        at = np.arange(cell, dtype=np.float32) / cell
+        lines = floor[:-1, None] + np.diff(floor)[:, None] * at
+        first = cell // 2
+        ratio = np.empty(n, np.float32)
+        ratio[:first] = p[:first] / floor[0]
+        middle = slice(first, first + lines.size)
+        np.divide(p[middle], lines.ravel(), out=ratio[middle], casting="same_kind")
+        ratio[middle.stop:] = p[middle.stop:] / floor[-1]
+        ratio += 1e-9
         # one very strong tone must not pass for a row of copies
-        self.power = np.log(p / floor + 1e-9).astype(np.float32)
+        self.power = np.log(ratio, out=ratio)
         self.level = np.minimum(self.power, 4.0)
 
     def tones(self, freq_hz: float, timing: Timing, harmonic: int, ppm: float, span_ppm: float,
@@ -154,7 +165,7 @@ class Spectrum:
             f = tone + m * line
             if f[0] < -EDGE * self.fs or f[-1] > EDGE * self.fs:
                 continue
-            total += self.level[np.rint(f / self.df).astype(np.int64) % self.n]
+            total += self.level[np.rint(f / self.df).astype(np.intp)]       # below 0: from the end
             used += 1
         if used < 4:
             return []
@@ -164,7 +175,7 @@ class Spectrum:
         score = (total - mid) / spread
         if only is not None:
             score[np.abs(tone - middle) > max(only * 1e-6 * carrier, 2 * self.df)] = -np.inf
-        power = self.power[np.rint(tone / self.df).astype(np.int64) % self.n]
+        power = self.power[np.rint(tone / self.df).astype(np.intp)]
         out: list[Tone] = []
         # the frame rate puts weaker copies beside every tone: they are not other screens
         beside = 25 * timing.refresh_hz
@@ -271,18 +282,21 @@ def plan(timings: dict[str, Timing], fs: float, low_hz: float, high_hz: float) -
     gains = [(inside * w).astype(np.float32) @ of for w in ways]        # (centres, timings)
     missed = [np.zeros(len(names)) for _ in ways]
     left = np.ones(len(keys), bool)
+    owner = np.array([names[n] for n, _ in keys])
+    # what each centre adds for each timing. A hop changes that for its own few timings only
+    adds = [(1 - np.exp(g)) * weight for g in gains]
     hops: list[Hop] = []
     while left.any():
-        worth = sum(((1 - np.exp(g)) * (weight * np.exp(m))).sum(1)
-                    for g, m in zip(gains, missed, strict=True))
-        i = int(worth.argmax())
+        i = int(sum(a.sum(1) for a in adds).argmax())
         hit = inside[i] & left
         if not hit.any():
             break
         left[hit] = False
-        for w, g, m in zip(ways, gains, missed, strict=True):
+        mine = np.unique(owner[hit])
+        for w, g, m, a in zip(ways, gains, missed, adds, strict=True):
             m += w[hit] @ of[hit]
-            g -= (inside[:, hit] * w[hit]).astype(np.float32) @ of[hit]
+            g[:, mine] -= (inside[:, hit] * w[hit]).astype(np.float32) @ of[np.ix_(hit, mine)]
+            a[:, mine] = (1 - np.exp(g[:, mine])) * (weight[mine] * np.exp(m[mine]))
         hops.append(Hop(float(centres[i]), tuple(keys[j] for j in np.flatnonzero(inside[i]))))
     return hops
 
@@ -324,9 +338,15 @@ class Finder:
         self.low = max(low_hz, getattr(radio, "low_hz", 0))
         self.high = min(high_hz, getattr(radio, "high_hz", math.inf))
         self.log = log or (lambda m: None)
+        if radio is not None and not any(multiples(t, self.low, self.high) for t in self.timings.values()
+                                         if reach(t, radio.rate_sps) > 0):
+            raise ValueError("nothing can be found between "
+                             f"{self.low / 1e6:.0f} and {self.high / 1e6:.0f} MHz "
+                             f"with {radio.rate_sps / 1e6:g} MS/s")
         self.screens: list[Screen] = []
         self.last: tuple[Sighting, np.ndarray] | None = None    # the newest look at a best frequency
         self._going: Iterator[None] | None = None       # a sweep that stopped at a screen
+        self._over = False                  # it ended, but another() has not said so yet
         self._looks = 0                     # that every common mode has had
         self._offered: list[Screen] = []
         self._duds: list[Screen] = []       # offered, but no picture
@@ -356,12 +376,32 @@ class Finder:
               found: Callable[[Screen], None] | None = None, everything: bool = False) -> list[Screen]:
         """The screens in reach, from a new search. The rarer modes are only looked for when no
         common one is there, or with `everything`."""
-        self.screens, self._duds, self._looks = [], [], 0
-        self._going = self._hops(seconds, each, everything)
+        self._restart(seconds, each, everything)
         while self._going is not None:
             self.more(found, thorough=True)
         self.screens = self.confirmed()
         return self.screens
+
+    def _restart(self, seconds: float = TONE_S, each: int = 4, everything: bool = False) -> None:
+        self.screens, self._duds, self._looks, self._over = [], [], 0, False
+        self._going = self._hops(seconds, each, everything)
+
+    def again(self, gone: Screen) -> Iterator[bool]:
+        """A new search because `gone` can't be heard any more, one frequency at a time. True: there
+        it is again. It is listened for all the time, a search alone would take long to come by."""
+        likely = sorted(gone.sightings.values(), key=_promise)[:3]
+        self._restart()
+        n = 0
+        while self._looks < 2 and self._next() is not None:
+            n += 1
+            if n % 8 == 0:
+                heard: dict[int, Sighting] = {}
+                for s in likely:
+                    self._hear(s.harmonic, gone, heard)
+                if sum(s.score for s in heard.values()) > SURE:
+                    yield True
+                    return
+            yield False
 
     @property
     def unfinished(self) -> bool:
@@ -396,16 +436,17 @@ class Finder:
     def another(self, pause: bool = False) -> Screen | None:
         """The next screen, sweeping no further than it takes to find one. None: that was all, or
         with pause, every common mode was looked at twice and the search is still `unfinished`."""
-        if self._going is None:
+        if self._going is None and not self._over:
             self._going, self._offered, self._looks = self._hops(TONE_S, 4, False), [], 0
         self._duds = list(self._offered)
         while True:
             if pause and self._looks >= 2:
                 return None
-            swept = self._next() is None
+            swept = self._over or self._next() is None
             new = [s for s in self.confirmed()
                    if not any(s is o or s.name == o.name and abs(s.ppm - o.ppm) < SAME_PPM
                               for o in self._offered) and (swept or not self._undecided(s))]
+            self._over = swept and bool(new)
             if new:
                 self._offered.append(max(new, key=lambda s: max(x.power for x in s.sightings.values())))
                 return self._offered[-1]
@@ -440,8 +481,6 @@ class Finder:
                     if looks >= enough and (group is rest or self._settled(everything)):
                         job = None
                         break
-                if len(x) == 0:
-                    return
                 been.add(hop.freq_hz)
                 job = self._beside.submit(self.look, x, freq, gain, hop.targets)
             if job is not None:
@@ -705,12 +744,12 @@ class Finder:
     def _probe(self, x: np.ndarray, h: int, freq_hz: float, gain_db: float, screen: Screen
                ) -> tuple[Sighting | None, np.ndarray]:
         fs = self.radio.rate_sps
-        tones = Spectrum(x[:int(TONE_S * fs)], fs).tones(freq_hz, screen.timing, h, screen.ppm, 50.0,
-                                                         SAME_PPM)
+        heard = Spectrum(x[:int(TONE_S * fs)], fs)
+        tones = heard.tones(freq_hz, screen.timing, h, screen.ppm, 50.0, SAME_PPM)
         if not tones:
             return None, x
         s = Sighting(h, freq_hz, tones[0].hz, tones[0].score, tones[0].power, gain_db)
-        self._judge(x, s, screen, follow=False)
+        self._judge(x, s, screen, heard)
         return s, x
 
     def _faster(self, screen: Screen, x: np.ndarray) -> bool:
@@ -741,32 +780,40 @@ class Finder:
                 return True
         return False
 
-    def _follow(self, x: np.ndarray, s: Sighting, screen: Screen) -> None:
+    def _follow(self, x: np.ndarray, s: Sighting, screen: Screen) -> Spectrum | None:
         """A radio that warms up moves by a frame-rate step within seconds, and one step beside the
         tone an empty screen looks full of detail."""
+        if len(x) == 0:
+            return None
         fs = self.radio.rate_sps
         ppm = ((s.freq_hz + s.tone_hz) / s.harmonic / screen.timing.pixel_clock_hz - 1) * 1e6
-        for t in Spectrum(x[:int(TONE_S * fs)], fs).tones(s.freq_hz, screen.timing, s.harmonic, ppm,
-                                                       50.0, SAME_PPM) if len(x) else []:
+        heard = Spectrum(x[:int(TONE_S * fs)], fs)
+        for t in heard.tones(s.freq_hz, screen.timing, s.harmonic, ppm, 50.0, SAME_PPM):
             s.tone_hz = t.hz
+        return heard
 
-    def _judge(self, x: np.ndarray, s: Sighting, screen: Screen, follow: bool = True) -> None:
-        if follow:
-            self._follow(x, s, screen)
+    def _judge(self, x: np.ndarray, s: Sighting, screen: Screen, heard: Spectrum | None = None) -> None:
+        """heard: the spectrum of the start of x, if its tone was just read off that."""
+        heard = heard or self._follow(x, s, screen)
         s.detail, name = measure(x, self.radio.rate_sps, s, screen,
-                                 {n: self.timings[n] for n in (screen.name, *screen.others)})
+                                 {n: self.timings[n] for n in (screen.name, *screen.others)}, heard)
         s.looked_s = len(x) / self.radio.rate_sps
         if s.detail > 0.1 and name != screen.name:       # same clock, other picture size
             screen.others = [n for n in (screen.name, *screen.others) if n != name]
             screen.name, screen.timing = name, self.timings[name]
 
 
-def _fold(x: np.ndarray, fs: float, s: Sighting, t: Timing) -> StillFolder | None:
-    """The picture of one screen from a second or so of signal, other devices' tones taken out."""
+def _fold(x: np.ndarray, fs: float, s: Sighting, t: Timing, heard: Spectrum | None = None
+          ) -> StillFolder | None:
+    """The picture of one screen from a second or so of signal, other devices' tones taken out.
+    heard: the spectrum of its first TONE_S, if there is one already."""
     if len(x) < 0.4 * fs:
         return None
     finder = CarrierFinder(fs, s.freq_hz, (s.freq_hz + s.tone_hz) / s.harmonic, t.h_total, t.v_total)
-    finder.push(x[:int(TONE_S * fs)])
+    if heard is None:
+        finder.push(x[:int(TONE_S * fs)])
+    else:
+        finder.power = heard.plain
     folder = StillFolder(fs, s.freq_hz, s.tone_hz, s.harmonic, t.h_total, t.v_total, 60.0)
     folder.push(Notch(fs, finder.others(s.tone_hz)).clean(x))
     if len(folder.z) < 8:
@@ -789,12 +836,12 @@ def proven(detail: float, looked_s: float) -> float:
 
 
 def measure(x: np.ndarray, fs: float, s: Sighting, screen: Screen,
-            sizes: dict[str, Timing] | None = None) -> tuple[float, str]:
+            sizes: dict[str, Timing] | None = None, heard: Spectrum | None = None) -> tuple[float, str]:
     """(detail inside the picture against the noise, both as they are after one second; the mode
     among `sizes` whose blanking fits). The two halves of the signal share no noise, so only what
     is really on the screen survives."""
     t = screen.timing
-    folder = _fold(x, fs, s, t)
+    folder = _fold(x, fs, s, t, heard)
     if folder is None:
         return 0.0, screen.name
     picture = folder.picture()
