@@ -142,10 +142,14 @@ class Rider:
     by frame, and over more frames when it is weak."""
 
     STEP = 250                         # samples turned by the same phase
+    # Hz the tone may be from its home, and the seconds its home takes to follow: a receiver that warms
+    # up drifts slowly. In a fade another device's tone would lead away from there for good
+    REACH, FOLLOW_S = 40.0, 0.8
 
     def __init__(self, fs: float, freq_hz: float, tone_hz: float, harmonic: int, h_total: int,
                  v_total: int, piece_s: float) -> None:
         self.fs, self.freq, self.tone = fs, freq_hz, tone_hz
+        self.home = tone_hz
         self.steps = max(1, round(piece_s * fs / self.STEP))        # per piece
         frame = harmonic * h_total * v_total / (freq_hz + tone_hz)
         self.frame = frame * fs / self.STEP
@@ -189,10 +193,11 @@ class Rider:
             out.append(Piece(y[i * k:(i + 1) * k].ravel(), self.at + i * k * m,
                              self.cycles + turn * i * k * m + float(ends[i]),
                              turn + float(ends[i + 1] - ends[i]) / (k * m)))
-        self._tune(body, _box(seen, max(3, round(self.frame) | 1)))
+        heard = self._tune(body, _box(seen, max(3, round(self.frame) | 1)))
         self.past = seen[:len(self.past) + used][-(size + round(12 * self.frame)):]
         # carry on with a copy that turns as fast as the tone did here
-        speed = float(ends[-1] - ends[0]) / (used * m)
+        took = used * m / self.fs
+        speed = self._leash(float(ends[-1] - ends[0]) / took, took, heard) / self.fs
         gone = turn * used * m
         self.past = self.past * np.exp(2j * np.pi * speed * m * np.arange(-len(self.past), 0))
         self.at += used * m
@@ -204,14 +209,26 @@ class Rider:
         self.left = x[used * m:].copy()
         return out
 
-    def _tune(self, body: np.ndarray, frame: np.ndarray) -> None:
-        """Average over as few frames as give a phase good to about a quarter radian."""
+    def _leash(self, faster: float, seconds: float, heard: bool) -> float:
+        """That change of the tone, in Hz, or the way back home if it leads too far away. heard: there
+        was a tone to go by."""
+        off = self.tone + faster - self.home
+        if abs(off) > self.REACH:
+            return self.home - self.tone
+        if heard:
+            self.home += off * min(1.0, seconds / self.FOLLOW_S)
+        return faster
+
+    def _tune(self, body: np.ndarray, frame: np.ndarray) -> bool:
+        """Average over as few frames as give a phase good to about a quarter radian. True if there is
+        a tone just now."""
         few = body[::8]
         noise = float((few.real ** 2 + few.imag ** 2).mean()) / (self.frame * self.STEP)
         level = float((np.abs(frame) ** 2).mean()) - noise
         self.level += (level - self.level) * (0.3 if self.level else 1)
         self.noise = noise
         self.wide = int(np.clip(np.ceil(8 * noise / max(self.level, noise / 10)), 1, 8))
+        return level > noise
 
 
 def _taps(parts: int = 128, wide: int = 8) -> np.ndarray:

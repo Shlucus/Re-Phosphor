@@ -11,7 +11,7 @@ import pytest
 from rephos.live import LiveConfig, clear, run_clear, still
 from rephos.live.folder import finer
 from rephos.live.run import _ahead
-from rephos.live.still import CarrierFinder, find_steady_blanking
+from rephos.live.still import CarrierFinder, Rider, find_steady_blanking
 
 FS, FREQ, H = 1.0e6, 280.2e6, 7
 HT, VT, W, HGT = 1056, 628, 800, 600
@@ -355,3 +355,17 @@ def test_a_slow_drift_does_not_make_the_picture_jump(c_code, monkeypatch) -> Non
         there = np.exp(2j * np.pi * 0.2 * (np.arange(bins) + 0.5))
         late.append(np.angle(np.vdot(there[50:-200], out[50:-200])) / (2 * np.pi * 0.2))
     assert np.abs(late).max() < 0.02        # bins; the nearest bin would be off by up to 0.5
+
+def test_a_fade_does_not_hand_over_to_another_devices_tone() -> None:
+    """Seen at 240 MHz: ten times stronger, a kilohertz away, and it never came back from there."""
+    fs, tone, rng = 2.5e6, -201150.0, np.random.default_rng(3)
+    rider = Rider(fs, 240.2e6, tone, 6, 1056, 628, 0.02)
+    t, n = np.arange(int(3.2 * fs)) / fs, 250_000
+    ours = 0.03 * np.exp(2j * np.pi * tone * t).astype(np.complex64)
+    ours[int(1.0 * fs):int(2.2 * fs)] = 0
+    x = ours + (0.3 * np.exp(2j * np.pi * (tone + 1085) * t)).astype(np.complex64)
+    x += rng.normal(0, 0.7, (len(t), 2)).astype(np.float32).view(np.complex64)[:, 0]
+    for i in range(0, len(x), n):
+        rider.push(x[i:i + n])
+        assert abs(rider.tone - tone) < 100
+    assert abs(rider.tone - tone) < 2
