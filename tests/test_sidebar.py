@@ -127,13 +127,13 @@ def test_bars_from_before_a_move_look_old_until_measured_again() -> None:
 def test_the_picture_on_show_tells_how_clear_it_is() -> None:
     """On the same scale as the short listen, and next to nothing for an empty page."""
     t = T["800x600@60"]
-    for contrast, low, high in ((0.3, 0.6, 1.7), (0.0, 0.0, 0.0)):
+    for contrast, low, high in ((1.0, 0.6, 1.7), (0.0, 0.0, 0.0)):
         room = Room([("800x600@60", 0.0, {4: (0.2, contrast)})])
         room.tune(160.2e6, 0.0)
         folder = run_clear(LiveConfig(pixel_clock_hz=t.pixel_clock_hz), room,
                            [Window(Strip([], pictures=10**6))], 160.2e6, max_seconds=8.0,
                            log=lambda m: None)
-        s = Sighting(4, 160.2e6, -0.2e6, 20.0)
+        s = Sighting(4, 160.2e6, 4 * t.pixel_clock_hz - 160.2e6, 20.0)
         x = cu8_to_complex(room.read(0.5))
         short = measure(x, FS, s, Screen("800x600@60", t, 0.0))[0]
         if contrast:
