@@ -253,7 +253,7 @@ class ClearFolder:
             self.slips += 1
             return True
         if (self.beats < self.doubt + 10 or alike < 0.4 or self.layer is not None
-                or (by and not side)):
+                or (not side and 2 * self.nc < by < self.n - 2 * self.nc)):
             return False
         self.doubt = self.beats        # it may have happened within this beat: the next one tells
         return True
