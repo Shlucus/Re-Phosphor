@@ -143,6 +143,18 @@ def test_only_tones_of_other_devices_are_taken_out():
             assert finder.others(found) == pytest.approx([other], abs=1)
 
 
+def test_bursts_of_noise_are_not_taken_for_changes():
+    """What runs off the mains is loud 60 times a second, so on nearly the same lines for a while."""
+    x = leak(8, -8)
+    rng = np.random.default_rng(11)
+    loud = (np.arange(len(x)) / FS * 60.0) % 1 < 0.05
+    x[loud] += 2.0 * (rng.standard_normal(loud.sum()) + 1j * rng.standard_normal(loud.sum()))
+    folder, frames = run(x)
+    assert folder.seconds > 6
+    assert float((folder.known < 0.5 * np.median(folder.known)).mean()) < 0.02
+    assert match(frames[-1]) > 0.85
+
+
 def test_a_new_picture_replaces_the_old_one_at_once():
     late = np.roll(screen(), (90, -60), (0, 1))
     _, frames = run(leak(6, 0, shows=lambda t: screen() if t < 4.5 else late))

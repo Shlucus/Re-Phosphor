@@ -107,6 +107,8 @@ class ClearFolder:
         self.speed = np.zeros(2)       # of what moves on the screen, rows and bins per frame
         self.slide, self.offset = s.slide, 0.0
         self.sum = np.zeros((self.vt, self.nc), np.complex64)
+        self.loud = np.ones((len(self.tiles), 1), np.float32)      # noise per tile row, for seconds
+        self.bursts: deque[np.ndarray] = deque(maxlen=max(self.SPANS))      # and in each beat
         self.known = np.zeros((self.vt, self.nc), np.float32)    # 1 / power of its noise
         self.match, self.hold = 0j, 0.0
         self.ring: deque[tuple[np.ndarray, float]] = deque(maxlen=max(self.SPANS))
@@ -172,9 +174,21 @@ class ClearFolder:
         if len(self.held) == beat:
             first, last = sum(self.held[:beat // 2]), sum(self.held[beat // 2:])
             d = first - last
+            self._listen(d)
             self._beat((first + last) / beat,
                        float(np.median(power(d[::2])) / np.log(2)) / beat ** 2, lock)
             self.held = []
+
+    def _listen(self, d: np.ndarray) -> None:
+        """How loud the noise is in each few rows, against the rest: usually, as what a display's own
+        power supply sends out goes with the brightness of the lines on it, and in this beat, as
+        interference also comes in bursts. Either would look like a change. d: noise and what just
+        moved. What moves is seldom three quarters of a line wide, and is let through if it is."""
+        quiet = np.percentile(self._energies(d)[0], 25, axis=1)[:, None]
+        quiet = box(quiet, (3, 1))
+        quiet /= np.median(quiet) + 1e-30
+        self.loud += (quiet - self.loud) / min(self.beats + 1, 40)
+        self.bursts.append(np.minimum(quiet, 2.5 * self.loud))
 
     def _beat(self, b: np.ndarray, noise: float, lock: bool) -> None:
         """noise: power of it in one bin of b. Every beat counts by how quiet it was."""
@@ -199,7 +213,7 @@ class ClearFolder:
         self.ring.append((b, w))
         self.beats += 1
         self.mean = self.sum / self.known
-        self.shown = clean(self.mean, 1 / self.known)
+        self.shown = clean(self.mean, self.loud[self.tile_of] / self.known)
         self.ref = self.shown if self.all_calm else self.shown * self.calm
         # one beat brings a strong picture back, a faint one loses half a minute of averaging
         self.wrong = float(np.clip(0.1 * np.var(self.shown) / self.usual, *WRONG))
@@ -361,7 +375,8 @@ class ClearFolder:
             before = np.maximum(before, 0.5 * w)
             # recent / weight - (total - recent) / before, on tiles of equal age
             d = self._differ(recent, total, 1 / weight + 1 / before, 1 / before)
-            sure, enough = self._surprise(d, old / (1 / weight + 1 / before + own))
+            burst = sum(self.bursts[-i] for i in range(1, n + 1)) / n
+            sure, enough = self._surprise(d, old / (burst / weight + self.loud / before + own))
             since = np.where((sure > enough) & (sure > best) & old, n, since)
             best = np.maximum(best, sure)
         self.resets = float((since > 0).mean())
