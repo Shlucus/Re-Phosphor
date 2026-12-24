@@ -416,6 +416,17 @@ def test_a_short_look_that_came_out_low_gets_a_longer_one() -> None:
     assert sum("longer look" in m for m in said) == 1 and finder.last[0] is best
 
 
+def test_a_fifth_multiple_only_wins_when_the_others_show_next_to_nothing() -> None:
+    def at(h: int, detail: float) -> Sighting:
+        return Sighting(h, h * 40e6, 0.0, 12.0, detail=detail)
+
+    s = Screen("800x600@60", T["800x600@60"], 0.0, sightings={h: at(h, d) for h, d in (
+        (5, 0.60), (8, 0.46), (17, 0.56))})
+    assert s.best.harmonic == 17                  # as it was measured live: 200 MHz broke up
+    s.sightings = {5: at(5, 0.9), 8: at(8, 0.05)}
+    assert s.best.harmonic == 5
+
+
 def test_rare_modes_wait_when_a_screen_is_there_without_a_clear_picture() -> None:
     """Better to show the one that was found than to search on for minutes."""
     room = Room([("800x600@60", 5.0, {7: (0.1, 0.0), 13: (0.1, 0.0)})], high_hz=1000e6)

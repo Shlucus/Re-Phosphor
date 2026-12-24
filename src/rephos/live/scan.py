@@ -53,6 +53,7 @@ LOOK_S = 0.5            # and the detail of the picture is known to about 0.05 i
 ROUGH = 0.025           # / seconds of listening: how far chance moves the detail
 PICTURE = 0.12          # detail that says picture even after a short look
 FAINT = 1.0             # below this detail that is too rough to choose by, so the best ones get
+FIFTH = 0.3             # what detail at every fifth multiple is worth
 READS = 0.4             # detail that is readable within seconds: enough to show a screen at once
 CLOSER = ((2.0, 6), (5.0, 2))       # (seconds, how many): longer looks, until one is clearly best
 
@@ -92,9 +93,11 @@ class Screen:
 
     @property
     def best(self) -> Sighting:
-        """Most picture detail; where none was measured, the clearest tone."""
+        """Most picture detail; where none was measured, the clearest tone. Every fifth multiple leaks
+        little more than the frame around the picture, which rings into it and passes for detail."""
         return max(self.sightings.values(),
-                   key=lambda s: (s.detail is not None, s.detail or 0.0, s.score))
+                   key=lambda s: (s.detail is not None,
+                                  (s.detail or 0.0) * (1.0 if s.harmonic % 5 else FIFTH), s.score))
 
     @property
     def has_picture(self) -> bool:
