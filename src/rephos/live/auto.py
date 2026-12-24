@@ -66,8 +66,8 @@ class Watch:
     RISEN = 4.0         # times the strength it was picked at
     LOCK_S = 20.0       # long enough for a lock on anything that can be shown
 
-    def __init__(self, clock=time.monotonic) -> None:
-        self.clock = clock
+    def __init__(self, clock: Callable[[], float] | None = None) -> None:
+        self.clock = clock or time.monotonic
         self.hold = 10.0                # seconds between two picks, doubled when picking didn't help
         self.start()
 
