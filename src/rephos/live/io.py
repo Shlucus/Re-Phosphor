@@ -150,6 +150,7 @@ class TkSink:
         self.redraw: Callable[[bool], np.ndarray] | None = None
         self.start = None                    # the pages before the first picture
         self._told: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._pages: list = []
         if sidebar:
             # a black picture, so the window doesn't jump when the first real one comes
             self.show(np.zeros((1, 1), np.uint8))
@@ -217,7 +218,7 @@ class TkSink:
         self.start = Start(self._tk, self.root, self.poll,
                            lambda: self.sidebar and self.sidebar.ask("search"))
         # held to the end: Python may clear away what nobody holds on another thread, and Tk can't
-        self._pages = self.start
+        self._pages.append(self.start)
         return self.start
 
     def tell(self, text: str) -> None:
