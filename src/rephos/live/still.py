@@ -91,26 +91,39 @@ class CarrierFinder:
 
     def others(self, tone_hz: float, share: float = 0.01, most: int = 6) -> list[float]:
         """Strong tones of other devices: `share` of the whole noise or more, and not on the
-        frame-rate steps where everything of the picture is."""
-        p, n = self.power, len(self.power)
+        frame-rate steps where everything of the picture is. Taking one of those out takes large
+        areas of the page with it."""
+        n = len(self.power)
         df = self.fs / n
         near = max(1, round(20 / df) | 1)
-        p = convolve1d(p, np.ones(near), mode="wrap")
+        p = convolve1d(self.power, np.ones(near), mode="wrap")
         total = float(np.median(self.power[::7])) * n        # of a million, more than enough
-        frame = (self.freq + tone_hz) / self.harmonic / self.h_total / self.v_total
+        # the tone may have wandered since it was found
+        k = round(tone_hz / df) + np.arange(-near, near + 1)
+        tone = self._centre(float(k[self.power[k % n].argmax()]) * df)
+        frame = (self.freq + tone) / self.harmonic / self.h_total / self.v_total
         out: list[float] = []
         while len(out) < most:
             i = int(p.argmax())
             if p[i] < share * total:
                 break
-            f = (i if i < n // 2 else i - n) * df
-            steps = (f - tone_hz) / frame
-            lines = (f - tone_hz) / (frame * self.v_total)
-            if (abs(steps - round(steps)) * frame > max(3.0, 2 * df)
+            f = self._centre((i if i < n // 2 else i - n) * df)
+            steps = (f - tone) / frame
+            lines = (f - tone) / (frame * self.v_total)
+            if (abs(steps - round(steps)) * frame > max(2.5, 1.5 * df)
                     and abs(lines - round(lines)) * self.v_total > 0.7):
                 out.append(f)
             p[np.arange(i - round(60 / df), i + round(60 / df) + 1) % n] = 0
         return out
+
+    def _centre(self, f: float) -> float:
+        """Where within 10 Hz of f the power is. The strongest place of a wide sum is anywhere
+        around a sharp tone."""
+        n = len(self.power)
+        df = self.fs / n
+        k = round(f / df) + np.arange(-round(10 / df), round(10 / df) + 1)
+        p = self.power[k % n]
+        return float((k * p).sum() / p.sum()) * df
 
 
 class Piece(NamedTuple):

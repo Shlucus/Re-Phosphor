@@ -126,6 +126,23 @@ def test_a_tone_stronger_than_all_the_noise_is_taken_out():
     assert match(frames[-1]) > 0.8
 
 
+def test_only_tones_of_other_devices_are_taken_out():
+    """The picture's own lines are a whole number of frame rates from its tone, however they fall
+    on the steps of the spectrum. One of another device can be a few Hz beside such a place."""
+    n, rng = 1_500_000, np.random.default_rng(5)
+    frame, t = 40e6 / HT / VT, np.arange(n) / FS
+    for tone in (-202078.3, -200921.1):
+        rate = (FREQ + tone) / (H * 40e6) * frame
+        other = tone + 7 * rate - 4
+        x = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / 2 ** 0.5
+        for f in [tone + k * rate for k in (-3, -2, 0, 3, 4)] + [other]:
+            x += 0.2 * np.exp(2j * np.pi * (f * t + rng.random()))
+        finder = CarrierFinder(FS, FREQ, 40e6, HT, VT)
+        finder.push(x.astype(np.complex64))
+        for found in (tone - 8, tone, tone + 8):         # it wanders after it was found
+            assert finder.others(found) == pytest.approx([other], abs=1)
+
+
 def test_a_new_picture_replaces_the_old_one_at_once():
     late = np.roll(screen(), (90, -60), (0, 1))
     _, frames = run(leak(6, 0, shows=lambda t: screen() if t < 4.5 else late))
