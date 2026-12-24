@@ -186,6 +186,12 @@ class Rider:
         turns = np.unwrap(np.angle(smooth[:used + 1])) / (2 * np.pi)
         if self.angle is not None:
             turns += round(self.angle - turns[0])
+        heard = self._tune(body, _box(seen, max(3, round(self.frame) | 1)))
+        took = used * m / self.fs
+        faster = float(turns[min(used, len(turns) - 1)] - turns[0]) / took
+        speed = self._leash(faster, took, heard) / self.fs
+        if abs(speed * self.fs - faster) > 1e-9:    # those turns are another tone's: they would move
+            turns[:] = turns[0] if self.angle is None else self.angle       # the picture sideways
         y = turned(body[:used], fine, steps[:used] * np.exp(-2j * np.pi * turns[:used]))
         out, k = [], self.steps
         ends = turns[np.minimum(np.arange(count + 1) * k, len(turns) - 1)]
@@ -193,11 +199,8 @@ class Rider:
             out.append(Piece(y[i * k:(i + 1) * k].ravel(), self.at + i * k * m,
                              self.cycles + turn * i * k * m + float(ends[i]),
                              turn + float(ends[i + 1] - ends[i]) / (k * m)))
-        heard = self._tune(body, _box(seen, max(3, round(self.frame) | 1)))
         self.past = seen[:len(self.past) + used][-(size + round(12 * self.frame)):]
         # carry on with a copy that turns as fast as the tone did here
-        took = used * m / self.fs
-        speed = self._leash(float(ends[-1] - ends[0]) / took, took, heard) / self.fs
         gone = turn * used * m
         self.past = self.past * np.exp(2j * np.pi * speed * m * np.arange(-len(self.past), 0))
         self.at += used * m

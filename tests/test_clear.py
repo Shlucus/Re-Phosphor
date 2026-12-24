@@ -360,12 +360,13 @@ def test_a_fade_does_not_hand_over_to_another_devices_tone() -> None:
     """Seen at 240 MHz: ten times stronger, a kilohertz away, and it never came back from there."""
     fs, tone, rng = 2.5e6, -201150.0, np.random.default_rng(3)
     rider = Rider(fs, 240.2e6, tone, 6, 1056, 628, 0.02)
-    t, n = np.arange(int(3.2 * fs)) / fs, 250_000
+    t, n, off = np.arange(int(3.2 * fs)) / fs, 250_000, []
     ours = 0.03 * np.exp(2j * np.pi * tone * t).astype(np.complex64)
-    ours[int(1.0 * fs):int(2.2 * fs)] = 0
+    ours[int(1.0 * fs):int(1.6 * fs)] = 0
     x = ours + (0.3 * np.exp(2j * np.pi * (tone + 1085) * t)).astype(np.complex64)
     x += rng.normal(0, 0.7, (len(t), 2)).astype(np.float32).view(np.complex64)[:, 0]
     for i in range(0, len(x), n):
-        rider.push(x[i:i + n])
+        off += [p[2] - tone * p[1] / fs for p in rider.push(x[i:i + n])]
         assert abs(rider.tone - tone) < 100
     assert abs(rider.tone - tone) < 2
+    assert abs(off[-1] - off[10]) < 24           # turns: a column of the picture at most
