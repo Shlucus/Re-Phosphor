@@ -171,9 +171,19 @@ class Frame:
     # visible characters as (n, 5) [label, x0, y0, x1, y1] in target-grid coordinates
     weight: np.ndarray | None = None
     chars: np.ndarray | None = None
+    # a real recording brings its own noise: (K, H, bins) short averages, `clean` is their mean
+    slices: np.ndarray | None = None
 
 
 OUT_UP = 4      # the network outputs this many columns per fold bin
+
+
+def content(rgb: np.ndarray) -> np.ndarray:
+    """(h, w) in [0, 1]: how far each pixel is from the screen's dominant grey."""
+    grey = rgb.astype(np.float32).mean(axis=2)
+    vals, counts = np.unique(grey.astype(np.uint8), return_counts=True)
+    dev = np.abs(grey - float(vals[np.argmax(counts)]))
+    return dev / max(float(dev.max()), 48.0)
 
 
 def make_frame(rng: np.random.Generator, spec: FoldSimSpec | None = None,
@@ -203,11 +213,7 @@ def make_frame(rng: np.random.Generator, spec: FoldSimSpec | None = None,
         rgb, chars, stroke_size = random_desktop(rng, h, w, glyphs=True, simple=simple)
     else:
         rgb = random_desktop(rng, h, w, simple=simple)
-    grey = rgb.astype(np.float32).mean(axis=2)
-    vals, counts = np.unique(grey.astype(np.uint8), return_counts=True)
-    bg = float(vals[np.argmax(counts)])               # the screen's dominant grey
-    dev = np.abs(grey - bg)
-    target = dev / max(float(dev.max()), 48.0)
+    target = content(rgb)
     k = int(rng.choice(spec.harmonics))
     z = leak(rgb, k, LaneModel.random(rng, harmonics=(k,)))
     sig = 0.35 * pps

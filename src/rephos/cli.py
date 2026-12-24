@@ -462,7 +462,8 @@ def cmd_train_fold(args) -> int:
                          reader_steps=args.reader_steps, small_text=args.small_text,
                          pool=args.pool, screens=args.screens,
                          screens_share=args.screens_share,
-                         screens_holdout=args.screens_holdout, simple=args.simple,
+                         screens_holdout=args.screens_holdout, recordings=args.recordings,
+                         recordings_share=args.recordings_share, simple=args.simple,
                          average=args.average)
     train_foldnet(spec, args.out)
     print(f"wrote {args.out}")
@@ -673,6 +674,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="share of training screens taken from --screens")
     sp.add_argument("--screens-holdout", type=float, default=0.2,
                     help="share of the apps in --screens never trained on, for testing")
+    sp.add_argument("--recordings", metavar="DIR",
+                    help="folder of real recordings of known screens (.npz) to train on")
+    sp.add_argument("--recordings-share", type=float, default=0.5,
+                    help="share of all training frames taken from --recordings")
     sp.add_argument("--simple", type=float, default=0.35,
                     help="share of the drawn screens that are plain patterns or big text")
     sp.add_argument("--average", type=float, default=0.999,

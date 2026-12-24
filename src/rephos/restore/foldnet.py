@@ -34,6 +34,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from rephos.restore.foldsim import OUT_UP, FoldSimSpec, make_frame, noisy_slices
+from rephos.restore.recordings import RecordingLibrary
 from rephos.restore.screens import ScreenLibrary
 
 
@@ -154,6 +155,8 @@ class FoldTrainSpec:
     screens: str | None = None   # folder of real screenshots (rephos.restore.screens)
     screens_share: float = 0.6   # share of training screens taken from it
     screens_holdout: float = 0.2  # share of its apps left out, for testing
+    recordings: str | None = None  # folder of real recordings (rephos.restore.recordings)
+    recordings_share: float = 0.5  # share of all training frames taken from it
     simple: float = 0.35         # share of the drawn screens that are plain patterns, big text
     average: float = 0.999       # the saved weights are a running mean over ~1/(1-x) steps
     small_text: float = 32.0     # text below this size (px) weighs up to 4x (0 = off)
@@ -162,7 +165,7 @@ class FoldTrainSpec:
 def _sample(rng: np.random.Generator, fr, spec: FoldTrainSpec, sim: FoldSimSpec):
     """One training crop: (input, target, weight, chars). chars (n, 6) = [x0, y0, x1, y1,
     label, mirrored] of the characters fully inside the crop, on its target grid."""
-    sl = noisy_slices(rng, fr.clean, spec.slices, sim)
+    sl = fr.slices if fr.slices is not None else noisy_slices(rng, fr.clean, spec.slices, sim)
     stats = frame_stats(sl.mean(axis=0))                     # whole-frame scaling
     h, nb = fr.clean.shape
     ch, cw = spec.crop
@@ -206,9 +209,12 @@ class _Stream(torch.utils.data.IterableDataset):
         glyphs = spec.read_weight > 0 or spec.small_text > 0
         library = (ScreenLibrary(spec.screens, test_share=spec.screens_holdout)
                    if spec.screens else None)
+        real = RecordingLibrary(spec.recordings) if spec.recordings else None
 
         def frame():
             while True:
+                if real is not None and rng.random() < spec.recordings_share:
+                    return real.draw(rng, spec.slices)
                 fr = make_frame(rng, sim, bins=(max(spec.crop[1], 128), 320), glyphs=glyphs,
                                 small_text=spec.small_text or 1.0, screens=library,
                                 screens_share=spec.screens_share, simple=spec.simple)
