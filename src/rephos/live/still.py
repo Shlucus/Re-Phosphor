@@ -335,12 +335,16 @@ class StillFolder:
 
     def _sharpness(self, z: np.ndarray, t: np.ndarray, k: np.ndarray, slides: np.ndarray
                    ) -> np.ndarray:
-        turns = np.exp(-2j * np.pi / self.n * np.outer(t, k) * (slides[1] - slides[0]))
-        x = z * np.exp(-2j * np.pi / self.n * slides[0] * np.outer(t, k))
+        """How well the pieces fit each other at each slide. Two pieces are compared whatever turn all
+        their terms share: when the tone's phase is a little off, or the page changes, that turn grows
+        with time, and where one side of the spectrum is stronger it looks like a slide."""
+        turns = np.exp(-2j * np.pi / self.n * np.outer(t, k) * (slides[1] - slides[0])
+                       ).astype(np.complex64)
+        x = (z * np.exp(-2j * np.pi / self.n * slides[0] * np.outer(t, k))).astype(np.complex64)
         out = np.empty(len(slides))
         for i in range(len(slides)):
-            s = x.sum(0)
-            out[i] = np.vdot(s, s).real
+            pairs = np.abs(x @ np.conj(x.T))
+            out[i] = pairs.sum() - np.trace(pairs)
             x *= turns
         return out
 

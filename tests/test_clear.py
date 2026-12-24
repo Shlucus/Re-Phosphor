@@ -104,6 +104,20 @@ def test_lost_samples_do_not_break_it():
     assert match(frames[-1]) > 0.8
 
 
+def test_a_turn_that_all_terms_share_is_not_a_slide():
+    """The tone's phase can be off by more and more, from another tone beside it or a new page."""
+    folder = still.StillFolder(FS, FREQ, H * 40e6 * (1 - 4e-6) - FREQ + 150, H, HT, VT)
+    folder.push(leak(1.2, 0, drift=0.0, wander=0.0).astype(np.complex64))
+    folder.solve()
+    slide, folder.known = folder.slide, None
+    one_side = folder.k.ravel() < 0
+    for i, z in enumerate(folder.z):
+        z.reshape(-1)[one_side] *= 3                  # as a colour's edges can be
+        z.reshape(-1)[folder.k.ravel() != 0] *= np.exp(0.12j * i)
+    folder.solve()
+    assert folder.slide == pytest.approx(slide, abs=0.3)
+
+
 def test_noise_alone_does_not_lock():
     rng = np.random.default_rng(3)
     x = rng.standard_normal(int(6 * FS)) + 1j * rng.standard_normal(int(6 * FS))
