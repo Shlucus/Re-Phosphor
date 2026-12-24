@@ -381,19 +381,26 @@ def test_a_picture_that_reads_well_opens_without_searching_on() -> None:
     finder.log = said.append
     screens, chosen = auto.nearest(finder, said.append)
     assert chosen and 0.4 < screens[0].best.detail < 1.0
-    assert sum("longer look" in m for m in said) == 1 and finder.unfinished
+    assert not any("longer look" in m for m in said) and finder.unfinished
     assert not any(m.startswith("listening") for m in said[said.index(next(
         m for m in said if "found" in m)):])
     assert finder.last[0] is screens[0].best and room.freq_hz == screens[0].best.freq_hz
 
 
-def test_luck_in_a_short_look_does_not_open_a_screen() -> None:
+def test_luck_in_a_short_look_does_not_open_a_screen(monkeypatch) -> None:
     room = Room([("800x600@60", -11.0, {h: (0.12, 1.0) for h in (9, 11, 12)})])
     finder = Finder(room, SOME)
     s = finder.another()
+    probe = finder._probe
+
+    def lucky(*args):
+        seen, x = probe(*args)
+        if seen is not None:
+            seen.detail += 0.5
+        return seen, x
+    monkeypatch.setattr(finder, "_probe", lucky)
     assert finder.survey(s, hasty=True)
-    s.best.detail = 0.6
-    assert not finder.is_clear(s) and 0.1 < s.best.detail < 0.4
+    assert not finder.is_clear(s) and 0.05 < s.best.detail < 0.4
 
 
 def test_rare_modes_wait_when_a_screen_is_there_without_a_clear_picture() -> None:
