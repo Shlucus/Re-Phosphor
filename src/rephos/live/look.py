@@ -5,7 +5,8 @@ then `heat` gives every brightness its colour, dark purple to bright yellow. So 
 heat picture with the dark parts of the screen glowing. The picture itself stays grey underneath, and
 any setting can be changed on it at once, also while it stands still.
 
-`phase` says which grey picture that is: how strong the signal is, or rephos.live.phase."""
+`phase` says which grey picture that is: how strong the signal is, or rephos.live.phase. The second
+is the usual one: more of its contrast is the page's, above all on dark pages."""
 
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ HEAT = ((0, (36, 8, 78)), (64, (112, 22, 138)), (128, (204, 50, 96)), (192, (250
 class Look:
     invert: bool = False
     heat: bool = False
-    phase: bool = False
+    phase: bool = True
 
     def paint(self, grey):
         """A PIL picture of mode L, coloured. The one given is left as it is."""
