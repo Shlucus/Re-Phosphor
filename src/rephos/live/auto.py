@@ -52,9 +52,6 @@ def describe(s: Screen) -> str:
     return text
 
 
-TRIES = 3           # to hear the screen on show again, before looking for all screens
-
-
 class Watch:
     """Decides from the strength of the leak's tone when it is time to pick again."""
 
@@ -327,7 +324,6 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         tell_sinks(m)
 
     def progress(m: str) -> None:
-        gone = misses >= TRIES
         sys.stderr.write(f"\r{m:70s}")
         sys.stderr.flush()
         tell_sinks(m)
@@ -337,8 +333,8 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             sidebar.looking(m, radio.freq_hz)
         for s in sinks:
             if hasattr(s, "note"):
-                s.note(f"{shown.screen.name} is gone: switched off, or too far away\n{m}" if gone else
-                       f"signal lost: move the antenna closer\n{m}" if lost else m)
+                s.note(f"{shown.screen.name} is gone: too far away, switched off or changed\n{m}"
+                       if lost else m)
         idle()
 
     def idle() -> None:
@@ -351,7 +347,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         if shown is not None and asked is not None and asked.what != "average":
             raise Interrupted
 
-    lost, shown, misses = False, None, 0
+    lost, shown = False, None
     finder.log, radio.idle = progress, idle
     partial = False                          # stopped at the first screen: there may be more
 
@@ -448,20 +444,29 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         watch, before = Watch(), None
 
     def look_again() -> bool:
-        """The screen on show stays silent: a new search, in case it was switched off or changed to
-        another mode. Back to it as soon as it is heard. Otherwise on to one with a picture that was
-        not there before, or was gone too: a monitor may change its mode back. Is one of them there."""
+        """The screen on show is silent: a new search, in case it was switched off or changed to
+        another mode. Back to it as soon as it is heard. Otherwise on to one that was not there before,
+        or was gone too: a monitor may change its mode back. The first with a clear picture, or else
+        the clearest. Is one of them there."""
         nonlocal screens, at, shown, partial
         old, new = shown.screen, []
         log(f"{old.name} is gone, looking for all screens")
-        for back in finder.again(old):
-            if back:
-                return shown.survey(True)
         gone[:] = [o for o in gone if any(o is s for s in screens) and o is not old]
         stayed = [o for o in screens if not any(o is g for g in gone)]
-        for s in finder.confirmed():
-            if not any(same(s, o) for o in stayed) and finder.survey(s) and s.has_picture:
+        for s in finder.again(old):
+            if s is old:
+                return shown.survey(True)
+            if not any(same(s, o) for o in stayed) and finder.survey(s, hasty=True):
                 new.append(s)
+                if (s.best.detail or 0.0) >= FAINT:
+                    break
+        else:
+            for s in new:
+                finder.closer(s)
+            new = [s for s in new if s.has_picture]
+        # a neighbour's screen may be clear too: only leave once the old one is silent everywhere
+        if new and shown.survey(True):
+            return True
         partial = finder.unfinished
         if not new:
             return False
@@ -501,7 +506,8 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
                 act(asked)
             s = shown.screen
             heard = shown.by_hand is not None or known or shown.survey(moved, few=few)
-            if not heard and misses + 1 >= TRIES:
+            if not heard:
+                lost = True
                 heard = look_again()
                 s = shown.screen
         except Interrupted:
@@ -511,14 +517,12 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         sys.stderr.write("\n")
         few, lost = False, not heard
         if lost:
-            misses += 1
             log(f"can't hear {s.name} any more, looking again")
             if end is not None and time.monotonic() > end:
                 return s
             todo = wish()
             continue
         moved = known = False
-        misses = 0
         best = shown.at
         now = (best.harmonic, best.gain_db)
         watch.picked(better=now != before)

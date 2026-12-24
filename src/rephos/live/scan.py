@@ -386,22 +386,33 @@ class Finder:
         self.screens, self._duds, self._looks, self._over = [], [], 0, False
         self._going = self._hops(seconds, each, everything)
 
-    def again(self, gone: Screen) -> Iterator[bool]:
-        """A new search because `gone` can't be heard any more, one frequency at a time. True: there
-        it is again. It is listened for all the time, a search alone would take long to come by."""
+    def again(self, gone: Screen) -> Iterator[Screen]:
+        """A new search because `gone` can't be heard any more: the screens as they turn up, `gone`
+        itself when it is there again. It is listened for in between, so that it need not wait for
+        its turn. Ends once every common mode was looked at twice."""
         likely = sorted(gone.sightings.values(), key=_promise)[:3]
         self._restart()
-        n = 0
-        while self._looks < 2 and self._next() is not None:
+        told: list[Screen] = []
+        n, more = 0, True
+        while more:
+            more = self._looks < 2 and self._next() is not None
             n += 1
-            if n % 8 == 0:
+            back = False
+            if likely and n % 8 == 0:
                 heard: dict[int, Sighting] = {}
-                for s in likely:
-                    self._hear(s.harmonic, gone, heard)
-                if sum(s.score for s in heard.values()) > SURE:
-                    yield True
-                    return
-            yield False
+                self._hear(likely[n // 8 % len(likely)].harmonic, gone, heard)
+                back = any(s.score > SURE for s in heard.values())
+            for s in self.confirmed():
+                if any(s is o for o in told) or more and self._undecided(s):
+                    continue
+                told.append(s)
+                if s.name == gone.name and abs(s.ppm - gone.ppm) < SAME_PPM:
+                    back = True
+                else:
+                    yield s
+            if back:
+                yield gone
+                return
 
     @property
     def unfinished(self) -> bool:
