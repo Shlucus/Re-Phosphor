@@ -23,6 +23,7 @@ from rephos.live.radio import RadioStopped
 from rephos.live.run import LiveConfig, run_clear, sidebar_of
 from rephos.live.scan import (
     BESIDE,
+    FAINT,
     SAME_PPM,
     SURE,
     Finder,
@@ -59,6 +60,10 @@ class Watch:
     GOOD = 0.5          # picture quality worth staying for: looking elsewhere makes it stand still
     GONE = 0.15         # of its usual strength: what is on show is only the average from before
     FADED = "the signal faded"
+    WORSE = "the picture got lost"
+    STRONGER = "the signal is much stronger now"
+    LOST = 0.25         # of the clearest this picture was
+    RISEN = 4.0         # times the strength it was picked at
     LOCK_S = 20.0       # long enough for a lock on anything that can be shown
 
     def __init__(self, clock=time.monotonic) -> None:
@@ -68,8 +73,25 @@ class Watch:
 
     def start(self) -> None:
         self.began = self.locked = self.clock()
-        self.usual = 0.0
+        self.usual = self.first = 0.0
+        self.clear = 0.0                # the most detail the picture had here
+        self.dipped = False
         self.faint_since: float | None = None
+        self.poor_since: float | None = None
+
+    def _poor(self, folder, strength: float) -> str:
+        """The tone alone does not tell: with the antenna at another place it can be as strong as
+        before, and the picture be at other frequencies. Without a fade only a picture that is gone
+        altogether counts, as a darker page has less detail too."""
+        if folder.looks < 3:
+            return ""
+        detail = proven(folder.detail, folder.looked_s)
+        self.clear = max(self.clear, detail)
+        if detail >= FAINT:
+            return ""
+        if self.clear and detail < (self.LOST * self.clear if self.dipped else 1e-9):
+            return self.WORSE
+        return self.STRONGER if strength > self.RISEN * self.first else ""
 
     def again(self, folder) -> str:
         """Why to pick again, or an empty string."""
@@ -81,8 +103,16 @@ class Watch:
         rider = folder.start.rider
         strength = max(rider.level, 0.0) / max(rider.noise, 1e-30)
         if now - self.began < 3.0 or self.usual == 0.0:
-            self.usual = max(self.usual, strength)
+            self.usual = self.first = max(self.usual, strength)
             return ""
+        if strength <= self.FADE * self.usual:
+            self.dipped = True
+        elif why := self._poor(folder, strength):
+            self.poor_since = self.poor_since or now
+            if now - self.poor_since > self.PATIENCE_S and now - self.began > self.hold:
+                return why
+        else:
+            self.poor_since = None
         if folder.quality > self.GOOD and self.GONE < strength / self.usual <= self.FADE:
             self.faint_since = None
             return ""
@@ -570,7 +600,8 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             todo = why[0]
         else:
             log(f"{why[0]}: picking the frequency again")
-            moved, few = why[0] == Watch.FADED, bool(why[1])
+            moved = why[0] in (Watch.FADED, Watch.WORSE, Watch.STRONGER)
+            few = bool(why[1]) and why[0] == Watch.FADED
 
 
 def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: float,

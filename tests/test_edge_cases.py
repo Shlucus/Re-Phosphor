@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import socket
+import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,8 +14,8 @@ from test_sidebar import Strip, Window
 from test_start import window  # noqa: F401
 
 from rephos import cli
-from rephos.live import auto, start
-from rephos.live.radio import Found, RadioStopped, Recordings
+from rephos.live import auto, run, start
+from rephos.live.radio import Found, RadioStopped, Recordings, RtlTcpRadio
 from rephos.live.scan import Finder, Screen, Sighting
 from rephos.live.sidebar import Status, doing
 
@@ -129,6 +132,8 @@ def test_back_to_the_choice_of_radio_when_it_stops(window, monkeypatch) -> None:
     monkeypatch.setattr(auto, "run_auto", run)
     assert cli.main(["live"]) == 0
     assert problems[0] == "" and "plugged in" in problems[1] and closed == ["rtl:0"]
+    assert len(window._pages) == 2               # let go of on another thread, the first one crashes Tk
+    monkeypatch.undo()                           # holds on to the window
 
 
 def test_a_range_without_any_multiple_is_an_error_and_not_an_empty_room() -> None:
@@ -261,3 +266,97 @@ def test_a_radio_that_warms_up_does_not_lose_the_screen(monkeypatch) -> None:
     shown = [m for m in said if m.startswith("showing")]
     assert "120.2 MHz" in shown[0] and "160.2 MHz" in shown[-1]
     assert not any(m.startswith("can't hear") for m in said)
+
+
+# ---- the picture goes away though the signal does not
+
+
+class Folder:
+    """What Watch looks at, a quarter of a second at a time."""
+
+    locked, quality, looks, looked_s = True, 0.9, 20, 7.0
+
+    def __init__(self) -> None:
+        self.now, self.detail = 0.0, 3.0
+        self.start = SimpleNamespace(rider=SimpleNamespace(level=10.0, noise=1.0))
+
+    def watch(self, w: auto.Watch, seconds: float, level: float = 10.0, detail: float = 3.0) -> str:
+        self.start.rider.level, self.detail = level, detail
+        for _ in range(int(4 * seconds)):
+            self.now += 0.25
+            if why := w.again(self):
+                return why
+        return ""
+
+
+def test_a_picture_that_is_lost_after_a_walk_is_looked_for_again() -> None:
+    f = Folder()
+    w = auto.Watch(clock=lambda: f.now)
+    assert f.watch(w, 20) == ""
+    assert f.watch(w, 2, level=0.1) == ""                  # out of reach for a moment
+    assert f.watch(w, 20) == ""                            # back, as good as before
+    assert f.watch(w, 20, detail=0.3) == w.WORSE           # as strong as before, but hardly a picture
+    w.picked(better=False)
+    assert f.watch(w, 60, detail=0.3) == ""                # that is all there is: leave it alone
+
+
+def test_a_page_with_less_on_it_is_no_reason_to_look_elsewhere() -> None:
+    f = Folder()
+    w = auto.Watch(clock=lambda: f.now)
+    assert f.watch(w, 20) == "" and f.watch(w, 60, detail=0.3) == ""
+    assert f.watch(w, 20, detail=0.0) == w.WORSE           # nothing at all is
+
+
+def test_a_band_picked_from_far_away_is_picked_again_close_by() -> None:
+    f = Folder()
+    w = auto.Watch(clock=lambda: f.now)
+    assert f.watch(w, 20, level=1.0, detail=0.1) == ""
+    assert f.watch(w, 20, level=8.0, detail=0.1) == w.STRONGER
+    w.picked(better=True)
+    assert f.watch(w, 20, level=1.0, detail=2.0) == "" and f.watch(w, 20, level=8.0, detail=2.0) == ""
+
+
+def test_the_window_says_when_the_radio_falls_silent(monkeypatch) -> None:
+    """The stick is out, but its program keeps the connection open for some seconds."""
+    room = Room([(NAME, 0.0, {3: (0.3, 1.0)})], high_hz=190e6)
+    real, count = room.chunks, [0]
+
+    def chunks(nbytes: int):
+        for b in real(nbytes):
+            count[0] += 1
+            if count[0] == 20:
+                time.sleep(0.6)
+                return
+            yield b
+
+    room.chunks, room.realtime = chunks, True
+    monkeypatch.setattr(run, "SILENT_S", 0.2)
+    view = SimpleNamespace(notes=[], poll=lambda: True, show=lambda g: True)
+    view.note = view.notes.append
+    room.tune(120.2e6, 40.0)
+    run.run_clear(auto.config_for(screen(0.0), run.LiveConfig(), FS), room, [view], 120.2e6,
+                  log=lambda m: None)
+    assert "nothing comes from the radio" in view.notes
+
+
+def test_a_silent_rtl_tcp_is_given_up_soon(monkeypatch) -> None:
+    server = socket.create_server(("127.0.0.1", 0))
+    kept = []
+
+    def serve() -> None:
+        c, _ = server.accept()
+        kept.append(c)
+        c.sendall(b"RTL0" + bytes(8))
+
+    threading.Thread(target=serve, daemon=True).start()
+    monkeypatch.setattr(RtlTcpRadio, "SILENT_S", 0.2)
+    radio = RtlTcpRadio(1e6, address=f"127.0.0.1:{server.getsockname()[1]}")
+    try:
+        radio.tune(100e6, 40.0)
+        began = time.monotonic()
+        with pytest.raises(RadioStopped):
+            radio.read(0.1)
+        assert time.monotonic() - began < 2
+    finally:
+        radio.close()
+        server.close()
