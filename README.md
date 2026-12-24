@@ -103,7 +103,7 @@ together:
 
 | Control | Keys | |
 |---|---|---|
-| Strength / Phase | `p` | Strength shows how strong the signal is at every spot. Phase uses the timing of its waves too: the background is dark, and everything of another color stands out, also where it is equally strong |
+| Strength / Phase | `p` | Strength shows how strong the signal is at every spot. Phase uses the timing of its waves too: the background is dark, and everything of another color stands out, also where it is equally strong. The window opens with Phase. A white page looks black in it: Invert turns that round |
 | Heat / Gray | `h` | dark is purple, bright is orange and yellow |
 | Invert | `i` | dark becomes bright: light text on a dark page is often easier to make out |
 

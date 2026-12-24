@@ -430,8 +430,8 @@ def test_colours_change_at_once_and_are_saved(window, tmp_path, monkeypatch) -> 
 
 def test_phase_shows_at_once_and_keeps_the_colours(window) -> None:
     bar, asked = window.sidebar, []
-    bar.show_as(phase=True)                          # before there is any picture
-    bar.show_as(phase=False)
+    assert bar.look.phase and window.look.phase      # how the window opens
+    bar.show_as(phase=False)                         # before there is any picture
 
     def redraw(phase: bool) -> np.ndarray:
         asked.append(phase)
@@ -512,7 +512,7 @@ def test_keys_change_the_colours(window) -> None:
     window.root.focus_force()
     window.poll()
     for key, look in (("i", Look(True)), ("h", Look(True, True)), ("i", Look(False, True)),
-                      ("p", Look(False, True, True)), ("p", Look(False, True))):
+                      ("p", Look(False, True, False)), ("p", Look(False, True, True))):
         window.root.event_generate(f"<Key-{key}>")
         window.poll()
         assert window.sidebar.look == look
