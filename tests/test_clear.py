@@ -157,6 +157,19 @@ def test_only_tones_of_other_devices_are_taken_out():
             assert finder.others(found) == pytest.approx([other], abs=1)
 
 
+def test_a_tone_much_stronger_than_the_leak_is_never_the_picture():
+    """Wherever another device's tone falls, now and then that is on a step of the frame rate."""
+    n, rng, tone = 1_500_000, np.random.default_rng(6), -201157.5
+    rate = (FREQ + tone) / (H * 40e6) * 40e6 / HT / VT
+    other, t = tone + 123 * rate - 1.2, np.arange(n) / FS
+    x = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / 2 ** 0.5
+    for f, size in ((tone, 0.2), (tone + 5 * rate, 0.15), (tone + VT * rate, 0.5), (other, 1.6)):
+        x += size * np.exp(2j * np.pi * f * t)
+    finder = CarrierFinder(FS, FREQ, 40e6, HT, VT)
+    finder.push(x.astype(np.complex64))
+    assert finder.others(tone) == pytest.approx([other], abs=1)
+
+
 def test_bursts_of_noise_are_not_taken_for_changes():
     """What runs off the mains is loud 60 times a second, so on nearly the same lines for a while."""
     x = leak(8, -8)

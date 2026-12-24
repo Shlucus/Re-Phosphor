@@ -92,7 +92,8 @@ class CarrierFinder:
     def others(self, tone_hz: float, share: float = 0.01, most: int = 6) -> list[float]:
         """Strong tones of other devices: `share` of the whole noise or more, and not on the
         frame-rate steps where everything of the picture is. Taking one of those out takes large
-        areas of the page with it."""
+        areas of the page with it. But no part of a picture is much stronger than the leak's own
+        tone, so one that is only happens to be on a step."""
         n = len(self.power)
         df = self.fs / n
         near = max(1, round(20 / df) | 1)
@@ -101,6 +102,7 @@ class CarrierFinder:
         # the tone may have wandered since it was found
         k = round(tone_hz / df) + np.arange(-near, near + 1)
         tone = self._centre(float(k[self.power[k % n].argmax()]) * df)
+        own = float(p[k % n].max())
         frame = (self.freq + tone) / self.harmonic / self.h_total / self.v_total
         out: list[float] = []
         while len(out) < most:
@@ -110,7 +112,7 @@ class CarrierFinder:
             f = self._centre((i if i < n // 2 else i - n) * df)
             steps = (f - tone) / frame
             lines = (f - tone) / (frame * self.v_total)
-            if (abs(steps - round(steps)) * frame > max(2.5, 1.5 * df)
+            if ((abs(steps - round(steps)) * frame > max(2.5, 1.5 * df) or p[i] > 4 * own)
                     and abs(lines - round(lines)) * self.v_total > 0.7):
                 out.append(f)
             p[np.arange(i - round(60 / df), i + round(60 / df) + 1) % n] = 0
