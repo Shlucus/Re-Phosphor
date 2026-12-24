@@ -35,7 +35,7 @@ class ClearFolder:
     TILE = 4                       # rows that are judged together
     LOOKS = 20                     # at how clear the picture is, that count: about as long as
                                    # a faint one is averaged
-    STAYS, SAME = 0.9, 0.75        # how alike a beat and the picture are where they fit
+    STAYS, SAME = 0.9, 0.5        # how alike a beat and the picture are where they fit
     CLEAR = 20                     # detail this far above the noise needs no longer average
 
     def __init__(self, fs: float, freq_hz: float, tone_hz: float, harmonic: int, h_total: int,
@@ -55,7 +55,7 @@ class ClearFolder:
         self.noise = self.usual = 0.0
         self.beats = 0
         self.resets = 0.0
-        self.slips, self.mixed = 0, False       # samples lost without a word; maybe just now
+        self.slips, self.doubt = 0, -99         # samples lost without a word; beat it last seemed so
         self.wrong = WRONG[0]          # of the changes that are found, how many may be noise
         self.detail = self.looked_s = 0.0       # what look() found, and in how much signal
         self.looks = 0
@@ -236,7 +236,6 @@ class ClearFolder:
         heard = float(np.vdot(now, now).real) - self.noise * self.n
         # too faint to tell, or still in its place
         if energy < 60 * self.noise or abs(np.vdot(ref, now)) > self.STAYS * energy:
-            self.mixed = False
             return False
         match = ifft(fft(now.ravel()) * np.conj(fft(ref.ravel())))
         by = int(np.abs(match).argmax())
@@ -250,12 +249,13 @@ class ClearFolder:
             wide = self.n * self.BEAT / (self.beat_s * self.fs)
             self.offset += round((self.n - by) / wide) * wide
             self.turned += float(np.angle(match[by]))
-            self.match, self.mixed = 0j, False
+            self.match = 0j
             self.slips += 1
             return True
-        if self.mixed or alike < 0.4 or self.layer is not None or (by and not side):
+        if (self.beats < self.doubt + 10 or alike < 0.4 or self.layer is not None
+                or (by and not side)):
             return False
-        self.mixed = True              # it may have happened within this beat: the next one tells
+        self.doubt = self.beats        # it may have happened within this beat: the next one tells
         return True
 
     def _all_moved(self, now: np.ndarray, ref: np.ndarray, by: int, turn: complex) -> bool:
