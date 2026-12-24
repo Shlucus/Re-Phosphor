@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 import time
 from types import SimpleNamespace
@@ -243,7 +244,7 @@ def test_a_fainter_signal_with_a_good_picture_is_left_alone() -> None:
     now = [0.0]
 
     class Folder:
-        locked, quality = True, 0.8
+        locked, quality, looks = True, 0.8, 0
         start = SimpleNamespace(rider=SimpleNamespace(level=10.0, noise=1.0))
 
     def watch(seconds: float) -> str:
@@ -345,6 +346,8 @@ def window():
         pytest.skip(str(e))
     yield w
     w.close()
+    del w
+    gc.collect()                             # here, not on a thread of the next test: Tk breaks
 
 
 def tuning(**kw) -> Tuning:

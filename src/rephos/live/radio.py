@@ -154,6 +154,8 @@ def _exactly(read: Callable[[int], bytes], n: int) -> bytes:
 class RtlTcpRadio(Radio):
     """rtl_tcp has no password: keep it on this machine, or reach another one through a tunnel."""
 
+    SILENT_S = 2.0      # rtl_tcp keeps the connection open for seconds after the stick was pulled
+
     def __init__(self, rate_sps: float, address: str | None = None, device: int = 0, ppm: int = 0,
                  wait_s: float = 8.0) -> None:
         super().__init__(rate_sps)
@@ -186,6 +188,7 @@ class RtlTcpRadio(Radio):
         if _exactly(self.sock.recv, 12)[:4] != b"RTL0":
             self.close()
             raise ConnectionError(f"{where[0]}:{where[1]} is not rtl_tcp")
+        self.sock.settimeout(self.SILENT_S)
         self._command(0x02, int(rate_sps))
         self._command(0x05, ppm)
         self._command(0x03, 1)                   # gain set by hand, not by the tuner
