@@ -388,35 +388,6 @@ static PyObject *fold(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
-/* turn(x, out, fine, coarse): out = x * fine[sample in the row] * coarse[row], all complex64 */
-static PyObject *turn(PyObject *self, PyObject *args) {
-    Py_buffer x, out, fine, coarse;
-    N m, n, i, k;
-    int ok;
-    if (!PyArg_ParseTuple(args, "y*w*y*y*", &x, &out, &fine, &coarse)) return NULL;
-    m = fine.len / 8;
-    n = coarse.len / 8;
-    ok = m > 0 && x.len == 8 * m * n && out.len == x.len;
-    if (ok) {
-        Py_BEGIN_ALLOW_THREADS
-        const float *ONLY f = fine.buf, *c = coarse.buf;
-        for (i = 0; i < n; i++) {
-            const float *ONLY v = (const float *)x.buf + 2 * m * i;
-            float *ONLY o = (float *)out.buf + 2 * m * i;
-            float a = c[2 * i], b = c[2 * i + 1];
-            for (k = 0; k < m; k++) {
-                float re = f[2 * k] * a - f[2 * k + 1] * b, im = f[2 * k] * b + f[2 * k + 1] * a;
-                o[2 * k] = v[2 * k] * re - v[2 * k + 1] * im;
-                o[2 * k + 1] = v[2 * k] * im + v[2 * k + 1] * re;
-            }
-        }
-        Py_END_ALLOW_THREADS
-    } else PyErr_SetString(PyExc_ValueError, "turn: sizes do not fit");
-    PyBuffer_Release(&x); PyBuffer_Release(&out); PyBuffer_Release(&fine); PyBuffer_Release(&coarse);
-    if (!ok) return NULL;
-    Py_RETURN_NONE;
-}
-
 /* A row of samples times a tone, two samples at a time. The tone comes as its real parts, each twice,
  * and its imaginary parts, each twice, so that I and Q stay side by side */
 #if defined(__GNUC__)
@@ -425,10 +396,76 @@ static PyObject *turn(PyObject *self, PyObject *args) {
 typedef struct { float v[4]; } Four;
 #endif
 
+/* mean of a row times a tone; how a row gets rid of one; and a row turned */
+static inline void tone_row(const float *v, const float *a, const float *b, float *o, N m) {
+    float s[4] = {0}, t[4] = {0};
+    N k = 0;
+#if defined(__GNUC__)
+    Four p = {0}, q = {0}, p2 = {0}, q2 = {0};
+    for (; k + 8 <= 2 * m; k += 8) {
+        p += FOUR(v + k) * FOUR(a + k);
+        q += FOUR(v + k) * FOUR(b + k);
+        p2 += FOUR(v + k + 4) * FOUR(a + k + 4);
+        q2 += FOUR(v + k + 4) * FOUR(b + k + 4);
+    }
+    p += p2;
+    q += q2;
+    memcpy(s, &p, sizeof s);
+    memcpy(t, &q, sizeof t);
+#endif
+    for (; k < 2 * m; k++) { s[k % 4] += v[k] * a[k]; t[k % 4] += v[k] * b[k]; }
+    o[0] = (s[0] + s[2] - t[1] - t[3]) / m;
+    o[1] = (s[1] + s[3] + t[0] + t[2]) / m;
+}
+
+static inline void less_row(float *ONLY o, const float *ONLY a, const float *ONLY b, float u, float v, N m) {
+    N k = 0;
+#if defined(__GNUC__)
+    const Four p = {u, v, u, v}, q = {v, -u, v, -u};
+    for (; k + 4 <= 2 * m; k += 4)
+        *(Four *)(o + k) -= p * FOUR(a + k) + q * FOUR(b + k);
+#endif
+    for (; k < 2 * m; k += 2) {
+        o[k] -= u * a[k] + v * b[k];
+        o[k + 1] -= v * a[k + 1] - u * b[k + 1];
+    }
+}
+
+static inline void turn_row(const float *ONLY v, float *ONLY o, const float *ONLY f, float a, float b, N m) {
+    N k;
+    for (k = 0; k < m; k++) {
+        float re = f[2 * k] * a - f[2 * k + 1] * b, im = f[2 * k] * b + f[2 * k + 1] * a;
+        o[2 * k] = v[2 * k] * re - v[2 * k + 1] * im;
+        o[2 * k + 1] = v[2 * k] * im + v[2 * k + 1] * re;
+    }
+}
+
+/* turn(x, out, fine, coarse): out = x * fine[sample in the row] * coarse[row], all complex64 */
+static PyObject *turn(PyObject *self, PyObject *args) {
+    Py_buffer x, out, fine, coarse;
+    N m, n, i;
+    int ok;
+    if (!PyArg_ParseTuple(args, "y*w*y*y*", &x, &out, &fine, &coarse)) return NULL;
+    m = fine.len / 8;
+    n = coarse.len / 8;
+    ok = m > 0 && x.len == 8 * m * n && out.len == x.len;
+    if (ok) {
+        Py_BEGIN_ALLOW_THREADS
+        const float *c = coarse.buf;
+        for (i = 0; i < n; i++)
+            turn_row((const float *)x.buf + 2 * m * i, (float *)out.buf + 2 * m * i, fine.buf, c[2 * i],
+                     c[2 * i + 1], m);
+        Py_END_ALLOW_THREADS
+    } else PyErr_SetString(PyExc_ValueError, "turn: sizes do not fit");
+    PyBuffer_Release(&x); PyBuffer_Release(&out); PyBuffer_Release(&fine); PyBuffer_Release(&coarse);
+    if (!ok) return NULL;
+    Py_RETURN_NONE;
+}
+
 /* tones(x, re, im, levels, samples per row): levels[row, tone] = sum over the row of x * tone / samples */
 static PyObject *tones(PyObject *self, PyObject *args) {
     Py_buffer x, re, im, out;
-    N m, n, count, i, j, k;
+    N m, n, count, i, j;
     int ok;
     if (!PyArg_ParseTuple(args, "y*y*y*w*n", &x, &re, &im, &out, &m)) return NULL;
     ok = m > 0 && m % 2 == 0 && x.len % (8 * m) == 0 && re.len % (8 * m) == 0 && im.len == re.len;
@@ -437,31 +474,10 @@ static PyObject *tones(PyObject *self, PyObject *args) {
     ok = ok && out.len == 8 * n * count;
     if (ok) {
         Py_BEGIN_ALLOW_THREADS
-        float by = 1.0f / m;
         for (i = 0; i < n; i++)
-            for (j = 0; j < count; j++) {
-                const float *v = (const float *)x.buf + 2 * m * i, *a = (const float *)re.buf + 2 * m * j,
-                            *b = (const float *)im.buf + 2 * m * j;
-                float *o = (float *)out.buf + 2 * (count * i + j), s[4] = {0}, t[4] = {0};
-#if defined(__GNUC__)
-                Four p = {0}, q = {0}, p2 = {0}, q2 = {0};
-                for (k = 0; k + 8 <= 2 * m; k += 8) {
-                    p += FOUR(v + k) * FOUR(a + k);
-                    q += FOUR(v + k) * FOUR(b + k);
-                    p2 += FOUR(v + k + 4) * FOUR(a + k + 4);
-                    q2 += FOUR(v + k + 4) * FOUR(b + k + 4);
-                }
-                p += p2;
-                q += q2;
-                memcpy(s, &p, sizeof s);
-                memcpy(t, &q, sizeof t);
-#else
-                k = 0;
-#endif
-                for (; k < 2 * m; k++) { s[k % 4] += v[k] * a[k]; t[k % 4] += v[k] * b[k]; }
-                o[0] = (s[0] + s[2] - t[1] - t[3]) * by;
-                o[1] = (s[1] + s[3] + t[0] + t[2]) * by;
-            }
+            for (j = 0; j < count; j++)
+                tone_row((const float *)x.buf + 2 * m * i, (const float *)re.buf + 2 * m * j,
+                         (const float *)im.buf + 2 * m * j, (float *)out.buf + 2 * (count * i + j), m);
         Py_END_ALLOW_THREADS
     } else PyErr_SetString(PyExc_ValueError, "tones: sizes do not fit");
     PyBuffer_Release(&x); PyBuffer_Release(&re); PyBuffer_Release(&im); PyBuffer_Release(&out);
@@ -473,7 +489,7 @@ static PyObject *tones(PyObject *self, PyObject *args) {
  * in place */
 static PyObject *less(PyObject *self, PyObject *args) {
     Py_buffer x, re, im, level;
-    N m, n, count, i, j, k;
+    N m, n, count, i, j;
     int ok;
     if (!PyArg_ParseTuple(args, "w*y*y*y*n", &x, &re, &im, &level, &m)) return NULL;
     ok = m > 0 && m % 2 == 0 && x.len % (8 * m) == 0 && re.len % (8 * m) == 0 && im.len == re.len;
@@ -484,21 +500,153 @@ static PyObject *less(PyObject *self, PyObject *args) {
         Py_BEGIN_ALLOW_THREADS
         for (i = 0; i < n; i++)
             for (j = 0; j < count; j++) {
-                const float *ONLY a = (const float *)re.buf + 2 * m * j,
-                            *ONLY b = (const float *)im.buf + 2 * m * j,
-                            *l = (const float *)level.buf + 2 * (count * i + j);
-                float *ONLY o = (float *)x.buf + 2 * m * i;
-                float u = l[0], v = l[1];
-                for (k = 0; k < 2 * m; k += 4) {       /* I, Q, I, Q */
-                    o[k] -= u * a[k] + v * b[k];
-                    o[k + 1] -= v * a[k + 1] - u * b[k + 1];
-                    o[k + 2] -= u * a[k + 2] + v * b[k + 2];
-                    o[k + 3] -= v * a[k + 3] - u * b[k + 3];
-                }
+                const float *l = (const float *)level.buf + 2 * (count * i + j);
+                less_row((float *)x.buf + 2 * m * i, (const float *)re.buf + 2 * m * j,
+                         (const float *)im.buf + 2 * m * j, l[0], l[1], m);
             }
         Py_END_ALLOW_THREADS
     } else PyErr_SetString(PyExc_ValueError, "less: sizes do not fit");
     PyBuffer_Release(&x); PyBuffer_Release(&re); PyBuffer_Release(&im); PyBuffer_Release(&level);
+    if (!ok) return NULL;
+    Py_RETURN_NONE;
+}
+
+/* row i of 8-bit I, Q, I, Q as floats around zero, less the tones at their levels */
+static void raw_row(const unsigned char *ONLY x, float *ONLY o, const float *re, const float *im,
+                    const float *level, N m, N count) {
+    N j, k;
+    for (k = 0; k < 2 * m; k++) o[k] = x[k] - 127.5f;
+    for (j = 0; j < count; j++) less_row(o, re + 2 * m * j, im + 2 * m * j, level[2 * j], level[2 * j + 1], m);
+}
+
+/* raw_tones(x, re, im, levels, samples per row): as tones(), straight from the 8-bit samples */
+static PyObject *raw_tones(PyObject *self, PyObject *args) {
+    Py_buffer x, re, im, out;
+    N m, n, count, i, j;
+    int ok;
+    float *line = NULL;
+    if (!PyArg_ParseTuple(args, "y*y*y*w*n", &x, &re, &im, &out, &m)) return NULL;
+    ok = m > 0 && m % 2 == 0 && x.len % (2 * m) == 0 && re.len % (8 * m) == 0 && im.len == re.len;
+    n = ok ? x.len / (2 * m) : 0;
+    count = ok ? re.len / (8 * m) : 0;
+    ok = ok && out.len == 8 * n * count && (line = malloc(8 * m));
+    if (ok) {
+        Py_BEGIN_ALLOW_THREADS
+        for (i = 0; i < n; i++) {
+            raw_row((const unsigned char *)x.buf + 2 * m * i, line, NULL, NULL, NULL, m, 0);
+            for (j = 0; j < count; j++)
+                tone_row(line, (const float *)re.buf + 2 * m * j, (const float *)im.buf + 2 * m * j,
+                         (float *)out.buf + 2 * (count * i + j), m);
+        }
+        Py_END_ALLOW_THREADS
+    } else PyErr_SetString(PyExc_ValueError, "raw_tones: sizes do not fit");
+    free(line);
+    PyBuffer_Release(&x); PyBuffer_Release(&re); PyBuffer_Release(&im); PyBuffer_Release(&out);
+    if (!ok) return NULL;
+    Py_RETURN_NONE;
+}
+
+/* raw_turn(x, re, im, levels, out, fine, coarse, samples per row, rows from one to the next): 8-bit
+ * samples less the tones, times fine[sample in the row] * coarse[row], as complex64 */
+static PyObject *raw_turn(PyObject *self, PyObject *args) {
+    Py_buffer x, re, im, level, out, fine, coarse;
+    N m, n, count, i, every;
+    int ok;
+    float *line = NULL;
+    if (!PyArg_ParseTuple(args, "y*y*y*y*w*y*y*nn", &x, &re, &im, &level, &out, &fine, &coarse, &m, &every))
+        return NULL;
+    n = coarse.len / 8;
+    ok = m > 0 && m % 2 == 0 && every > 0 && re.len % (8 * m) == 0 && im.len == re.len
+         && fine.len == 8 * m && out.len == 8 * m * n;
+    count = ok ? re.len / (8 * m) : 0;
+    ok = ok && (n == 0 || (x.len >= 2 * m * ((n - 1) * every + 1)
+                           && level.len >= 8 * count * ((n - 1) * every + 1)))
+         && (line = malloc(8 * m));
+    if (ok) {
+        Py_BEGIN_ALLOW_THREADS
+        for (i = 0; i < n; i++) {
+            raw_row((const unsigned char *)x.buf + 2 * m * i * every, line, re.buf, im.buf,
+                    (const float *)level.buf + 2 * count * i * every, m, count);
+            turn_row(line, (float *)out.buf + 2 * m * i, fine.buf, ((const float *)coarse.buf)[2 * i],
+                     ((const float *)coarse.buf)[2 * i + 1], m);
+        }
+        Py_END_ALLOW_THREADS
+    } else PyErr_SetString(PyExc_ValueError, "raw_turn: sizes do not fit");
+    free(line);
+    PyBuffer_Release(&x); PyBuffer_Release(&re); PyBuffer_Release(&im); PyBuffer_Release(&level);
+    PyBuffer_Release(&out); PyBuffer_Release(&fine); PyBuffer_Release(&coarse);
+    if (!ok) return NULL;
+    Py_RETURN_NONE;
+}
+
+/* pile(total, x, rows, bins, down, right): total += x, moved that far and around the edges */
+static PyObject *pile(PyObject *self, PyObject *args) {
+    Py_buffer total, x;
+    N h, w, down, right, r, c;
+    int ok;
+    if (!PyArg_ParseTuple(args, "w*y*nnnn", &total, &x, &h, &w, &down, &right)) return NULL;
+    ok = h > 0 && w > 0 && total.len == 8 * h * w && x.len == total.len;
+    if (ok) {
+        Py_BEGIN_ALLOW_THREADS
+        N cut = 2 * wrap(right, w);
+        for (r = 0; r < h; r++) {
+            const float *ONLY v = (const float *)x.buf + 2 * w * wrap(r - down, h);
+            float *ONLY o = (float *)total.buf + 2 * w * r;
+            for (c = 0; c < cut; c++) o[c] += v[2 * w - cut + c];
+            for (c = cut; c < 2 * w; c++) o[c] += v[c - cut];
+        }
+        Py_END_ALLOW_THREADS
+    } else PyErr_SetString(PyExc_ValueError, "pile: sizes do not fit");
+    PyBuffer_Release(&total); PyBuffer_Release(&x);
+    if (!ok) return NULL;
+    Py_RETURN_NONE;
+}
+
+/* rather(b, mean, known, along, moved, known there, shown, gain, rows, bins, rows per tile, noise, down,
+ * right): how much better the moved picture explains the beat than the one that stays, per tile */
+static PyObject *rather(PyObject *self, PyObject *args) {
+    Py_buffer v[8];
+    N h, w, tile, down, right, r, c, i;
+    double noise;
+    int ok;
+    if (!PyArg_ParseTuple(args, "y*y*y*y*y*y*y*w*nnndnn", v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6,
+                          v + 7, &h, &w, &tile, &noise, &down, &right)) return NULL;
+    ok = h > 0 && w > 0 && tile > 0 && v[7].len == 4 * ((h + tile - 1) / tile) * w;
+    for (i = 0; i < 7 && ok; i++) ok = v[i].len == (i == 2 || i == 5 ? 4 : 8) * h * w;
+    float *own = malloc((w > 0 ? w : 1) * 2 * sizeof *own);
+    if (ok && own) {
+        Py_BEGIN_ALLOW_THREADS
+        float *there = own + w, u = (float)noise;
+        memset(v[7].buf, 0, v[7].len);
+        for (r = 0; r < h; r++) {
+            const float *ONLY b = (const float *)v[0].buf + 2 * w * r, *ONLY m = (const float *)v[1].buf + 2 * w * r,
+                        *ONLY k = (const float *)v[2].buf + w * r, *ONLY a = (const float *)v[3].buf + 2 * w * r,
+                        *ONLY n = (const float *)v[4].buf + 2 * w * r, *ONLY l = (const float *)v[5].buf + w * r,
+                        *ONLY s = (const float *)v[6].buf + 2 * w * r,
+                        *ONLY z = (const float *)v[6].buf + 2 * w * wrap(r - down, h);
+            float *ONLY g = (float *)v[7].buf + r / tile * w, *ONLY o = own;
+            N cut = wrap(right, w);
+            /* never quite the right place: a tenth of the picture may be off */
+            for (c = 0; c < w; c++) o[c] = 0.01f * (s[2 * c] * s[2 * c] + s[2 * c + 1] * s[2 * c + 1]);
+            for (c = 0; c < w; c++) {
+                N f = c < cut ? w - cut + c : c - cut;
+                there[c] = 0.01f * (z[2 * f] * z[2 * f] + z[2 * f + 1] * z[2 * f + 1]);
+            }
+            for (c = 0; c < w; c++) {
+                float re = b[2 * c] - m[2 * c], im = b[2 * c + 1] - m[2 * c + 1],
+                      x = a[2 * c] - n[2 * c], y = a[2 * c + 1] - n[2 * c + 1];
+                o[c] = u + 1 / k[c] + o[c];
+                there[c] = u + 1 / l[c] + there[c];
+                g[c] += (re * re + im * im) / o[c] - (x * x + y * y) / there[c];
+            }
+            for (c = 0; c < w; c++) g[c] += logf(o[c] / there[c]);
+        }
+        Py_END_ALLOW_THREADS
+    } else if (ok) PyErr_NoMemory();
+    else PyErr_SetString(PyExc_ValueError, "rather: sizes do not fit");
+    ok = ok && own;
+    free(own);
+    for (i = 0; i < 8; i++) PyBuffer_Release(v + i);
     if (!ok) return NULL;
     Py_RETURN_NONE;
 }
@@ -680,6 +828,11 @@ static PyMethodDef methods[] = {
     {"turn", turn, METH_VARARGS, "turn(x, out, fine, coarse)"},
     {"tones", tones, METH_VARARGS, "tones(x, re, im, levels, samples)"},
     {"less", less, METH_VARARGS, "less(x, re, im, levels, samples)"},
+    {"raw_tones", raw_tones, METH_VARARGS, "raw_tones(x, re, im, levels, samples)"},
+    {"raw_turn", raw_turn, METH_VARARGS, "raw_turn(x, re, im, levels, out, fine, coarse, samples, every)"},
+    {"pile", pile, METH_VARARGS, "pile(total, x, rows, bins, down, right)"},
+    {"rather", rather, METH_VARARGS, "rather(b, mean, known, along, moved, known there, shown, gain, "
+                                     "rows, bins, tile, noise, down, right)"},
     {"slope", slope, METH_VARARGS, "slope(shown, calm, b, rows, bins)"},
     {"clean", clean, METH_VARARGS, "clean(x, var, out, rows, bins, levels)"},
     {"surprise", surprise, METH_VARARGS, "surprise(d, sure, out, rows, bins, tile, patches, steps, wrong)"},
@@ -688,6 +841,6 @@ static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_clear", NULL, -1, m
 PyMODINIT_FUNC PyInit__clear(void) {
     PyObject *m = PyModule_Create(&module);
     /* raise it together with C_VERSION in still.py when a function here changes how it is called */
-    if (m && PyModule_AddIntConstant(m, "VERSION", 6) < 0) { Py_DECREF(m); return NULL; }
+    if (m && PyModule_AddIntConstant(m, "VERSION", 7) < 0) { Py_DECREF(m); return NULL; }
     return m;
 }

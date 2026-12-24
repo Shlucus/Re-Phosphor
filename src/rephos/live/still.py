@@ -20,6 +20,7 @@ from __future__ import annotations
 import itertools
 import warnings
 from collections import deque
+from collections.abc import Callable
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -27,7 +28,9 @@ import numpy as np
 from scipy.fft import fft, ifft
 from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, uniform_filter1d
 
-C_VERSION = 6
+from rephos.live.folder import cu8_to_complex
+
+C_VERSION = 7
 try:
     from rephos.live import _clear as compiled
     if getattr(compiled, "VERSION", 0) != C_VERSION:
@@ -169,32 +172,48 @@ class Rider:
         samples += len(self.left)
         self.reset(self.at + samples, self.cycles + (self.angle or 0.0) + self.tone * samples / self.fs)
 
-    def push(self, x: np.ndarray) -> list[Piece]:
-        x = np.concatenate([self.left, x]) if len(self.left) else x
+    def push(self, x: np.ndarray | Raw) -> list[Piece]:
         m, turn = self.STEP, self.tone / self.fs
-        n = len(x) // m
+        kept = 0                        # rows of `left`, when x is still raw
+        if not isinstance(x, Raw):
+            x = np.concatenate([self.left, x]) if len(self.left) else x
+        elif len(self.left) % m:
+            x = np.concatenate([self.left, x.rows()])
+        else:
+            kept = len(self.left) // m
+        raw = isinstance(x, Raw)
+        n = kept + x.n if raw else len(x) // m
         size = max(3, round(self.wide * self.frame) | 1)
         count = (n - size // 2) // self.steps       # pieces that can be finished
         if count < 1:
-            self.left = x.copy()
+            self.left = np.concatenate([self.left, x.rows()]) if raw else x.copy()
             return []
         fine = np.exp(-2j * np.pi * turn * np.arange(m)).astype(np.complex64)
         steps = np.exp(-2j * np.pi * ((self.cycles + turn * m * np.arange(n)) % 1))
-        body = x[:n * m].reshape(n, m)
-        tone = tone_levels(body, fine[:, None])[:, 0] * steps
+        body = self.left.reshape(kept, m) if raw else x[:n * m].reshape(n, m)
+        tone = tone_levels(body, fine[:, None])[:, 0]
+        few = body[::8]
+        if raw:
+            tone = np.concatenate([tone, x.level(fine)])
+            few = np.concatenate([few, x.rows(-kept % 8, 8).reshape(-1, m)])
+        tone = tone * steps
         seen = np.concatenate([self.past, tone])
         smooth = _box(seen, size)[len(self.past):]
         used = count * self.steps
         turns = np.unwrap(np.angle(smooth[:used + 1])) / (2 * np.pi)
         if self.angle is not None:
             turns += round(self.angle - turns[0])
-        heard = self._tune(body, _box(seen, max(3, round(self.frame) | 1)))
+        heard = self._tune(few, _box(seen, max(3, round(self.frame) | 1)))
         took = used * m / self.fs
         faster = float(turns[min(used, len(turns) - 1)] - turns[0]) / took
         speed = self._leash(faster, took, heard) / self.fs
         if abs(speed * self.fs - faster) > 1e-9:    # those turns are another tone's: they would move
             turns[:] = turns[0] if self.angle is None else self.angle       # the picture sideways
-        y = turned(body[:used], fine, steps[:used] * np.exp(-2j * np.pi * turns[:used]))
+        coarse = steps[:used] * np.exp(-2j * np.pi * turns[:used])
+        y = np.empty((used, m), np.complex64)
+        turned(body[:used], fine, coarse[:kept] if raw else coarse, y[:kept] if raw else y)
+        if raw and used > kept:
+            x.turned(fine, coarse[kept:], y[kept:])
         out, k = [], self.steps
         ends = turns[np.minimum(np.arange(count + 1) * k, len(turns) - 1)]
         for i in range(count):
@@ -211,7 +230,8 @@ class Rider:
         # `past` is kept against the new copy, which starts in step with the old one
         self.past = self.past * np.exp(-4j * np.pi * speed * m * np.arange(-len(self.past), 0))
         self.tone += speed * self.fs
-        self.left = x[used * m:].copy()
+        self.left = np.concatenate([self.left[used * m:], x.rows(max(0, used - kept))]) if raw else \
+            x[used * m:].copy()
         return out
 
     def _leash(self, faster: float, seconds: float, heard: bool) -> float:
@@ -224,10 +244,9 @@ class Rider:
             self.home += off * min(1.0, seconds / self.FOLLOW_S)
         return faster
 
-    def _tune(self, body: np.ndarray, frame: np.ndarray) -> bool:
+    def _tune(self, few: np.ndarray, frame: np.ndarray) -> bool:
         """Average over as few frames as give a phase good to about a quarter radian. True if there is
-        a tone just now."""
-        few = body[::8]
+        a tone just now. few: enough of the samples to tell how loud it all is."""
         noise = float((few.real ** 2 + few.imag ** 2).mean()) / (self.frame * self.STEP)
         level = float((np.abs(frame) ** 2).mean()) - noise
         self.level += (level - self.level) * (0.3 if self.level else 1)
@@ -295,16 +314,54 @@ def _parts(fine: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             np.repeat(fine.T.imag, 2, axis=1).astype(np.float32))
 
 
-def turned(x: np.ndarray, fine: np.ndarray, coarse: np.ndarray) -> np.ndarray:
-    """x * fine[sample in the row] * coarse[row]"""
+def turned(x: np.ndarray, fine: np.ndarray, coarse: np.ndarray, y: np.ndarray) -> None:
+    """y = x * fine[sample in the row] * coarse[row]"""
     coarse = coarse.astype(np.complex64)
     if compiled is None:
-        y = x * fine
+        np.multiply(x, fine, out=y)
         y *= coarse[:, None]
-        return y
-    y = np.empty(x.shape, np.complex64)
-    compiled.turn(np.ascontiguousarray(x, np.complex64), y, fine, coarse)
-    return y
+    elif len(x):
+        compiled.turn(np.ascontiguousarray(x, np.complex64), y, fine, coarse)
+
+
+class Raw:
+    """Samples as the radio sends them, in 8 bits, less the tones of other devices. They only become
+    floats, four times as large, a row at a time where they are needed: a small computer spends
+    longer on fetching large arrays than on calculating with them."""
+
+    def __init__(self, x: bytes, m: int, tones: np.ndarray, levels: np.ndarray) -> None:
+        """tones: a column for each, m long; levels: each row's."""
+        self.x, self.m, self.n = np.frombuffer(x, np.uint8), m, len(x) // (2 * m)
+        self.fine, self.parts = tones, _parts(tones)
+        self.levels = np.ascontiguousarray(levels, np.complex64)
+
+    def level(self, fine: np.ndarray) -> np.ndarray:
+        """Mean over each row times this tone."""
+        both = raw_levels(self.x, fine[:, None])[:, 0]
+        return both - self.levels @ (np.conj(self.fine).T @ fine / self.m).astype(np.complex64)
+
+    def rows(self, start: int = 0, every: int = 1) -> np.ndarray:
+        """The samples of every so many rows, one after the other."""
+        out = np.empty((max(0, -((start - self.n) // every)), self.m), np.complex64)
+        self._turn(np.ones(self.m, np.complex64), np.ones(len(out), np.complex64), out, start, every)
+        return out.ravel()
+
+    def turned(self, fine: np.ndarray, coarse: np.ndarray, y: np.ndarray) -> None:
+        """y = the first rows * fine[sample in the row] * coarse[row]"""
+        self._turn(fine, coarse.astype(np.complex64), y)
+
+    def _turn(self, fine, coarse, y, start: int = 0, every: int = 1) -> None:
+        if len(y):
+            compiled.raw_turn(self.x[2 * self.m * start:], *self.parts, self.levels[start:], y, fine,
+                              coarse, self.m, every)
+
+
+def raw_levels(x: np.ndarray, fine: np.ndarray) -> np.ndarray:
+    """tone_levels() straight from 8-bit samples."""
+    m, count = fine.shape
+    out = np.empty((len(x) // (2 * m), count), np.complex64)
+    compiled.raw_tones(x, *_parts(fine), out, m)
+    return out
 
 
 def _box(a: np.ndarray, size: int) -> np.ndarray:
@@ -552,28 +609,43 @@ class Notch:
     def __init__(self, fs: float, tones: list[float]) -> None:
         self.fs, self.tones = fs, list(tones)
 
+    def raw(self, b: bytes) -> np.ndarray | Raw:
+        """clean() for samples straight from the radio, which stay as small as they are if they can."""
+        m, n = self.STEP, len(b) // (2 * self.STEP)
+        if compiled is None or len(b) != 2 * m * n or n < 8:
+            return self.clean(cu8_to_complex(b), keep=False)
+        x = np.frombuffer(b, np.uint8)
+        return Raw(b, m, *self._levels(n, lambda fine: raw_levels(x, fine)))
+
     def clean(self, x: np.ndarray, keep: bool = True) -> np.ndarray:
         """keep: False if nobody needs x as it was."""
         m = self.STEP
         n = len(x) // m
         if not self.tones or n < 8:
             return x
-        size = min(n, max(3, round(self.KEEP * self.fs / m)))
-        f = np.array(self.tones)
-        # all tones in one go: (looks, samples) x (samples, tones) and back
-        fine = np.exp(-2j * np.pi / self.fs * np.outer(np.arange(m), f)).astype(np.complex64)
-        coarse = np.exp(-2j * np.pi * (np.outer(np.arange(n), f * m / self.fs) % 1))
         if keep:
             x = x.copy()
         body = x[:n * m].reshape(n, m)
-        level = tone_levels(body, fine) * coarse
+        take_out(body, *self._levels(n, lambda fine: tone_levels(body, fine)))
+        return x
+
+    def _levels(self, n: int, measure: Callable[[np.ndarray], np.ndarray]
+                ) -> tuple[np.ndarray, np.ndarray]:
+        """The tones, (samples, tones), and how strong each is in each of n rows."""
+        m, f = self.STEP, np.array(self.tones, float)
+        # all tones in one go: (looks, samples) x (samples, tones) and back
+        fine = np.exp(-2j * np.pi / self.fs * np.outer(np.arange(m), f)).astype(np.complex64)
+        if not self.tones:
+            return fine, np.zeros((n, 0), np.complex64)
+        size = min(n, max(3, round(self.KEEP * self.fs / m)))
+        coarse = np.exp(-2j * np.pi * (np.outer(np.arange(n), f * m / self.fs) % 1))
+        level = measure(fine) * coarse
         level = (uniform_filter1d(level.real, size, axis=0, mode="reflect")
                  + 1j * uniform_filter1d(level.imag, size, axis=0, mode="reflect"))
-        take_out(body, fine, level * np.conj(coarse))
         if n > 2 * size:           # follow them when they wander
             turn = np.angle((np.conj(level[:-size]) * level[size:]).sum(0))
             self.tones = list(f + 0.5 * turn * self.fs / (2 * np.pi * size * m))
-        return x
+        return fine, level * np.conj(coarse)
 
 
 def inside(img: np.ndarray) -> np.ndarray:

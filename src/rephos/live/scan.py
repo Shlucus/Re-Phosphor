@@ -902,15 +902,3 @@ def _misfit(picture: np.ndarray, where: tuple[int, int], size: Timing) -> float:
     blank[:size.height, :max(1, round(nc * size.width / size.h_total))] = False
     out, inside = img[blank], img[~blank]
     return float(out.size * np.log(out.var() + 1e-30) + inside.size * np.log(inside.var() + 1e-30))
-
-
-def identify(x: np.ndarray, fs: float, freq_hz: float, timings: dict[str, Timing] | None = None,
-             ppm: float = 100.0) -> Screen | None:
-    """The clearest screen in a piece of signal from one known frequency."""
-    timings = timings or known_timings()
-    finder = Finder(None, timings, gain_db=0.0, ppm=ppm, low_hz=0, high_hz=math.inf)
-    targets = [(n, h) for n, t in timings.items()
-               for h in {max(1, round(freq_hz / t.pixel_clock_hz))}
-               if abs(h * t.pixel_clock_hz - freq_hz) < reach(t, fs)]
-    finder.look(x, freq_hz, 0.0, targets, fs)
-    return max(finder.screens, key=lambda s: s.score, default=None)

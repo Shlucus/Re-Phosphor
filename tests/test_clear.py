@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from rephos.live import LiveConfig, clear, run_clear, still
-from rephos.live.folder import finer
+from rephos.live.folder import cu8_to_complex, finer
 from rephos.live.run import _ahead
 from rephos.live.still import CarrierFinder, Rider, find_steady_blanking
 
@@ -287,14 +287,25 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
     var = rng.uniform(0.2, 2, (h, w)).astype(np.float32)
     tiles = len(folder.tiles), w
     a, b = rng.uniform(0.1, 1, (2, *tiles)).astype(np.float32)
+    tones, levels = noise(250, 3), noise(40, 3)
+    coarse = noise(40)
     signal = noise(3 * h * w)
     piece = still.Piece(signal, 12345, 77.7, 1e-5)
 
     def run():
         total = x.copy()
         clear.add(total, y, 0.37)
+        left, straight = np.ones((40, 250), np.complex64), np.empty((40, 250), np.complex64)
+        still.take_out(left, tones, levels)
+        still.turned(left, tones[:, 0].copy(), coarse, straight)
+        folder.nc = w
+        folder.shown, folder.held = x, [x, y, x, y, x, y]
+        folder.mean, folder.known = 0.9 * x, var
         return (clear.clean(x, var), folder._differ(x, y, a, b), *folder._surprise(x, a),
-                folder.start.raster(piece, 0.6, -2.5), finer(x, 2), finer(x, 4), total)
+                folder.start.raster(piece, 0.6, -2.5), finer(x, 2), finer(x, 4), total,
+                left, straight, still.tone_levels(left, tones), np.array(clear.slope(x, var, y)) / 1e4,
+                folder._along(np.array([1.3, -0.4])),
+                folder._rather(y, x + y, y, 2 * var, 1.7, (-3, 2)) / 100)
 
     fast = run()
     monkeypatch.setattr(clear, "compiled", None)
@@ -306,6 +317,25 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
             assert np.mean(np.abs(f - s) > 0.05 * s + 0.1) < 0.01     # nor percentiles interpolated
         else:
             np.testing.assert_allclose(f, s, atol=2e-4)
+
+
+def test_samples_can_stay_as_the_radio_sent_them() -> None:
+    x = leak(1.0, 0, spur=1.5)
+    raw = Source(x).data.tobytes()
+    size, tone = 2 * 250 * 700, H * 40e6 * (1 - 4e-6) - FREQ + 150
+    out = []
+    for small in (True, False):
+        notch = still.Notch(FS, [5400.0 + H * 40e6 - FREQ])
+        rider = Rider(FS, FREQ, tone, H, HT, VT, 1 / 60)
+        pieces = []
+        for i in range(0, len(raw), size):
+            b = raw[i:i + size]
+            pieces += rider.push(notch.raw(b) if small else notch.clean(cu8_to_complex(b)))
+        out.append(pieces)
+    assert len(out[0]) == len(out[1]) > 40
+    for a, b in zip(*out, strict=True):
+        assert a.at == b.at and abs(a.cycles - b.cycles) < 1e-4
+        np.testing.assert_allclose(a.y, b.y, atol=0.02)
 
 
 def test_ahead_keeps_order_passes_errors_and_stops():

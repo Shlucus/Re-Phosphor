@@ -131,6 +131,9 @@ class ClearFolder:
         # the next piece starts where the last one, moved by the solver, ends
         self.offset = float(s.moved[-1]) + self.slide * s.PIECE_S / 2
         self.turned = float(s.phase[-1])
+        s.full, s.sum, s.half = None, None, []          # tens of MB that nobody needs any more
+        s.z.clear()
+        s.t.clear()
         self.locked = True
 
     def skip(self, samples: int) -> None:
@@ -323,6 +326,9 @@ class ClearFolder:
             sure /= chance
             if sure > best * 1.02:
                 best, shift, along, found = sure, by, x, speed
+                if self.layer is not None and self.followed > 2 and np.abs(
+                        np.array(by) - speed * n * (1 + self.lost)).max() <= 1:
+                    break              # right where it was expected: no better guess to try
                 by = by[0] - self.speed[0] * n * self.lost, by[1] - self.speed[1] * n * self.lost
                 # moving all the time, or read off the middle of the beat, but for the part the
                 # speed made up for
@@ -344,7 +350,6 @@ class ClearFolder:
             self.moves = np.zeros((len(self.tiles), self.nc), np.float32)
         self.speed = found + (0.3 if self.followed > 2 else 1) * (
             np.array(shift) / n / (1 + self.lost) - found)
-        own = (0.1 * np.abs(self.shown)) ** 2
         # never quite the right place: no more of the past than it takes to be clear of the noise
         total, known = (np.roll(x, shift, (0, 1)) for x in self.layer)
         keep = np.minimum(0.95, self.CLEAR / energy / known)
@@ -353,13 +358,7 @@ class ClearFolder:
         total, known = total * keep, known * keep
         moved = total / known
         # who explains it better, spot by spot
-        d = b - self.mean
-        var = 1 / w + 1 / self.known + own
-        stay = power(d) / var + np.log(var)
-        d = along - moved
-        var = 1 / w + 1 / known + np.roll(own, shift, (0, 1))
-        go = power(d) / var + np.log(var)
-        gain = self._tile(stay - go) * self.tile_rows
+        gain = self._rather(b, along, moved, known, w, shift)
         moves = np.clip(0.9 * self.moves + gain, -20, 20)
         spot, around = box(moves, (3, 3)) * 9, box(moves, (15, 9)) * 135
         take = (spot > 9) | ((around > 9) & (spot > -4))
@@ -376,6 +375,23 @@ class ClearFolder:
         for i, (x, v) in enumerate(self.ring):
             self.ring[i] = np.where(take, moved, x), v
         return np.where(take, along, b)
+
+    def _rather(self, b: np.ndarray, along: np.ndarray, moved: np.ndarray, known: np.ndarray, w: float,
+                shift: tuple[int, int]) -> np.ndarray:
+        """How much better the layer that moves explains the beat than the picture does, per tile."""
+        if compiled is not None:
+            out = np.empty((len(self.tiles), self.nc), np.float32)
+            pics = (np.ascontiguousarray(x, t) for x, t in (
+                (b, np.complex64), (self.mean, np.complex64), (self.known, np.float32),
+                (along, np.complex64), (moved, np.complex64), (known, np.float32),
+                (self.shown, np.complex64)))
+            compiled.rather(*pics, out, self.vt, self.nc, self.TILE, 1 / w, *shift)
+            return out
+        own = 0.01 * power(self.shown)          # a tenth of the picture may be off
+        var = 1 / w + 1 / self.known + own
+        stay = power(b - self.mean) / var + np.log(var)
+        var = 1 / w + 1 / known + np.roll(own, shift, (0, 1))
+        return self._tile(stay - power(along - moved) / var - np.log(var)) * self.tile_rows
 
     def _rest(self, b: np.ndarray) -> np.ndarray:
         self.lost += 1
@@ -406,8 +422,11 @@ class ClearFolder:
         n = len(self.held)
         total = np.zeros_like(self.held[0])
         for i, y in enumerate(self.held):
-            by = np.rint(speed * (n - 1 - i)).astype(int)
-            total += np.roll(y, tuple(by), (0, 1)) if by.any() else y
+            by = [int(v) for v in np.rint(speed * (n - 1 - i))]
+            if compiled is not None and y.dtype == np.complex64:
+                compiled.pile(total, np.ascontiguousarray(y), *y.shape, *by)
+            else:
+                total += np.roll(y, by, (0, 1))
         return total / n
 
     def _change(self, b: np.ndarray, w: float) -> None:
