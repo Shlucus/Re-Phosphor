@@ -141,6 +141,9 @@ class TkSink:
         self.label = tk.Label(self.root, background="black", borderwidth=0)
         self.label.pack(side="left", expand=True)
         self.alive = True
+        self._stopped = False
+        self._report = self.root.report_callback_exception
+        self.root.report_callback_exception = self._failed
         self.root.protocol("WM_DELETE_WINDOW", self._closed)
         self.root.bind("<Escape>", lambda _e: self._closed())
         # over the picture: says why it stands still
@@ -160,6 +163,13 @@ class TkSink:
     def _closed(self) -> None:
         self.alive = False
 
+    def _failed(self, kind, value, where) -> None:
+        """Tk only prints what goes wrong in something it calls. Ctrl+C must still end the program."""
+        if issubclass(kind, KeyboardInterrupt):
+            self._stopped = True
+        else:
+            self._report(kind, value, where)
+
     def poll(self) -> bool:
         if self.alive:
             try:
@@ -171,6 +181,9 @@ class TkSink:
                 self.root.update()
             except self._tk.TclError:
                 self.alive = False
+        if self._stopped:
+            self._stopped = False
+            raise KeyboardInterrupt
         return self.alive
 
     def show(self, frame: np.ndarray) -> bool:

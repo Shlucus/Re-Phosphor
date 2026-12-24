@@ -169,3 +169,17 @@ def test_the_dots_move_for_the_user_and_rest_during_the_search(window) -> None:
     window.root.geometry("300x300")              # no room for them: gone, and no error
     drawn(start.STIR_S + 0.3)
     assert pages.art.place is None
+
+
+def test_ctrl_c_ends_the_program_also_while_the_dots_are_drawn(window) -> None:
+    pages = window.welcome()
+
+    def pressed() -> None:
+        raise KeyboardInterrupt
+
+    pages.frame.after(1, pressed)
+    with pytest.raises(KeyboardInterrupt):
+        for _ in range(100):
+            window.poll()
+            time.sleep(0.01)
+    assert window.poll()                         # said once
