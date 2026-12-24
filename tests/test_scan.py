@@ -403,6 +403,19 @@ def test_luck_in_a_short_look_does_not_open_a_screen(monkeypatch) -> None:
     assert not finder.is_clear(s) and 0.05 < s.best.detail < 0.4
 
 
+def test_a_short_look_that_came_out_low_gets_a_longer_one() -> None:
+    room = Room([("800x600@60", -11.0, {h: (0.2, 1.0) for h in (9, 11, 12)})])
+    finder, said = Finder(room, SOME), []
+    s = finder.another()
+    assert finder.survey(s, hasty=True)
+    best = s.best
+    for x in s.sightings.values():
+        x.detail = 0.3 if x is best else 0.1
+    finder.log = said.append
+    assert finder.is_clear(s) and 0.4 < s.best.detail < 1.0
+    assert sum("longer look" in m for m in said) == 1 and finder.last[0] is best
+
+
 def test_rare_modes_wait_when_a_screen_is_there_without_a_clear_picture() -> None:
     """Better to show the one that was found than to search on for minutes."""
     room = Room([("800x600@60", 5.0, {7: (0.1, 0.0), 13: (0.1, 0.0)})], high_hz=1000e6)

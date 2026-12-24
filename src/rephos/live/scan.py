@@ -689,8 +689,21 @@ class Finder:
                       / screen.timing.pixel_clock_hz - 1) * 1e6
 
     def is_clear(self, screen: Screen) -> bool:
-        """After a survey: is the picture good enough to show it without looking for better ones."""
-        return (screen.best.detail or 0.0) >= READS
+        """After a hasty survey: is the picture good enough to show it without looking for better
+        ones. Where the short looks came out just below that, a longer one decides."""
+        s = screen.best
+        if not READS / 2 <= (s.detail or 0.0) < READS:
+            return (s.detail or 0.0) >= READS
+        self.log(f"a longer look at {s.freq_hz / 1e6:.0f} MHz")
+        self.radio.tune(s.freq_hz, s.gain_db)
+        x = cu8_to_complex(self.radio.read(CLOSER[0][0]))
+        if not len(x):
+            return False
+        self.last = s, x
+        self._wait(self._beside.submit(self._judge, x, s, screen))
+        self.log(f"{s.freq_hz / 1e6:.1f} MHz: picture {s.detail:.3f}")
+        self._retime(screen)
+        return s.detail >= READS
 
     def closer(self, screen: Screen) -> None:
         """Listens longer at the frequencies that could be the best one, and stays there. Far away
