@@ -27,7 +27,7 @@ import numpy as np
 from scipy.fft import fft, ifft
 from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, uniform_filter1d
 
-C_VERSION = 4
+C_VERSION = 5
 try:
     from rephos.live import _clear as compiled
     if getattr(compiled, "VERSION", 0) != C_VERSION:

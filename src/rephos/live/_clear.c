@@ -522,7 +522,53 @@ static PyObject *energies(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* between(x, out, taps): out[k * i + j + 1] = sum over t of x[i + t] * taps[j][t], for the k - 1 rows
+   of taps, and out[k * i] = the sample itself. x and out complex64; x runs on for taps - 1 samples */
+static PyObject *between(PyObject *self, PyObject *args) {
+    enum { ROOM = 256 };                   /* samples at a time: they stay in the fastest cache */
+    Py_buffer x, out, taps;
+    N count, k, n, i, j, t, c, m;
+    int ok;
+    if (!PyArg_ParseTuple(args, "y*w*y*n", &x, &out, &taps, &count)) return NULL;
+    n = x.len / 8 - count + 1;
+    k = count > 0 ? taps.len / (4 * count) + 1 : 0;
+    ok = count > 1 && count % 4 == 0 && n > 0 && taps.len == 4 * count * (k - 1) &&
+         out.len == 8 * n * k;
+    if (ok) {
+        Py_BEGIN_ALLOW_THREADS
+        float sum[2 * ROOM];
+        for (i = 0; i < n; i += m) {
+            const float *v = (const float *)x.buf + 2 * i;
+            float *ONLY o = (float *)out.buf + 2 * k * i;
+            m = n - i < ROOM ? n - i : ROOM;
+            for (c = 0; c < m; c++) {
+                o[2 * k * c] = v[2 * (c + count / 2 - 1)];
+                o[2 * k * c + 1] = v[2 * (c + count / 2 - 1) + 1];
+            }
+            for (j = 1; j < k; j++) {
+                const float *h = (const float *)taps.buf + (j - 1) * count;
+                memset(sum, 0, sizeof sum);
+                for (t = 0; t < count; t += 4) {
+                    const float *ONLY a = v + 2 * t;
+                    float p = h[t], q = h[t + 1], r = h[t + 2], s = h[t + 3];
+                    for (c = 0; c < 2 * m; c++)
+                        sum[c] += p * a[c] + q * a[c + 2] + r * a[c + 4] + s * a[c + 6];
+                }
+                for (c = 0; c < m; c++) {
+                    o[2 * (k * c + j)] = sum[2 * c];
+                    o[2 * (k * c + j) + 1] = sum[2 * c + 1];
+                }
+            }
+        }
+        Py_END_ALLOW_THREADS
+    } else PyErr_SetString(PyExc_ValueError, "between: sizes do not fit");
+    PyBuffer_Release(&x); PyBuffer_Release(&out); PyBuffer_Release(&taps);
+    if (!ok) return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
+    {"between", between, METH_VARARGS, "between(x, out, taps, count)"},
     {"energies", energies, METH_VARARGS, "energies(x, out, slope, rows, bins, tile)"},
     {"lean", lean, METH_VARARGS, "lean(total, x, by)"},
     {"differ", differ, METH_VARARGS, "differ(recent, total, out, a, b, rows, bins, tile)"},
@@ -536,6 +582,6 @@ static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_clear", NULL, -1, m
 PyMODINIT_FUNC PyInit__clear(void) {
     PyObject *m = PyModule_Create(&module);
     /* raise it together with C_VERSION in still.py when a function here changes how it is called */
-    if (m && PyModule_AddIntConstant(m, "VERSION", 4) < 0) { Py_DECREF(m); return NULL; }
+    if (m && PyModule_AddIntConstant(m, "VERSION", 5) < 0) { Py_DECREF(m); return NULL; }
     return m;
 }

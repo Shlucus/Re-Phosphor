@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from rephos.live import LiveConfig, clear, run_clear, still
+from rephos.live.folder import finer
 from rephos.live.run import _ahead
 from rephos.live.still import CarrierFinder, find_steady_blanking
 
@@ -237,7 +238,7 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
         total = x.copy()
         clear.add(total, y, 0.37)
         return (clear.clean(x, var), folder._differ(x, y, a, b), *folder._surprise(x, a),
-                folder.start.raster(piece, 0.6, -2.5), total)
+                folder.start.raster(piece, 0.6, -2.5), finer(x, 2), finer(x, 4), total)
 
     fast = run()
     monkeypatch.setattr(clear, "compiled", None)
