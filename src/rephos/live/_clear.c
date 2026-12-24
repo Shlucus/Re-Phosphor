@@ -578,6 +578,19 @@ static void lend(float *ONLY tr, float *ONLY ti, float *ONLY t, const float *ONL
     }
 }
 
+/* how far one row is from another, against the noise, in place of what `last` held in the sum s */
+static void apart(float *ONLY s, float *ONLY last, const float *ONLY ar, const float *ONLY ai,
+                  const float *ONLY ak, const float *ONLY br, const float *ONLY bi,
+                  const float *ONLY bk, N n) {
+    N c;
+    for (c = 0; c < n; c++) {
+        float y = ar[c] - br[c], g = ai[c] - bi[c], m = ak[c] < bk[c] ? ak[c] : bk[c];
+        float d = (y * y + g * g) * m;
+        s[c] += d - last[c];
+        last[c] = d;
+    }
+}
+
 /* alike(x, guide, sure, out, rows, bins, by rows, by bins, dense, patch, cut): x averaged over the
  * spots around it that look alike in the guide. sure: 1 / noise power of x. Two spots count together as far
  * as their patches of `patch` rows differ by less than `cut` times that noise, per value. */
@@ -626,25 +639,17 @@ static PyObject *alike(PyObject *self, PyObject *args) {
             memset(e, 0, n * w * sizeof *e);
             for (r = 1 - n; r < h; r++) {
                 N in = r + n / 2, u = wrap(in, h) * wide + rx, v = wrap(in + dy, h) * wide + rx + dx;
-                const float *ONLY ar = gr + u, *ONLY ai = gi + u, *ONLY ak = k + u,
-                            *ONLY br = gr + v, *ONLY bi = gi + v, *ONLY bk = k + v;
-                float *ONLY last = e + wrap(in, n) * w, *ONLY s = sum, *ONLY z = q;
-                for (c = 0; c < w; c++) {
-                    float y = ar[c] - br[c], g = ai[c] - bi[c], m = ak[c] < bk[c] ? ak[c] : bk[c];
-                    float d = (y * y + g * g) * m;
-                    s[c] += d - last[c];
-                    last[c] = d;
-                }
+                apart(sum, e + wrap(in, n) * w, gr + u, gi + u, k + u, gr + v, gi + v, k + v, w);
                 if (r < 0) continue;
                 if (r % 64 == 0) {              /* start afresh, so rounding can't pile up */
                     memset(sum, 0, w * sizeof *sum);
                     for (i = 0; i < n; i++)
-                        for (c = 0; c < w; c++) s[c] += e[i * w + c];
+                        for (c = 0; c < w; c++) sum[c] += e[i * w + c];
                 }
                 for (c = 0; c < w; c++) {
-                    float g = 1.0f - s[c] * by;
+                    float g = 1.0f - sum[c] * by;
                     g = g > 0 ? g : 0;
-                    z[c] = g * g;
+                    q[c] = g * g;
                 }
                 N one = r * wide + rx, two = wrap(r + dy, h) * wide + rx + dx;
                 lend(tr + one, ti + one, t + one, xr + two, xi + two, k + two, q, w);
