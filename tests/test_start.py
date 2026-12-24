@@ -147,3 +147,25 @@ def test_nothing_found_can_be_searched_again_from_there(window) -> None:
     assert len(seen) == 2 and "no screen found" in seen[0]
     assert seen[1].count("looking for screens") == 2
     assert window.sidebar.asked is None or window.sidebar.asked == Request("search")
+
+
+def test_the_dots_move_for_the_user_and_rest_during_the_search(window) -> None:
+    def drawn(seconds: float) -> float:
+        before, end = pages.art.moved, time.monotonic() + seconds
+        while time.monotonic() < end:
+            window.poll()
+            time.sleep(0.01)
+        return pages.art.moved - before
+
+    window.root.geometry("900x500")
+    pages = window.welcome()
+    pages._new_page("Which radio?", wide=False)
+    assert drawn(0.5) > 0.2 and pages.art.dots is not None
+    pages.loading("Looking for screens")
+    drawn(start.SYNC_S + 0.5)
+    assert pages.art.job is None and drawn(0.2) == 0
+    window.tell("looking at 240.2 MHz")
+    assert drawn(0.3) > 0
+    window.root.geometry("300x300")              # no room for them: gone, and no error
+    drawn(start.STIR_S + 0.3)
+    assert pages.art.place is None
