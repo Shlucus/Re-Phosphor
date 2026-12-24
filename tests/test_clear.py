@@ -383,3 +383,23 @@ def test_a_fade_does_not_hand_over_to_another_devices_tone() -> None:
         assert abs(rider.tone - tone) < 100
     assert abs(rider.tone - tone) < 2
     assert abs(off[-1] - off[10]) < 24           # turns: a column of the picture at most
+
+
+@pytest.mark.parametrize("samples", [28, 94, 5000])
+def test_a_few_samples_lost_without_a_word_do_not_move_the_picture(samples: int) -> None:
+    x, at = leak(6, 0), 4_030_000
+    folder, frames = run(np.concatenate([x[:at], x[at + samples:]]))
+    assert folder.slips == 1 and folder.seconds > 4
+    assert min(match(g) for g in frames[-6:]) > 0.85
+
+
+def test_a_new_page_or_a_scrolled_one_is_not_a_slip() -> None:
+    page = (np.random.default_rng(5).random((50, 20)) < 0.4).repeat(30, 0).repeat(40, 1).astype(float)
+
+    def shows(t: float) -> np.ndarray:
+        if t < 4:
+            return page[int(max(0.0, t - 3.0) * 180):][:HGT]
+        return np.roll(page[700:700 + HGT], 330 if t < 5 else 0, 1)       # the same, further along
+
+    folder, _ = run(leak(6, 0, shows=shows))
+    assert folder.slips == 0

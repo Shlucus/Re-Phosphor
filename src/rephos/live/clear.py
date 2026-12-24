@@ -35,6 +35,7 @@ class ClearFolder:
     TILE = 4                       # rows that are judged together
     LOOKS = 20                     # at how clear the picture is, that count: about as long as
                                    # a faint one is averaged
+    STAYS, SAME = 0.9, 0.75        # how alike a beat and the picture are where they fit
     CLEAR = 20                     # detail this far above the noise needs no longer average
 
     def __init__(self, fs: float, freq_hz: float, tone_hz: float, harmonic: int, h_total: int,
@@ -54,6 +55,7 @@ class ClearFolder:
         self.noise = self.usual = 0.0
         self.beats = 0
         self.resets = 0.0
+        self.slips, self.mixed = 0, False       # samples lost without a word; maybe just now
         self.wrong = WRONG[0]          # of the changes that are found, how many may be noise
         self.detail = self.looked_s = 0.0       # what look() found, and in how much signal
         self.looks = 0
@@ -197,6 +199,9 @@ class ClearFolder:
         w = 1 / noise
         if self.beats >= 2:
             if lock:
+                if self._slipped(b):
+                    self.bursts.pop()
+                    return
                 self._slide(b)
                 # while nothing moves, every second look is soon enough to see it start
                 if self.layer is not None or self.beats % 2:
@@ -220,6 +225,45 @@ class ClearFolder:
         # pieces to look at for a phase good to about 0.1 radian
         sure = float(np.vdot(self.ref, self.ref).real) / (noise * len(self.held))
         self.hold = max(0.0, 1 - sure / 50)
+
+    def _slipped(self, b: np.ndarray) -> bool:
+        """A receiver may lose a few samples without a word. The whole raster then sits somewhere else
+        from one moment to the next, blanking included, which nothing on the screen can do. Moves it
+        back; True if this beat should not count."""
+        ref = self.shown - self.shown.mean()
+        now = b - b.mean()
+        energy = float(np.vdot(ref, ref).real)
+        heard = float(np.vdot(now, now).real) - self.noise * self.n
+        # too faint to tell, or still in its place
+        if energy < 60 * self.noise or abs(np.vdot(ref, now)) > self.STAYS * energy:
+            self.mixed = False
+            return False
+        match = ifft(fft(now.ravel()) * np.conj(fft(ref.ravel())))
+        by = int(np.abs(match).argmax())
+        there, here = abs(match[by]), abs(match[0])
+        side = (by + self.nc // 2) % self.nc - self.nc // 2
+        alike = there / math.sqrt(energy * max(heard, energy / 4))
+        # by whole lines it may be a page that scrolls
+        if (alike > self.SAME and there > 1.2 * here and abs(side) > 1
+                and self._all_moved(now, ref, by, match[by])):
+            # a whole number of samples, each a little wider than a bin
+            wide = self.n * self.BEAT / (self.beat_s * self.fs)
+            self.offset += round((self.n - by) / wide) * wide
+            self.turned += float(np.angle(match[by]))
+            self.match, self.mixed = 0j, False
+            self.slips += 1
+            return True
+        if self.mixed or alike < 0.4 or self.layer is not None or (by and not side):
+            return False
+        self.mixed = True              # it may have happened within this beat: the next one tells
+        return True
+
+    def _all_moved(self, now: np.ndarray, ref: np.ndarray, by: int, turn: complex) -> bool:
+        """When only the page moved, the blanking beside it still fits better where it was."""
+        turn = np.complex64(np.conj(turn) / abs(turn))
+        there = power(now * turn - np.roll(ref.ravel(), by).reshape(ref.shape)).sum(0)
+        gain = power(now * turn - ref).sum(0) - there
+        return -float(gain[gain < 0].sum()) < 0.2 * float(gain[gain > 0].sum())
 
     def _slide(self, b: np.ndarray) -> None:
         """How far this beat sits beside the picture: the part of the difference that looks like
