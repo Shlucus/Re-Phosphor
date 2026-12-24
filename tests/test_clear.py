@@ -341,3 +341,50 @@ def test_a_slow_drift_does_not_make_the_picture_jump(c_code, monkeypatch) -> Non
         there = np.exp(2j * np.pi * 0.2 * (np.arange(bins) + 0.5))
         late.append(np.angle(np.vdot(there[50:-200], out[50:-200])) / (2 * np.pi * 0.2))
     assert np.abs(late).max() < 0.02        # bins; the nearest bin would be off by up to 0.5
+
+
+def alike_in_numpy(x, guide, sure, by_rows, by_bins, dense, patch, cut):
+    total, weight = sure * x, sure.copy()
+    dy = 0
+    while dy <= by_rows:
+        for dx in range(-by_bins if dy else 1, by_bins + 1):
+            there = [np.roll(v, (-dy, -dx), (0, 1)) for v in (x, guide, sure)]
+            d = np.abs(guide - there[1]) ** 2 * np.minimum(sure, there[2])
+            d = sum(np.roll(d, k, 0) for k in range(-(patch // 2), patch // 2 + 1)) / patch
+            q = np.maximum(0, 1 - d / cut) ** 2
+            total, weight = total + q * there[2] * there[0], weight + q * there[2]
+            total = total + np.roll(q * sure * x, (dy, dx), (0, 1))
+            weight = weight + np.roll(q * sure, (dy, dx), (0, 1))
+        dy += 1 + dy // dense
+    return total / weight
+
+
+@pytest.mark.skipif(still.compiled is None, reason="installed without a C compiler")
+@pytest.mark.parametrize("dense", [1, 3])
+def test_what_looks_alike_is_averaged(dense):
+    rng = np.random.default_rng(8)
+    page = np.zeros((130, 21), np.complex64)
+    page[30:70, 5:14] = 1 - 2j
+    sure = (4 * rng.uniform(0.5, 1, page.shape)).astype(np.float32)
+    noise = rng.standard_normal((130, 42)).view(np.complex128) / (2 * sure) ** 0.5
+    x = (page + noise).astype(np.complex64)
+    guide = clear.clean(x, 1 / sure)
+    out = np.empty_like(x)
+    still.compiled.alike(x, guide, sure, out, *x.shape, 20, 3, dense, 5, 0.6)
+    np.testing.assert_allclose(out, alike_in_numpy(x, guide, sure, 20, 3, dense, 5, 0.6), atol=1e-4)
+    # nearer to the page than the guide is, and its edges are where they were
+    assert np.mean(np.abs(out - page) ** 2) < 0.75 * np.mean(np.abs(guide - page) ** 2)
+    assert np.abs(out[34:66, 7:12]).min() > 1.5 and np.abs(out[74:, :]).max() < 1
+
+
+def test_a_slow_computer_compares_fewer_spots():
+    folder, _ = run(leak(4, -8))
+    if still.compiled is None:
+        assert folder.fine(1.0) is folder.shown
+        return
+    before = folder.dense
+    assert not np.array_equal(folder.fine(10.0), folder.shown) and folder.dense == before
+    for _ in range(3 * before):
+        folder.fine(0.0)
+    assert folder.dense == 0
+    assert folder.fine(0.0) is folder.shown

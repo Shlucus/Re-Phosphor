@@ -31,6 +31,7 @@ from rephos.live.scan import proven
 from rephos.live.sidebar import BINS, PIECES, Status
 from rephos.live.still import BlankingFinder, CarrierFinder, Notch
 
+PATCH_SHARE = 0.15              # of the time between two pictures, for averaging what looks alike
 FINER = 4                       # bins shown for each bin of the raster, at most: 4 pixels each is enough
 DETAIL_S = 1.5                  # between two looks at how clear the picture is
 WAIT_S = 0.015                  # between two looks at what the user does
@@ -322,11 +323,12 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                         crop_locked = folder.locked
                     crop.look(img)
                     due_crop = signal_t + cfg.crop_every_s
+                img = folder.fine(PATCH_SHARE * max(cfg.refresh_s, chunk_s))
                 y, x = crop.origin
                 last = active_view(finer(img, more), cfg.width, cfg.height, cfg.h_total, cfg.v_total,
                                    origin=(y, x * more - more // 2))
             else:
-                last = finer(img, more)
+                last = finer(folder.fine(PATCH_SHARE * max(cfg.refresh_s, chunk_s)), more)
             for s in sinks:
                 if hasattr(s, "redraw"):
                     s.redraw = grey

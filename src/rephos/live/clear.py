@@ -16,6 +16,7 @@ Everything is a running update on one raster, so it costs far less than solving 
 from __future__ import annotations
 
 import math
+import time
 from collections import deque
 from collections.abc import Callable
 
@@ -111,6 +112,7 @@ class ClearFolder:
         self.bursts: deque[np.ndarray] = deque(maxlen=max(self.SPANS))      # and in each beat
         self.known = np.zeros((self.vt, self.nc), np.float32)    # 1 / power of its noise
         self.match, self.hold = 0j, 0.0
+        self.dense, self.late_looks = 3, 0      # how many spots fine() compares, 0 none
         self.ring: deque[tuple[np.ndarray, float]] = deque(maxlen=max(self.SPANS))
         self.held: list[np.ndarray] = []
         self.calm = np.ones((self.vt, self.nc), np.float32)      # 0 where it just changed
@@ -466,6 +468,24 @@ class ClearFolder:
             return self.shown
         return self.start.picture() if self.start.half else None
 
+    def fine(self, most_s: float) -> np.ndarray | None:
+        """picture() with less noise, to look at: every spot is averaged with those around it that
+        look alike, so a page, a line of text or a window's edge is cleaned by its own kind and stays
+        sharp. Takes up to about most_s: a slow computer or a large raster compares fewer spots, or
+        none."""
+        if not self.locked or compiled is None or not self.dense:
+            return self.picture()
+        t0 = time.perf_counter()
+        out = np.empty_like(self.shown)
+        compiled.alike(self.mean, self.shown, self.known / self.loud[self.tile_of], out,
+                       self.vt, self.nc, min(ALIKE_ROWS, (self.vt - 1) // 2), min(ALIKE_BINS, self.nc),
+                       self.dense, ALIKE_PATCH, ALIKE_CUT)
+        took = time.perf_counter() - t0
+        self.late_looks = self.late_looks + 1 if took > most_s else 0
+        if self.late_looks >= 3:            # once can be something else that runs
+            self.dense, self.late_looks = self.dense - 1, 0
+        return out
+
 
 def _smooth_below(n: int) -> int:
     """The largest number up to n that a Fourier transform is fast for."""
@@ -515,6 +535,11 @@ def clean(x: np.ndarray, var: np.ndarray) -> np.ndarray:
 # many times that the detail has to be: single lines look like noise the most
 LEVELS = ((2, 1, 0.375, 2.5), (4, 1, 0.110, 2.5), (8, 1, 0.045, 1.5), (16, 2, 0.0475, 1.5),
           (32, 4, 0.0079, 1.5))
+
+
+# fine(): how far around a spot others are looked for, rows of a patch, and how different patches may
+# be, as a share of the noise
+ALIKE_ROWS, ALIKE_BINS, ALIKE_PATCH, ALIKE_CUT = 20, 3, 5, 0.6
 
 
 # where a change is looked for: energy or even level, tiles, bins, the highest value white noise

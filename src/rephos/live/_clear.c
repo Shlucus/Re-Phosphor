@@ -567,7 +567,113 @@ static PyObject *between(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* q times one row of x (times its weight k) and of k, added to the sums of another */
+static void lend(float *ONLY tr, float *ONLY ti, float *ONLY t, const float *ONLY xr,
+                 const float *ONLY xi, const float *ONLY k, const float *ONLY q, N n) {
+    N c;
+    for (c = 0; c < n; c++) {
+        tr[c] += q[c] * xr[c];
+        ti[c] += q[c] * xi[c];
+        t[c] += q[c] * k[c];
+    }
+}
+
+/* alike(x, guide, sure, out, rows, bins, by rows, by bins, dense, patch, cut): x averaged over the
+ * spots around it that look alike in the guide. sure: 1 / noise power of x. Two spots count together as far
+ * as their patches of `patch` rows differ by less than `cut` times that noise, per value. */
+static PyObject *alike(PyObject *self, PyObject *args) {
+    Py_buffer x, guide, sure, out;
+    N h, w, ry, rx, dense, n, r, c, i, dy, dx, wide;
+    double cut;
+    float *a[8] = {0}, *e = NULL, *sum = NULL, *q = NULL;
+    if (!PyArg_ParseTuple(args, "y*y*y*w*nnnnnnd", &x, &guide, &sure, &out, &h, &w, &ry, &rx, &dense,
+                          &n, &cut))
+        return NULL;
+    int bad = h < 1 || w < 1 || ry < 0 || rx < 0 || rx > w || 2 * ry >= h || dense < 1 || n < 1
+              || n % 2 == 0 || n > h || !(cut > 0) || x.len != 8 * h * w || guide.len != x.len
+              || out.len != x.len || sure.len != 4 * h * w;
+    wide = w + 2 * rx;                      /* rows with rx more bins at both ends */
+    for (i = 0; i < 8 && !bad; i++) bad = !(a[i] = calloc(h * wide, sizeof(float)));
+    if (!bad) {
+        e = malloc(n * w * sizeof *e); sum = malloc(w * sizeof *sum); q = malloc(w * sizeof *q);
+        bad = !e || !sum || !q;
+    }
+    if (bad) {
+        for (i = 0; i < 8; i++) free(a[i]);
+        free(e); free(sum); free(q);
+        PyBuffer_Release(&x); PyBuffer_Release(&guide); PyBuffer_Release(&sure);
+        PyBuffer_Release(&out);
+        PyErr_SetString(PyExc_ValueError, "alike: sizes do not fit");
+        return NULL;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    float *xr = a[0], *xi = a[1], *gr = a[2], *gi = a[3], *k = a[4], *tr = a[5], *ti = a[6], *t = a[7];
+    const float *xs = x.buf, *gs = guide.buf, *ks = sure.buf;
+    float *o = out.buf, by = (float)(1 / (cut * n));
+    for (r = 0; r < h; r++)
+        for (c = 0; c < wide; c++) {
+            N j = r * w + wrap(c - rx, w), m = r * wide + c;
+            k[m] = ks[j];
+            xr[m] = xs[2 * j] * ks[j]; xi[m] = xs[2 * j + 1] * ks[j];
+            gr[m] = gs[2 * j]; gi[m] = gs[2 * j + 1];
+            if (c >= rx && c < rx + w) { tr[m] = xr[m]; ti[m] = xi[m]; t[m] = k[m]; }
+        }
+    /* every pair of spots once: it counts for both. Close rows are all compared and far ones ever
+     * fewer: with even steps every row would be averaged with some rows only, which shows as stripes */
+    for (dy = 0; dy <= ry; dy += 1 + dy / dense)
+        for (dx = dy ? -rx : 1; dx <= rx; dx++) {
+            memset(sum, 0, w * sizeof *sum);
+            memset(e, 0, n * w * sizeof *e);
+            for (r = 1 - n; r < h; r++) {
+                N in = r + n / 2, u = wrap(in, h) * wide + rx, v = wrap(in + dy, h) * wide + rx + dx;
+                const float *ONLY ar = gr + u, *ONLY ai = gi + u, *ONLY ak = k + u,
+                            *ONLY br = gr + v, *ONLY bi = gi + v, *ONLY bk = k + v;
+                float *ONLY last = e + wrap(in, n) * w, *ONLY s = sum, *ONLY z = q;
+                for (c = 0; c < w; c++) {
+                    float y = ar[c] - br[c], g = ai[c] - bi[c], m = ak[c] < bk[c] ? ak[c] : bk[c];
+                    float d = (y * y + g * g) * m;
+                    s[c] += d - last[c];
+                    last[c] = d;
+                }
+                if (r < 0) continue;
+                if (r % 64 == 0) {              /* start afresh, so rounding can't pile up */
+                    memset(sum, 0, w * sizeof *sum);
+                    for (i = 0; i < n; i++)
+                        for (c = 0; c < w; c++) s[c] += e[i * w + c];
+                }
+                for (c = 0; c < w; c++) {
+                    float g = 1.0f - s[c] * by;
+                    g = g > 0 ? g : 0;
+                    z[c] = g * g;
+                }
+                N one = r * wide + rx, two = wrap(r + dy, h) * wide + rx + dx;
+                lend(tr + one, ti + one, t + one, xr + two, xi + two, k + two, q, w);
+                lend(tr + two, ti + two, t + two, xr + one, xi + one, k + one, q, w);
+            }
+        }
+    for (r = 0; r < h; r++) {
+        float *p[3] = {tr + r * wide, ti + r * wide, t + r * wide};
+        for (i = 0; i < 3; i++)
+            for (c = 0; c < rx; c++) {
+                p[i][c + w] += p[i][c];
+                p[i][c + rx] += p[i][c + rx + w];
+            }
+        for (c = 0; c < w; c++) {
+            float g = 1.0f / (p[2][c + rx] + 1e-30f);
+            o[2 * (r * w + c)] = p[0][c + rx] * g;
+            o[2 * (r * w + c) + 1] = p[1][c + rx] * g;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    for (i = 0; i < 8; i++) free(a[i]);
+    free(e); free(sum); free(q);
+    PyBuffer_Release(&x); PyBuffer_Release(&guide); PyBuffer_Release(&sure); PyBuffer_Release(&out);
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
+    {"alike", alike, METH_VARARGS,
+     "alike(x, guide, sure, out, rows, bins, by_rows, by_bins, dense, patch, cut)"},
     {"between", between, METH_VARARGS, "between(x, out, taps, count)"},
     {"energies", energies, METH_VARARGS, "energies(x, out, slope, rows, bins, tile)"},
     {"lean", lean, METH_VARARGS, "lean(total, x, by)"},
@@ -582,6 +688,6 @@ static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_clear", NULL, -1, m
 PyMODINIT_FUNC PyInit__clear(void) {
     PyObject *m = PyModule_Create(&module);
     /* raise it together with C_VERSION in still.py when a function here changes how it is called */
-    if (m && PyModule_AddIntConstant(m, "VERSION", 5) < 0) { Py_DECREF(m); return NULL; }
+    if (m && PyModule_AddIntConstant(m, "VERSION", 6) < 0) { Py_DECREF(m); return NULL; }
     return m;
 }
