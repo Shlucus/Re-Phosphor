@@ -53,6 +53,7 @@ LOOK_S = 0.5            # and the detail of the picture is known to about 0.05 i
 ROUGH = 0.025           # / seconds of listening: how far chance moves the detail
 PICTURE = 0.12          # detail that says picture even after a short look
 FAINT = 1.0             # below this detail that is too rough to choose by, so the best ones get
+READS = 0.4             # detail that reads well after two seconds; a short look can be wrong by that
 CLOSER = ((2.0, 6), (5.0, 2))       # (seconds, how many): longer looks, until one is clearly best
 
 
@@ -686,6 +687,23 @@ class Finder:
         best = screen.best
         screen.ppm = ((best.freq_hz + best.tone_hz) / best.harmonic
                       / screen.timing.pixel_clock_hz - 1) * 1e6
+
+    def is_clear(self, screen: Screen) -> bool:
+        """After a hasty survey: is the picture clear enough to show it at once, without looking for
+        better ones. Where that hangs on a short look, a longer one at the best frequency decides."""
+        s = screen.best
+        if not READS <= (s.detail or 0.0) < FAINT:
+            return (s.detail or 0.0) >= FAINT
+        self.log(f"a longer look at {s.freq_hz / 1e6:.0f} MHz")
+        self.radio.tune(s.freq_hz, s.gain_db)
+        x = cu8_to_complex(self.radio.read(CLOSER[0][0]))
+        if not len(x):
+            return False
+        self.last = s, x
+        self._wait(self._beside.submit(self._judge, x, s, screen))
+        self.log(f"{s.freq_hz / 1e6:.1f} MHz: picture {s.detail:.3f}")
+        self._retime(screen)
+        return s.detail >= READS
 
     def closer(self, screen: Screen) -> None:
         """Listens longer at the frequencies that could be the best one, and stays there. Far away

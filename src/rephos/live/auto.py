@@ -23,7 +23,6 @@ from rephos.live.radio import RadioStopped
 from rephos.live.run import LiveConfig, run_clear, sidebar_of
 from rephos.live.scan import (
     BESIDE,
-    FAINT,
     SAME_PPM,
     SURE,
     Finder,
@@ -173,7 +172,7 @@ def nearest(finder: Finder, log) -> tuple[list[Screen], bool]:
         faint: list[Screen] = []
         while (s := finder.another(pause=bool(faint))) is not None:
             log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
-            if finder.survey(s, hasty=True) and (s.best.detail or 0.0) >= FAINT:
+            if finder.survey(s, hasty=True) and finder.is_clear(s):
                 return [s], True
             faint.append(s)
         for s in faint:
@@ -458,7 +457,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
                 return shown.survey(True)
             if not any(same(s, o) for o in stayed) and finder.survey(s, hasty=True):
                 new.append(s)
-                if (s.best.detail or 0.0) >= FAINT:
+                if finder.is_clear(s):
                     break
         else:
             for s in new:

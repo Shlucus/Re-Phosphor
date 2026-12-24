@@ -374,6 +374,28 @@ def test_the_first_screen_found_does_not_win_by_being_first(other, wanted, clear
     assert clear != any("longer look" in m for m in said)
 
 
+def test_a_picture_that_reads_well_opens_without_searching_on() -> None:
+    """A dark page is fainter than a bright one, but clear within seconds all the same."""
+    room = Room([("800x600@60", -11.0, {h: (0.2, 1.0) for h in (9, 11, 12)})])
+    finder, said = Finder(room, SOME), []
+    finder.log = said.append
+    screens, chosen = auto.nearest(finder, said.append)
+    assert chosen and 0.4 < screens[0].best.detail < 1.0
+    assert sum("longer look" in m for m in said) == 1 and finder.unfinished
+    assert not any(m.startswith("listening") for m in said[said.index(next(
+        m for m in said if "found" in m)):])
+    assert finder.last[0] is screens[0].best and room.freq_hz == screens[0].best.freq_hz
+
+
+def test_luck_in_a_short_look_does_not_open_a_screen() -> None:
+    room = Room([("800x600@60", -11.0, {h: (0.12, 1.0) for h in (9, 11, 12)})])
+    finder = Finder(room, SOME)
+    s = finder.another()
+    assert finder.survey(s, hasty=True)
+    s.best.detail = 0.6
+    assert not finder.is_clear(s) and 0.1 < s.best.detail < 0.4
+
+
 def test_rare_modes_wait_when_a_screen_is_there_without_a_clear_picture() -> None:
     """Better to show the one that was found than to search on for minutes."""
     room = Room([("800x600@60", 5.0, {7: (0.1, 0.0), 13: (0.1, 0.0)})], high_hz=1000e6)
