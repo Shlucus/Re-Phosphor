@@ -7,7 +7,9 @@
     rephos make-sample [--out data/samples/tiny.cf32]
     rephos hash     <file>
     rephos colour-screens --resolution 800x600 --out colour_screens   # real colour test set
-    rephos live     --freq 320.2e6 --mode 1920x1080@60   # live view of the target
+    rephos                                               # find a screen, show it, follow it
+    rephos scan                                          # list the screens within reach
+    rephos live     --freq 320.2e6 --mode 1920x1080@60   # live view on a given frequency
     rephos live     --file rec.cu8 --mode 800x600@60 --fast --restore foldnet.pt --mp4 out.mp4
     rephos train-fold --out checkpoints/foldnet.pt       # train the live-view restore model
 """
@@ -16,17 +18,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
-import yaml
+if sys.argv[1:2] in ([], ["live"]):
+    # the live view does many small sums, where the maths library's own threads only spin. They are
+    # set up when numpy is first imported
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-from rephos import __version__
-from rephos.config import STAGES, load_config
-from rephos.pipeline import LEGAL_NOTICE, Pipeline
+from rephos import LEGAL_NOTICE, STAGES, __version__  # noqa: E402
+
+# what only one command needs is imported there: the live view should be up at once
 
 
 def _overrides(pairs: list[str]) -> dict:
+    import yaml
+
     out = {}
     for p in pairs or []:
         k, _, v = p.partition("=")
@@ -37,16 +45,22 @@ def _overrides(pairs: list[str]) -> dict:
 
 
 def _cfg(args):
+    from rephos.config import load_config
+
     return load_config(args.config, _overrides(args.set))
 
 
 def cmd_run(args) -> int:
+    from rephos.pipeline import Pipeline
+
     m = Pipeline(_cfg(args)).run(force=args.force)
     print(json.dumps({s["stage"]: s["status"] for s in m["stages"]}))
     return 0
 
 
 def cmd_stage(args) -> int:
+    from rephos.pipeline import Pipeline
+
     Pipeline(_cfg(args)).run(stages=[args.name], force=args.force)
     return 0
 
@@ -205,11 +219,158 @@ def cmd_hash(args) -> int:
     return 0
 
 
+def _finder(args, which: str | None = None):
+    from rephos.live.mode import lookup
+    from rephos.live.radio import Recordings, open_radio
+
+    if args.recordings:
+        files = dict(_at_freq(p) for p in args.recordings)
+        radio = Recordings(args.rate or 2.5e6, files, realtime=not args.fast)
+    else:
+        radio = open_radio(which or args.radio or "auto", args.rate, device=args.device, ppm=args.ppm)
+    from rephos.live.scan import Finder  # last: a radio takes a while to start, these load meanwhile
+
+    return Finder(radio, {args.mode: lookup(args.mode)} if args.mode else None, gain_db=args.gain,
+                  low_hz=args.low, high_hz=args.high)
+
+
+def _hz(text: str) -> float:
+    """A frequency from the command line. Nothing leaks below 1 MHz: that was meant in MHz."""
+    hz = float(text)
+    if hz < 1e6:
+        raise argparse.ArgumentTypeError(f"{text} Hz is too low. For {text} MHz type {text}e6")
+    return hz
+
+
+def _at_freq(text: str) -> tuple[float, str]:
+    freq, _, path = text.partition("=")
+    if not path:
+        raise ValueError(f"--recordings expects FREQ_HZ=FILE.cu8, got {text!r}")
+    return float(freq), path
+
+
+def cmd_scan(args) -> int:
+    from rephos.live.auto import describe, previews
+
+    print(LEGAL_NOTICE)
+    finder = _finder(args)
+    try:
+        finder.log = lambda m: (sys.stderr.write(f"\r{m:70s}"), sys.stderr.flush())
+        screens = finder.sweep(everything=args.all)
+        for s in screens:
+            finder.survey(s)
+        sys.stderr.write("\n")
+        for i, s in enumerate(screens, 1):
+            print(f"{i}  {describe(s)}")
+        if not screens:
+            print("no screen found")
+        if args.pictures and screens:
+            from PIL import Image
+
+            out = Path(args.pictures)
+            out.mkdir(parents=True, exist_ok=True)
+            for i, (s, g) in enumerate(zip(screens, previews(finder, screens), strict=True), 1):
+                size = (640, round(640 * s.timing.height / s.timing.width))
+                Image.fromarray(g).resize(size, Image.BOX).save(out / f"screen_{i}.png")
+            print(f"pictures in {out}")
+    finally:
+        finder.radio.close()
+    return 0
+
+
+def _start(window, args, problem: str = ""):
+    """The pages before the first picture: asks for the radio, unless the command line says which.
+    The finder with that radio, or None when the window was closed."""
+    from rephos.live.start import remember
+
+    pages = window.welcome()
+    given = args.radio or args.recordings
+    while True:
+        which = None if given else pages.choose(problem)
+        if not given and which is None:
+            return None
+        pages.loading("Looking for screens")
+        window.tell("starting the radio...")
+        try:
+            finder = pages.wait(lambda which=which: _finder(args, which))
+        except Exception as e:               # each radio library has its own ways to say no
+            if given:
+                raise
+            problem = str(e)
+            continue
+        if not window.alive:
+            finder.radio.close()
+            return None
+        if which:
+            remember(which)
+        return finder
+
+
+def _live_auto(args) -> int:
+    from importlib import import_module
+    from threading import Thread
+
+    from rephos.live.io import FfplaySink, Mp4Sink, PngSink, TkSink
+    from rephos.live.radio import RadioStopped
+
+    print(LEGAL_NOTICE)
+    if args.screen is not None and args.screen < 1:
+        raise ValueError("--screen counts from 1")
+    finder, sinks, problem = None, [], ""
+    try:
+        vw, vh = args.view_width, round(args.view_width * 9 / 16)
+        if not args.no_window:
+            sinks.append(TkSink(vw, vh, sidebar=not args.no_sidebar) if args.viewer == "tk"
+                         else FfplaySink(vw, vh))
+        # the maths libraries take a second or so on a small computer: they load behind the window,
+        # while a radio is chosen and started
+        Thread(target=import_module, args=("rephos.live.auto",), daemon=True).start()
+        asks = bool(sinks) and args.viewer == "tk"
+        if args.png:
+            sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
+        if args.mp4:
+            sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
+        while True:
+            finder = _start(sinks[0], args, problem) if asks else _finder(args)
+            if finder is None:
+                return 0                     # window closed
+            from rephos.live.auto import run_auto
+            from rephos.live.run import LiveConfig
+
+            base = LiveConfig(refresh_s=args.every, crop=not args.no_crop)
+            try:
+                run_auto(finder, sinks, base, max_s=args.max_memory, max_seconds=args.seconds,
+                         pick=args.screen, everything=args.all, first=not args.full_search)
+                break
+            except RadioStopped as e:
+                if not asks or args.radio or args.recordings:
+                    raise
+                problem = str(e)             # back to the page that asks for a radio
+                finder.radio.close()
+                finder = None
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if finder is not None:
+            finder.radio.close()
+        for s in sinks:
+            s.close()
+    return 0
+
+
 def cmd_live(args) -> int:
+    if args.freq is None and not args.file:
+        if args.restore or args.envelope:
+            raise ValueError("--restore and --envelope need --freq (Hz) and --mode")
+        return _live_auto(args)
+
     from rephos.live import LiveConfig, run_live
+    from rephos.live.auto import run_fixed
     from rephos.live.io import FfplaySink, FileSource, Mp4Sink, PngSink, RtlSdrSource, TkSink
     from rephos.live.mode import lookup
 
+    args.rate = args.rate or 2.5e6
+    args.gain = 40.0 if args.gain is None else args.gain
     # the target's timing: a named mode, with any explicit value overriding it
     base = lookup(args.mode) if args.mode else None
     t = {k: getattr(args, k) if getattr(args, k) is not None else
@@ -224,16 +385,20 @@ def cmd_live(args) -> int:
     px = args.pixel_clock or t["h_total"] * t["v_total"] * refresh
     cfg = LiveConfig(rate_sps=args.rate, pixel_clock_hz=px, width=t["width"],
                      height=t["height"], h_total=t["h_total"], v_total=t["v_total"],
-                     memory_s=args.memory, max_memory_s=args.max_memory,
+                     memory_s=args.memory, max_memory_s=args.max_memory or 3.0,
                      refresh_s=args.every, crop=not args.no_crop,
                      adaptive=not args.no_adaptive, smooth_rows=args.smooth, ets=args.ets,
                      fold_budget=args.fold_budget, deinterfere=args.deinterfere)
-    if args.file:
-        source = FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
-    else:
-        if args.freq is None:
-            raise ValueError("give --freq (Hz) for a live radio, or --file to replay a .cu8")
-        source = RtlSdrSource(args.freq, args.rate, args.gain, device=args.device, ppm=args.ppm)
+    # adding up in step needs the tuned frequency; the restore model was taught on strengths
+    envelope = args.envelope or bool(args.restore) or args.freq is None
+    if args.file and args.freq is None and not (args.envelope or args.restore):
+        print("note: say with --freq what the recording was tuned to, and weak leaks show too")
+
+    def open_source(freq_hz, gain_db):
+        if args.file:
+            return FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
+        return RtlSdrSource(freq_hz, args.rate, gain_db, device=args.device, ppm=args.ppm)
+
     # square screen pixels: the window keeps the screen's (or the whole raster's) shape
     vh = round(args.view_width * (cfg.height / cfg.width if cfg.crop else cfg.v_total / cfg.h_total))
     restore = None
@@ -244,7 +409,8 @@ def cmd_live(args) -> int:
         vw *= 2                                   # [live | restored]
     sinks = []
     if not args.no_window:
-        sinks.append(TkSink(vw, vh) if args.viewer == "tk" else FfplaySink(vw, vh))
+        sinks.append(TkSink(vw, vh, sidebar=not (envelope or args.no_sidebar))
+                     if args.viewer == "tk" else FfplaySink(vw, vh))
     if args.png:
         sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
     if args.mp4:
@@ -253,11 +419,18 @@ def cmd_live(args) -> int:
           f"px clock {px / 1e6:.4f} MHz, {args.rate / 1e6:.3f} MS/s, "
           f"view every {cfg.refresh_s:g} s. Ctrl+C to stop.")
     try:
-        run_live(cfg, source, sinks, max_seconds=args.seconds, restore=restore)
+        if envelope:
+            source = open_source(args.freq, args.gain)
+            try:
+                run_live(cfg, source, sinks, max_seconds=args.seconds, restore=restore)
+            finally:
+                source.close()
+        else:
+            run_fixed(cfg, open_source, sinks, args.freq, None if args.file else args.gain,
+                      max_s=args.max_memory or 30.0, max_seconds=args.seconds)
     except KeyboardInterrupt:
         pass
     finally:
-        source.close()
         for s in sinks:
             s.close()
     return 0
@@ -297,7 +470,8 @@ def cmd_train_fold(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="rephos", description="Re-Phosphor TEMPEST reconstruction")
+    p = argparse.ArgumentParser(prog="rephos", description="Re-Phosphor TEMPEST reconstruction. "
+                                "Without a command: the live view (rephos live)")
     p.add_argument("--version", action="version", version=f"rephos {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -383,14 +557,44 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--device", default="auto")
     sp.set_defaults(fn=cmd_eval_hint)
 
-    sp = sub.add_parser("live", help="live view: lock to the line rate, show a rolling average")
-    src = sp.add_mutually_exclusive_group()
-    src.add_argument("--freq", type=float, help="tune frequency in Hz (rtl_sdr), e.g. 320.2e6")
-    src.add_argument("--file", help="replay a .cu8 recording instead of the radio")
-    sp.add_argument("--rate", type=float, default=2.5e6, help="sample rate (S/s)")
-    sp.add_argument("--gain", type=float, default=40.0)
-    sp.add_argument("--device", type=int, default=0, help="rtl_sdr device index")
-    sp.add_argument("--ppm", type=int, default=0)
+    def with_radio(sp):
+        sp.add_argument("--radio",
+                        help="auto (the first one found), rtl, rtl:NUMBER, rtl_tcp://HOST:PORT, "
+                             "hackrf or soapy:driver=... Default: the live window asks, else auto")
+        sp.add_argument("--recordings", nargs="+", metavar="FREQ_HZ=FILE.cu8",
+                        help="recordings at several frequencies in place of a radio")
+        sp.add_argument("--rate", type=float,
+                        help="sample rate (S/s); default 2.5e6, HackRF 4e6")
+        sp.add_argument("--gain", type=float,
+                        help="gain in dB; default: as high as the signal lets it, 40 with --freq")
+        sp.add_argument("--low", type=_hz, default=100e6, help="search from here (Hz)")
+        sp.add_argument("--high", type=_hz, default=1000e6, help="search up to here (Hz)")
+        sp.add_argument("--all", action="store_true",
+                        help="search the rarer video modes too, even when a common one is found")
+        sp.add_argument("--device", type=int, default=0, help="RTL-SDR device index")
+        sp.add_argument("--ppm", type=int, default=0)
+
+    sp = sub.add_parser("scan", help="list the screens that leak within reach")
+    with_radio(sp)
+    sp.add_argument("--mode", help="only look for this video mode, e.g. 1920x1080@60")
+    sp.add_argument("--pictures", metavar="DIR", help="save a small picture of each screen here")
+    sp.add_argument("--fast", action="store_true", help="--recordings: as fast as the host can")
+    sp.set_defaults(fn=cmd_scan)
+
+    sp = sub.add_parser("live", help="live view. With nothing else: finds the screen, its mode and "
+                                     "the best frequency by itself, and follows it")
+    with_radio(sp)
+    sp.add_argument("--screen", type=int, metavar="N",
+                    help="which screen of the full list to show")
+    sp.add_argument("--full-search", action="store_true",
+                    help="list every screen in reach before showing one (default: show the first one "
+                         "that has a picture)")
+    sp.add_argument("--freq", type=_hz, help="stay on this frequency (Hz), e.g. 320.2e6; needs "
+                                               "--mode. With --file: what it was tuned to")
+    sp.add_argument("--file", help="replay a .cu8 recording instead of the radio")
+    sp.add_argument("--envelope", action="store_true",
+                    help="average the strength of the signal instead of the waves in step: needs "
+                         "a strong leak, always used with --restore")
     sp.add_argument("--mode", help="target video mode, e.g. 1920x1080@60 or 800x600@60 "
                                    "(VESA/CEA timings); the flags below override it")
     sp.add_argument("--width", type=int)
@@ -400,18 +604,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--refresh", type=float, help="target refresh (Hz)")
     sp.add_argument("--pixel-clock", type=float, help="Hz; default h_total*v_total*refresh")
     sp.add_argument("--memory", type=float, default=0.5,
-                    help="averaging memory (s) with --no-adaptive")
-    sp.add_argument("--max-memory", type=float, default=3.0,
-                    help="longest average (s) where the screen stays still. Longer = cleaner "
+                    help="with --envelope: averaging memory (s) with --no-adaptive")
+    sp.add_argument("--max-memory", type=float,
+                    help="longest average (s) where the screen stays still (default 30, 120 "
+                         "for a faint picture, with --envelope 3). Longer = cleaner "
                          "still test screens, but a change too faint to detect can linger "
                          "this long")
     sp.add_argument("--every", type=float, default=0.25, help="view refresh (s)")
     sp.add_argument("--no-adaptive", action="store_true",
-                    help="one --memory average everywhere (default: average still areas for as "
-                         "long as they stay still, follow changed areas at once)")
+                    help="with --envelope: one --memory average everywhere (default: average "
+                         "still areas for as long as they stay still, follow changed areas at once)")
     sp.add_argument("--ets", type=int,
-                    help="bins per sample (sub-sample detail on still content); default: as "
-                         "many as the sample rate and this CPU allow, up to 4. 1 = off")
+                    help="with --envelope: bins per sample (sub-sample detail on still content); "
+                         "default: as many as the sample rate and this CPU allow, up to 4. 1 = off")
     sp.add_argument("--fold-budget", type=float, default=0.35,
                     help="auto --ets: largest share of one CPU core the fold + view may use")
     sp.add_argument("--smooth", type=int,
@@ -419,6 +624,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--seconds", type=float, help="stop after this long")
     sp.add_argument("--no-crop", action="store_true", help="show the whole raster + blanking")
     sp.add_argument("--no-window", action="store_true", help="no window (e.g. --png only)")
+    sp.add_argument("--from-icon", action="store_true", help=argparse.SUPPRESS)
+    sp.add_argument("--no-sidebar", action="store_true",
+                    help="only the picture, without the radio graph and the controls beside it "
+                         "(Tab hides and shows them)")
     sp.add_argument("--viewer", choices=["tk", "ffplay"], default="tk", help="window backend")
     sp.add_argument("--png", help="also rewrite this PNG every refresh")
     sp.add_argument("--view-width", type=int, default=800, help="window width (px)")
@@ -477,12 +686,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    args = build_parser().parse_args(argv or ["live"])
     try:
         return args.fn(args)
-    except (FileNotFoundError, NotImplementedError, ValueError) as e:
+    except (FileNotFoundError, NotImplementedError, ValueError, ConnectionError) as e:
         print(f"error: {e}", file=sys.stderr)
+        if getattr(args, "from_icon", False):
+            _message(str(e))
         return 2
+
+
+def _message(text: str) -> None:
+    """For whoever started from the icon and sees no terminal."""
+    from tkinter import Tk, messagebox
+
+    root = Tk()
+    root.withdraw()
+    messagebox.showerror("Re-Phosphor", text)
+    root.destroy()
 
 
 if __name__ == "__main__":

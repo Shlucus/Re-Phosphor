@@ -1,1 +1,1 @@
-"""Stage 4: app classifier (ConvNeXt-Tiny / EfficientNet on degraded screenshots). PHASE D."""
+"""Stage 4: app classifier (ConvNeXt-Tiny / EfficientNet on degraded screenshots). Not built yet."""

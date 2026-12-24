@@ -12,17 +12,8 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-STAGES: tuple[str, ...] = (
-    "capture",
-    "raster",
-    "stack",
-    "restore",
-    "transcribe",  # RESERVED post-G1 hook; never runs in the PoC
-    "classify",
-    "colorize",
-    "upscale",
-    "report",
-)
+from rephos import STAGES
+
 StageName = Literal[
     "capture", "raster", "stack", "restore", "transcribe", "classify", "colorize", "upscale",
     "report",
@@ -88,10 +79,11 @@ class TargetConfig(_Strict):
 
 class RasterConfig(_Strict):
     # builtin       : naive offline numpy rasterizer from IQ (dev/CI; assumes pinned timing, no sync)
+    # live          : the live view's lock and averaging; one clear picture per recording
     # gr_tempest    : offline port of deep-tempest's gr-tempest chain (frame-period sync, carrier
     #                 drift correction, blanking lock). With gr_tempest_cmd set, shells out instead.
     # import_frames : pass-through import of frames already rastered by TempestSDR / gr-tempest
-    method: Literal["builtin", "gr_tempest", "import_frames"] = "builtin"
+    method: Literal["builtin", "live", "gr_tempest", "import_frames"] = "builtin"
     output: Literal["complex", "magnitude"] = "complex"
     width: int | None = None  # output columns; None => target width
     # Output the whole raster (v_total x h_total), active area top-left, blanking right/below.
@@ -99,6 +91,7 @@ class RasterConfig(_Strict):
     full_frame: bool = False
     h_offset_px: float = 0.0  # manual trim of the active-area start within a line (pixels)
     v_offset_lines: int = 0
+    average_s: float = Field(120.0, gt=0)  # live: longest averaging of what stands still
     max_frames: int | None = None
     frames_dir: Path | None = None  # import_frames source (.npy or .png)
     # import_frames PNG layout: gray, or deep_tempest_rg (R = I, G = Q, as deep-tempest saves them)
@@ -160,7 +153,7 @@ class RestoreConfig(_Strict):
     tile_overlap: int = Field(32, ge=0)
 
 
-# ---- Reserved sections (Phase D+). Parsed + validated now so configs do not churn later. ----
+# ---- Reserved: stages not built yet. Parsed + validated now so configs do not churn later. ----
 
 
 class ClassifyConfig(_Strict):
@@ -207,6 +200,10 @@ class Config(_Strict):
                 "stack.n_frames=auto on a replay is wall-clock driven and NOT reproducible; "
                 "pin an int for replay/CI/eval. Stack cache disabled."
             )
+        if self.raster.method == "live" and self.capture.center_freq_hz is None:
+            out.append("raster.method=live needs capture.center_freq_hz, the frequency the radio is "
+                       "tuned to, a little beside a multiple of the pixel clock; assuming exactly "
+                       f"{self.capture.harmonic} x the pixel clock.")
         if (self.raster.output == "complex" and self.raster.method == "gr_tempest"
                 and self.raster.gr_tempest_cmd):
             out.append("complex raster via gr_tempest_cmd needs deep-tempest's gr-tempest fork, "

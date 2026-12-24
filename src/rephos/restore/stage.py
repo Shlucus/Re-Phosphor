@@ -1,6 +1,6 @@
 """Stage 3 - RESTORE: stacked / complex frame -> restored grayscale frame (inference only).
 
-Minimal G1 path: feed the stack stage's output through a pretrained DRUNet (Deep-TEMPEST's
+Feeds the stack stage's output through a pretrained DRUNet (Deep-TEMPEST's
 released checkpoint, or any UNetRes fine-tune). No training happens here.
 
 Outputs: restored.npy (float32 HxW in [0, 1]), restored.png (8-bit, what OCR should read),

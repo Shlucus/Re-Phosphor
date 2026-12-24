@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# First-run bootstrap. Phase A part only: env + no-radio smoke test.
-# Phase B will add: pinned clones of gr-tempest / deep-tempest / KAIR under external/ and the
-# pretrained drunet + deep-tempest checkpoint downloads.
+# Sets up a development environment, then runs the pipeline and the tests without a radio.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if command -v conda >/dev/null; then

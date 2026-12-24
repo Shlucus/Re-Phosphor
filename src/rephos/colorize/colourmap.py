@@ -40,7 +40,7 @@ def _nearest(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return i, np.sqrt(d[np.arange(len(a)), i])
 
 
-# ------------------------------------------------------------------ CM0 baseline
+# ------------------------------------------------------------------ one-harmonic baseline
 @dataclass
 class AmplitudeLUT:
     """Brightness band -> palette colour, from one harmonic's magnitude."""
@@ -70,7 +70,7 @@ class AmplitudeLUT:
         return palette_rgb(self.names)[cls_]
 
 
-# ------------------------------------------------------------------ CM2 multi-harmonic map
+# ------------------------------------------------------------------ multi-harmonic map
 def colour_grid(step: int = 32) -> np.ndarray:
     v = np.arange(0, 256, step)
     v = np.unique(np.append(v, 255))

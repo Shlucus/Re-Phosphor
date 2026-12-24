@@ -1,0 +1,529 @@
+"""One live view for a screen that stands still and for one that moves, close by or far away.
+
+Two things make a leak visible: adding the waves up in step (see rephos.live.still) and adding up
+for long enough. Being in step belongs to the display's clock, not to what is on the screen: the
+blanking and everything that did not just change keep it. So the whole raster shares one lock, while
+every spot of the picture has its own averaging time:
+
+  * a spot that stays the same is averaged on and on, up to max_s;
+  * a spot whose last moments differ from its own average by more than the noise can explain starts
+    again from the moment it changed. The last 0.1 s up to 1.6 s are all tried, so a strong leak
+    follows at once and a weak one as soon as the change can be told from noise at all;
+  * a spot with little averaging behind it is shown coarser, not noisier.
+
+Everything is a running update on one raster, so it costs far less than solving a window again."""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from collections.abc import Callable
+
+import numpy as np
+from scipy.fft import fft, fft2, ifft, ifft2, next_fast_len
+from scipy.ndimage import maximum_filter1d, uniform_filter1d
+
+from rephos.live.scan import ROUGH
+from rephos.live.still import Piece, StillFolder, compiled, inside
+
+
+class ClearFolder:
+    """push() complex samples, then picture() at any time once locked()."""
+
+    BEAT = 6                       # frames per update of the picture
+    SPANS = (1, 2, 4, 8, 16)       # beats: how far back a change is looked for
+    TILE = 4                       # rows that are judged together
+    LOOKS = 20                     # at how clear the picture is, that count: about as long as
+                                   # a faint one is averaged
+    CLEAR = 20                     # detail this far above the noise needs no longer average
+
+    def __init__(self, fs: float, freq_hz: float, tone_hz: float, harmonic: int, h_total: int,
+                 v_total: int, max_s: float = 30.0) -> None:
+        self.start = StillFolder(fs, freq_hz, tone_hz, harmonic, h_total, v_total, max_s)
+        self.start.full = deque(maxlen=int(4 / StillFolder.PIECE_S))
+        self.fs, self.freq = fs, freq_hz
+        self.vt, self.nc, self.n = v_total, self.start.nc, self.start.n
+        self.per_cycle = self.start.per_cycle
+        self.beat_s = self.BEAT * h_total * v_total * harmonic / (freq_hz + tone_hz)
+        self.max_n = max_s / self.beat_s
+        self.locked = False
+        self.fast = _smooth_below(self.vt)     # rows the search for movement looks at
+        self.tiles = np.arange(0, self.vt, self.TILE)
+        self.tile_rows = np.diff(np.append(self.tiles, self.vt))[:, None].astype(np.float32)
+        self.tile_of = np.repeat(np.arange(len(self.tiles)), self.tile_rows[:, 0].astype(int))
+        self.noise = self.usual = 0.0
+        self.beats = 0
+        self.resets = 0.0
+        self.wrong = WRONG[0]          # of the changes that are found, how many may be noise
+        self.detail = self.looked_s = 0.0       # what look() found, and in how much signal
+        self.looks = 0
+
+    @property
+    def seconds(self) -> float:
+        """How long the picture has been averaged where it stood still."""
+        if not self.locked:
+            return self.start.seconds
+        return float(np.median(self.known[::4])) * self.usual * self.beat_s
+
+    @property
+    def quality(self) -> float:
+        """How sure the picture is, 0..1: before the lock, how alike two halves of the signal
+        are; then the share of its detail that is not noise, seen over areas as high as wide."""
+        if not self.locked:
+            return self.start.agreement() if self.start.half else 0.0
+        detail = float(np.var(self.shown))
+        return detail / (detail + float(np.mean(1 / self.known)) / 12)
+
+    def look(self, view: Callable[[np.ndarray], np.ndarray]) -> None:
+        """Measures how clear the picture is, as scan.measure does, in the last few beats. The halves
+        share no noise, so an empty picture gives about 0. view: cuts the active area out of a
+        raster."""
+        if not self.locked or len(self.ring) < self.ring.maxlen:
+            return
+        beats, halves = [b for b, _ in self.ring], []
+        for i in (0, 1):
+            full, keep = np.zeros(self.n, np.complex64), self.start.k.ravel() % self.n
+            full[keep] = fft(sum(beats[i::2]).ravel())[keep]     # the terms that a picture has
+            halves.append(inside(view(ifft(full).reshape(self.vt, self.nc))))
+        a, b = halves
+        seconds = len(beats) * self.beat_s
+        noise = float((np.abs(a - b) ** 2).mean()) / 4 * seconds
+        now = float(np.vdot(a, b).real) / a.size / (noise + 1e-30)
+        if abs(now - self.detail) > 0.5 * self.detail + 4 * ROUGH / seconds:
+            self.looks = 0                       # more than chance: the signal has changed
+        self.looks = min(self.looks + 1, self.LOOKS)
+        self.detail += (now - self.detail) / self.looks
+        self.looked_s = seconds * self.looks ** 0.5     # one listen this long would be as sure
+
+    # ---- lock
+
+    def _begin(self) -> None:
+        """Take over the lock found by the still-picture solver, and its pieces of signal."""
+        s = self.start
+        self.rider = s.rider
+        self.rider.steps = round(self.rider.frame)      # from here on frame by frame
+        self.layer: tuple[np.ndarray, np.ndarray] | None = None
+        self.lost = 0
+        self.speed = np.zeros(2)       # of what moves on the screen, rows and bins per frame
+        self.slide, self.offset = s.slide, 0.0
+        self.sum = np.zeros((self.vt, self.nc), np.complex64)
+        self.known = np.zeros((self.vt, self.nc), np.float32)    # 1 / power of its noise
+        self.match, self.hold = 0j, 0.0
+        self.ring: deque[tuple[np.ndarray, float]] = deque(maxlen=max(self.SPANS))
+        self.held: list[np.ndarray] = []
+        self.calm = np.ones((self.vt, self.nc), np.float32)      # 0 where it just changed
+        self.all_calm = True
+        m = min(len(s.phase), len(s.full))
+        full = list(s.full)[-m:]
+        k = np.fft.fftfreq(self.n, 1 / self.n)
+        t0 = s.t[-1]
+        for z, t, phase, moved in zip(full, list(s.t)[-m:], s.phase[-m:], s.moved[-m:], strict=True):
+            turn = np.exp(-1j * (phase + 2 * np.pi / self.n * k * (self.slide * (t - t0) + moved)))
+            self._piece(ifft(z * turn).reshape(self.vt, self.nc).astype(np.complex64), 2)
+        self.held = []
+        # the next piece starts where the last one, moved by the solver, ends
+        self.offset = float(s.moved[-1]) + self.slide * s.PIECE_S / 2
+        self.turned = float(s.phase[-1])
+        self.locked = True
+
+    def skip(self, samples: int) -> None:
+        self.start.skip(samples)
+
+    def push(self, x: np.ndarray) -> None:
+        self.take(self.ride(x))
+
+    def ride(self, x: np.ndarray) -> list[Piece]:
+        """First half of push(): the samples, turned to stand still. May run beside take()."""
+        return self.start.rider.push(x)
+
+    def take(self, pieces: list[Piece]) -> None:
+        """Second half of push(): the picture."""
+        for p in pieces:
+            if self.locked:
+                self.offset += self.slide * (p.at - self.at) / self.fs
+                self.at = p.at
+                y = self.start.raster(p, self.slide, self.offset)
+                y *= np.complex64(np.exp(-1j * self.turned))
+                self._piece(y.reshape(self.vt, self.nc).astype(np.complex64, copy=False))
+                continue
+            s = self.start
+            s.take(p)
+            if s.fresh >= 20 and s.fresh % 10 == 0:
+                s.solve()
+                if s.agreement() > 0.6:
+                    self._begin()
+                    self.at = p.at + len(p.y)
+
+    # ---- picture
+
+    def _piece(self, y: np.ndarray, beat: int = 0) -> None:
+        lock = not beat
+        beat = beat or self.BEAT
+        if self.beats:
+            # the tone's phase is also the mean colour of the screen: hold on to the picture
+            # itself, where that is not changing. A weak one needs a few pieces for that
+            self.match = self.match * self.hold + complex(np.vdot(self.ref, y))
+            turn = float(np.angle(self.match))
+            y *= np.complex64(np.exp(-1j * turn))
+            if lock:
+                self.turned += 0.3 * turn
+                self.match *= np.exp(-0.3j * turn)
+        self.held.append(y)
+        if len(self.held) == beat:
+            first, last = sum(self.held[:beat // 2]), sum(self.held[beat // 2:])
+            d = first - last
+            self._beat((first + last) / beat,
+                       float(np.median(power(d[::2])) / np.log(2)) / beat ** 2, lock)
+            self.held = []
+
+    def _beat(self, b: np.ndarray, noise: float, lock: bool) -> None:
+        """noise: power of it in one bin of b. Every beat counts by how quiet it was."""
+        self.noise = noise
+        self.usual += (noise - self.usual) * (0.02 if self.usual else 1.0)
+        w = 1 / noise
+        if self.beats >= 2:
+            if lock:
+                self._slide(b)
+                # while nothing moves, every second look is soon enough to see it start
+                if self.layer is not None or self.beats % 2:
+                    b = self._carry(b, w)
+            self._change(b, w)
+        self.sum += w * b
+        self.known += w
+        most = self.max_n / self.usual
+        over = self.known > most
+        if over.any():
+            f = np.where(over, most / self.known, 1).astype(np.float32)
+            self.sum *= f
+            self.known *= f
+        self.ring.append((b, w))
+        self.beats += 1
+        self.mean = self.sum / self.known
+        self.shown = clean(self.mean, 1 / self.known)
+        self.ref = self.shown if self.all_calm else self.shown * self.calm
+        # one beat brings a strong picture back, a faint one loses half a minute of averaging
+        self.wrong = float(np.clip(0.1 * np.var(self.shown) / self.usual, *WRONG))
+        # pieces to look at for a phase good to about 0.1 radian
+        sure = float(np.vdot(self.ref, self.ref).real) / (noise * len(self.held))
+        self.hold = max(0.0, 1 - sure / 50)
+
+    def _slide(self, b: np.ndarray) -> None:
+        """How far this beat sits beside the picture: the part of the difference that looks like
+        the picture's own slope."""
+        wide = np.concatenate([self.shown[:, -1:], self.shown, self.shown[:, :1]], 1)
+        g = wide[:, 2:] - wide[:, :-2]
+        g *= 0.5 * self.calm
+        total = float(np.vdot(g, g).real)
+        off = -float(np.vdot(g, b - self.shown).real) / max(total, 1e-30)
+        # as much trust as the slope stands out from the noise
+        self.late = float(np.clip(off, -0.5, 0.5)) * total / (total + 200 * self.noise)
+        self.offset -= 0.3 * self.late
+        self.slide -= 0.02 * self.late / self.beat_s
+
+    def _carry(self, b: np.ndarray, w: float) -> np.ndarray:
+        """Scrolled text and dragged windows are not new, only somewhere else. A second layer of
+        the averages rides along with whatever moves, and each spot of the picture changes over to
+        it once that explains the signal better. Returns the beat, with its frames put on top of
+        each other where they moved."""
+        n = len(self.held)
+        shown = self.shown if self.layer is None else clean(self.layer[0] / self.layer[1],
+                                                            1 / self.layer[1])
+        look = np.conj(fft2((shown - shown.mean())[:self.fast]))
+        spectrum = power(look)
+        energy = float(spectrum.sum()) / look.size ** 2
+        # divided by the picture's own spectrum, as far as that is above the noise, the match is
+        # a sharp point even for wide strokes and does not lean on what stands still
+        noise = look.size / w
+        look = look / (spectrum + noise)
+        chance = np.sqrt(np.vdot(look, look).real * noise / 2) / look.size
+        # clearly more than chance, and more than a trace of the picture
+        chance = max(chance, 0.01 * float((spectrum / (spectrum + noise)).mean()))
+        best, shift = 0.0, (0, 0)
+        todo, tried = [self.speed], []
+        while todo and len(tried) < 5:
+            speed = todo.pop(0)
+            if any(np.abs(speed - t).max() * n < 1 for t in tried):
+                continue
+            tried.append(speed)
+            # what moved is missing where it was and extra where it is now
+            x = self._along(speed) if speed.any() else b
+            by, sure = self._shift(x - self.mean, look, speed * n + self.speed * n * self.lost,
+                                   self.layer is not None and self.followed > 0)
+            sure /= chance
+            if sure > best * 1.02:
+                best, shift, along, found = sure, by, x, speed
+                by = by[0] - self.speed[0] * n * self.lost, by[1] - self.speed[1] * n * self.lost
+                # moving all the time, or read off the middle of the beat, but for the part the
+                # speed made up for
+                by = np.array(by)
+                todo = [by / n, (by - speed * (n - 1) / 2) / ((n + 1) / 2)]
+            if sure < 7:
+                break
+        if best < 7:
+            return self._rest(b)
+        # a first guess of the speed may be well off, but not the direction
+        off = np.abs(np.array(shift) - self.speed * n * (1 + self.lost))
+        astray = self.layer is not None and np.any(off > (12, 3)) and not (
+            self.followed < 3 and self.speed @ np.array(shift) > 0)
+        if astray:
+            return self._rest(b)
+        if self.layer is None:
+            self.layer = self.sum, self.known
+            self.followed = 0
+            self.moves = np.zeros((len(self.tiles), self.nc), np.float32)
+        self.speed = found + (0.3 if self.followed > 2 else 1) * (
+            np.array(shift) / n / (1 + self.lost) - found)
+        own = (0.1 * np.abs(self.shown)) ** 2
+        # never quite the right place: no more of the past than it takes to be clear of the noise
+        total, known = (np.roll(x, shift, (0, 1)) for x in self.layer)
+        keep = np.minimum(0.95, self.CLEAR / energy / known)
+        edge = slice(0, shift[0]) if shift[0] > 0 else slice(self.vt + shift[0], self.vt)
+        keep[edge] = 0.01                                  # comes in from outside
+        total, known = total * keep, known * keep
+        moved = total / known
+        # who explains it better, spot by spot
+        d = b - self.mean
+        var = 1 / w + 1 / self.known + own
+        stay = power(d) / var + np.log(var)
+        d = along - moved
+        var = 1 / w + 1 / known + np.roll(own, shift, (0, 1))
+        go = power(d) / var + np.log(var)
+        gain = self._tile(stay - go) * self.tile_rows
+        moves = np.clip(0.9 * self.moves + gain, -20, 20)
+        spot, around = box(moves, (3, 3)) * 9, box(moves, (15, 9)) * 135
+        take = (spot > 9) | ((around > 9) & (spot > -4))
+        if gain[take].sum() < 30:                          # it came to rest
+            return self._rest(b)
+        self.lost, self.moves = 0, moves
+        self.followed += 1
+        take = take[self.tile_of]
+        self.layer = total + w * along, known + w
+        self.known = np.where(take, known, self.known)
+        self.sum = np.where(take, total, self.sum)
+        self.mean = np.where(take, moved, self.mean)
+        self.shown = np.where(take, np.roll(shown, shift, (0, 1)), self.shown)
+        for i, (x, v) in enumerate(self.ring):
+            self.ring[i] = np.where(take, moved, x), v
+        return np.where(take, along, b)
+
+    def _rest(self, b: np.ndarray) -> np.ndarray:
+        self.lost += 1
+        if self.lost > 2 or self.layer is None:
+            self.speed, self.layer, self.lost = np.zeros(2), None, 0
+        return b
+
+    def _shift(self, now: np.ndarray, look: np.ndarray, guess: np.ndarray, near_by: bool
+               ) -> tuple[tuple[int, int], float]:
+        """(rows, bins) by which the picture (its spectrum `look`) turns up in `now`, and how
+        clearly. Among lines of text it is the one closest to the guess."""
+        match = ifft2(fft2(now[:self.fast]) * look).real
+        far, side = min(self.vt // 5, 120), max(2, self.nc // 8)
+        near = np.roll(match, (far, side), (0, 1))[:2 * far + 1, :2 * side + 1]
+        near[far, side] = 0
+        lag = np.hypot(np.arange(-far, far + 1)[:, None] - guess[0],
+                       (np.arange(-side, side + 1) - guess[1]) * far / side)
+        # a page scrolls straight up or down, and few things are dragged at a slant
+        near[:, :side] *= 0.8
+        near[:, side + 1:] *= 0.8
+        near[far] /= 0.8
+        near = near * np.where(lag < 16, 1, 0.4) if near_by else near * (1 - 0.3 * lag / far)
+        y, x = np.unravel_index(int(near.argmax()), near.shape)
+        return (int(y) - far, int(x) - side), float(near[y, x])
+
+    def _along(self, speed: np.ndarray) -> np.ndarray:
+        """The frames of this beat, each moved to where the last one is."""
+        n = len(self.held)
+        total = np.zeros_like(self.held[0])
+        for i, y in enumerate(self.held):
+            by = np.rint(speed * (n - 1 - i)).astype(int)
+            total += np.roll(y, tuple(by), (0, 1)) if by.any() else y
+        return total / n
+
+    def _change(self, b: np.ndarray, w: float) -> None:
+        """Forget what no longer holds: per tile, the last n beats against all before them."""
+        # what the lock's own small errors can do: a little of the level, a little of the slope
+        shown, slope = self._energies(self.shown)
+        own = 0.04 ** 2 * shown + 0.06 ** 2 * slope
+        known = self._tile(self.known)
+        best: np.ndarray | float = 0.0
+        since = np.zeros(known.shape, np.int8)
+        recent, weight = w * b, w
+        total = self.sum + recent      # b itself is not in the sum yet
+        for n in self.SPANS:
+            # a longer look back changes slowly, so it is looked at less often
+            if n > len(self.ring) + 1 or self.beats % max(1, n // 2):
+                break
+            for x, v in (self.ring[-i] for i in range(n // 2, n) if i):
+                add(recent, x, v)
+                weight += v
+            before = known - (weight - w)
+            old = before > 0.5 * w
+            before = np.maximum(before, 0.5 * w)
+            # recent / weight - (total - recent) / before, on tiles of equal age
+            d = self._differ(recent, total, 1 / weight + 1 / before, 1 / before)
+            sure, enough = self._surprise(d, old / (1 / weight + 1 / before + own))
+            since = np.where((sure > enough) & (sure > best) & old, n, since)
+            best = np.maximum(best, sure)
+        self.resets = float((since > 0).mean())
+        if not self.resets:
+            if not self.all_calm:
+                self.calm += 0.3 * (1 - self.calm)
+                self.all_calm = bool(self.calm.min() > 0.999)
+            return
+        self.all_calm = False
+        self.calm += 0.3 * ((since == 0)[self.tile_of] - self.calm)
+        since = since[self.tile_of]
+        for n in self.SPANS:
+            hit = since == n
+            if hit.any():              # only the beats since then, b still to come
+                past = [self.ring[-i] for i in range(1, n)]
+                self.sum[hit] = sum(v * x[hit] for x, v in past)
+                self.known[hit] = sum(v for _, v in past)
+
+    def _tile(self, x: np.ndarray) -> np.ndarray:
+        """Mean over each few rows."""
+        return np.add.reduceat(x, self.tiles, axis=0, dtype=np.result_type(x, np.float32)
+                               ) / self.tile_rows
+
+    def _energies(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Power per tile, of x and of its slope along the line."""
+        if compiled is None:
+            return (self._tile(power(x)),
+                    self._tile(power(np.roll(x, -1, 1) - np.roll(x, 1, 1))))
+        out = np.empty((2, len(self.tiles), self.nc), np.float32)
+        compiled.energies(np.ascontiguousarray(x, np.complex64), out[0], out[1], *x.shape, self.TILE)
+        return out[0], out[1]
+
+    def _differ(self, x: np.ndarray, y: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        """x * a - y * b, with a and b per tile."""
+        a, b = (np.ascontiguousarray(v, np.float32) for v in (a, b))
+        if compiled is None:
+            return x * a[self.tile_of] - y * b[self.tile_of]
+        out = np.empty(x.shape, np.complex64)
+        compiled.differ(np.ascontiguousarray(x, np.complex64), np.ascontiguousarray(y, np.complex64),
+                        out, a, b, *x.shape, self.TILE)
+        return out
+
+    def _surprise(self, d: np.ndarray, sure: np.ndarray) -> tuple[np.ndarray, float]:
+        """How unlikely the differences d (noise power 1 / sure) are as noise, per tile: the most of a
+        small strong change, a large faint one and a large even one, as -log10 of the chance. And
+        how much is enough: where a lot has changed, less is needed to believe the next one."""
+        if compiled is not None:
+            out = np.empty(sure.shape, np.float32)
+            enough = compiled.surprise(np.ascontiguousarray(d, np.complex64),
+                                       np.ascontiguousarray(sure, np.float32), out, *d.shape,
+                                       self.TILE, PATCHES, STEPS, self.wrong)
+            return out, enough
+        on = sure > 0
+        if not on.any():
+            return np.zeros(sure.shape, np.float32), 99.0
+        stats = (self._tile(power(d)) * sure,
+                 power(box(self._tile(d) * np.sqrt(3 * self.tile_rows * sure), (3, 1))))
+        out, found = np.zeros(sure.shape, np.float32), np.zeros(len(STEPS))
+        # a few thousand values tell what is normal, taken so that they come from every column
+        every = max(3, np.count_nonzero(on) // 3500)
+        while every > 3 and math.gcd(every, self.nc) > 1:
+            every += 1
+        for which, *size, top, low, mid in PATCHES:
+            z = box(stats[which], size)
+            if size != [1, 1]:
+                z = z / np.maximum(box(on.astype(np.float32), size), 0.3)
+            # interference comes in stripes and bursts, so what is normal is read off the calmest
+            # part: the blanking alone is more than that
+            a, b = np.percentile(z[on][::every], (5, 15))
+            z = 1 + (z - max(1.0, float(b) / mid)) / max(1.0, float(b - a) / (mid - low))
+            z = np.maximum(z, 1)
+            z = 6 / (top - 1 - np.log(top)) * (z - 1 - np.log(z)) * on
+            # patches overlap: one that is found is found at all the tiles it covers
+            found += [np.count_nonzero(z > t) / np.prod(size) for t in STEPS]
+            # all of the patch is in doubt
+            for axis, n in enumerate(size):
+                if n > 1:
+                    z = maximum_filter1d(z, n, axis, mode="wrap")
+            out = np.maximum(out, z)
+        chance = len(PATCHES) * np.count_nonzero(on) * 10.0 ** -np.array(STEPS)
+        ok = np.flatnonzero(chance < self.wrong * found)
+        return out, STEPS[ok[0]] if len(ok) else STEPS[-1]
+
+    def picture(self) -> np.ndarray | None:
+        """Complex (v_total, bins) raster, each spot as fine as its averaging allows."""
+        if self.locked:
+            return self.shown
+        return self.start.picture() if self.start.half else None
+
+
+def _smooth_below(n: int) -> int:
+    """The largest number up to n that a Fourier transform is fast for."""
+    return next(m for m in range(n, 0, -1) if next_fast_len(m) == m)
+
+
+def power(x: np.ndarray) -> np.ndarray:
+    return x.real ** 2 + x.imag ** 2
+
+
+def add(total: np.ndarray, x: np.ndarray, by: float) -> None:
+    """total += by * x"""
+    if compiled is not None and total.dtype == x.dtype == np.complex64:
+        compiled.lean(total, np.ascontiguousarray(x), by)
+    else:
+        total += by * x
+
+
+def box(x: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    for axis, n in enumerate(size):
+        if n > 1:
+            x = (uniform_filter1d(x.real, n, axis, mode="wrap")
+                 + 1j * uniform_filter1d(x.imag, n, axis, mode="wrap")) if np.iscomplexobj(x) \
+                else uniform_filter1d(x, n, axis, mode="wrap")
+    return x
+
+
+def clean(x: np.ndarray, var: np.ndarray) -> np.ndarray:
+    """Take out what noise of the given power explains. The picture is split into ever coarser
+    detail (a bin is as wide as about 16 rows, so rows first), and detail is kept as far as it
+    stands out around that spot."""
+    out = np.zeros_like(x)
+    if compiled is not None and x.dtype == np.complex64:
+        compiled.clean(np.ascontiguousarray(x), np.ascontiguousarray(var, np.float32), out, *x.shape,
+                       LEVELS)
+        return out
+    for rows, bins, share, strict in LEVELS:
+        low = smooth(x, rows, bins)
+        d = x - low
+        p = box(power(d), (4 * rows + 1, 3))
+        out += d * np.maximum(0, 1 - strict * share * var / (p + 1e-30))
+        x = low
+    return out + x
+
+
+# rows and bins between the taps of each split, the share of white noise in its detail, and how
+# many times that the detail has to be: single lines look like noise the most
+LEVELS = ((2, 1, 0.375, 2.5), (4, 1, 0.110, 2.5), (8, 1, 0.045, 1.5), (16, 2, 0.0475, 1.5),
+          (32, 4, 0.0079, 1.5))
+
+
+# where a change is looked for: energy or even level, tiles, bins, the highest value white noise
+# reaches about once in a million, and its 5 and 15 % points
+PATCHES = ((0, 1, 1, 5.5, 0.34, 0.51), (0, 3, 3, 2.1, 0.74, 0.83), (1, 3, 3, 4.8, 0.43, 0.58),
+           (1, 7, 5, 2.5, 0.65, 0.76))
+
+
+# what may be enough for a change, and how many of those found may be noise: in a faint picture, and
+# in a strong one. There are thousands of looks a minute
+STEPS = (6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5, 10.0)
+WRONG = 1e-4, 1e-2
+
+
+def smooth(x: np.ndarray, rows: int, bins: int) -> np.ndarray:
+    """[1 2 1] / 4 with holes, periodic."""
+    for axis, by in ((0, rows // 2), (1, bins // 2)):
+        if by:
+            x = np.concatenate([x[-by:], x, x[:by]]) if axis == 0 else \
+                np.concatenate([x[:, -by:], x, x[:, :by]], 1)
+            n = x.shape[axis]
+            y = x[:n - 2 * by] + x[2 * by:] if axis == 0 else x[:, :n - 2 * by] + x[:, 2 * by:]
+            y *= 0.5
+            y += x[by:n - by] if axis == 0 else x[:, by:n - by]
+            y *= 0.5
+            x = y
+    return x

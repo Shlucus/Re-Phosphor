@@ -49,9 +49,10 @@ def fold(start: float, step: float, size: int, *signals: np.ndarray) -> list[np.
     runs = _runs(start, step, count, size, stride)
     if runs is None:
         idx = (start + step * np.arange(count)).astype(np.int64) % size
-        out = [np.bincount(idx, x, size) for x in signals]
+        out = [np.bincount(idx, x.real, size) + 1j * np.bincount(idx, x.imag, size)
+               if np.iscomplexobj(x) else np.bincount(idx, x, size) for x in signals]
         return [*out, np.bincount(idx, minlength=size).astype(np.float64)]
-    out = [np.zeros(size) for _ in range(len(signals) + 1)]
+    out = [*(np.zeros(size, np.result_type(x, np.float64)) for x in signals), np.zeros(size)]
     for i, end, b in runs:
         bins = slice(b, b + stride * (end - i), stride)
         for total, x in zip(out, signals, strict=False):

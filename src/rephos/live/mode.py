@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+CLEAR = 0.8             # detail x seconds of averaging at which big text reads well
+
 
 @dataclass(frozen=True)
 class Timing:
@@ -69,3 +71,55 @@ def lookup(name: str) -> Timing:
     known = ", ".join(COMMON_MODES)
     raise ValueError(f"unknown mode {name!r}; known: {known} "
                      "(or give --width/--height/--h-total/--v-total/--refresh)")
+
+
+def _cta(name: str, timing: Timing) -> dict[str, Timing]:
+    """A TV timing and its 1000/1001 twin (59.94 Hz and friends): most sources can send either."""
+    t = timing
+    slow = Timing(t.width, t.height, t.h_total, t.v_total, t.refresh_hz * 1000 / 1001)
+    return {name: t, f"{t.width}x{t.height}@{slow.refresh_hz:.2f}": slow}
+
+
+def cvt_reduced(width: int, height: int, refresh: float, version: int = 1) -> Timing:
+    """VESA CVT reduced-blanking timing: what a graphics card makes up for a flat panel."""
+    vbi = int(460.0 / ((1e6 / refresh - 460.0) / height)) + 1       # at least 460 us of blanking
+    if version == 1:
+        ratio = width / height
+        vsync = next((v for r, v in ((4 / 3, 4), (16 / 9, 5), (16 / 10, 6), (5 / 4, 7), (15 / 9, 7))
+                      if abs(ratio - r) < 0.01), 10)
+        h_total, v_total, step = width + 160, height + max(vbi, 9 + vsync), 0.25e6
+    else:
+        h_total, v_total, step = width + 80, height + max(vbi, 15), 1e3
+    clock = int(refresh * v_total * h_total / step) * step
+    return Timing(width, height, h_total, v_total, clock / (h_total * v_total))
+
+
+MAX_CLOCK_HZ = 340e6   # above this HDMI scrambles what it sends: no picture to find
+
+
+def known_timings() -> dict[str, Timing]:
+    """Everything worth looking for when nobody says what the screen is: the common modes, TV
+    timings at both 60 and 59.94 Hz, and reduced-blanking timings up to 165 Hz."""
+    out = dict(COMMON_MODES)
+    for w, h, ht, vt, hz in ((1280, 720, 1650, 750, 60), (1920, 1080, 2200, 1125, 60),
+                             (1920, 1080, 2200, 1125, 30), (1920, 1080, 2750, 1125, 24),
+                             (3840, 2160, 4400, 2250, 30), (3840, 2160, 5500, 2250, 24)):
+        for name, t in _cta(f"{w}x{h}@{hz}", Timing(w, h, ht, vt, float(hz))).items():
+            out.setdefault(name, t)
+    for w, h, ht, vt, hz in ((1920, 1080, 2640, 1125, 100), (1920, 1080, 2200, 1125, 120),
+                             (1280, 720, 1980, 750, 100), (1280, 720, 1650, 750, 120),
+                             (3840, 2160, 5280, 2250, 25), (2560, 1080, 3000, 1100, 60)):
+        out.setdefault(f"{w}x{h}@{hz}", Timing(w, h, ht, vt, float(hz)))
+    for w, h in ((1280, 720), (1280, 800), (1366, 768), (1440, 900), (1600, 900), (1680, 1050),
+                 (1920, 1080), (1920, 1200), (2560, 1080), (2560, 1440), (2560, 1600),
+                 (3440, 1440), (3840, 2160)):
+        for hz in (30, 50, 60, 75, 100, 120, 144, 165):
+            if hz == 30 and w < 2560:
+                continue                 # only screens too big for 60 Hz fall back to 30
+            for version in (1, 2):
+                t = cvt_reduced(w, h, hz, version)
+                same = any((t.h_total, t.v_total) == (o.h_total, o.v_total)
+                           and abs(t.refresh_hz / o.refresh_hz - 1) < 2e-5 for o in out.values())
+                if t.pixel_clock_hz <= MAX_CLOCK_HZ and not same:
+                    out[f"{w}x{h}@{hz}-rb{version if version > 1 else ''}"] = t
+    return out

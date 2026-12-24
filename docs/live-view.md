@@ -1,0 +1,117 @@
+# Live view
+
+## Install
+
+On Linux:
+
+```bash
+git clone https://github.com/Shlucus/Re-Phosphor && cd Re-Phosphor && ./install.sh
+```
+
+Afterwards `rephos` opens the live window from any folder, and so does the Re-Phosphor icon in the
+menu. Nothing needs root. To update, run `git pull` and `./install.sh` again. `./install.sh --remove`
+takes everything away.
+
+On Windows and macOS: `pipx install git+https://github.com/Shlucus/Re-Phosphor`.
+
+Two small C files make averaging faster. They are built during the install when a C compiler is
+present. Without one the same steps run in Python, which is slower.
+
+## Start
+
+```bash
+rephos                         # find a screen, show it and follow it
+rephos live --full-search      # list every screen in reach first, then pick one
+rephos scan --pictures found/  # only list them, with a small picture of each
+```
+
+The window asks which radio to use and remembers the answer (`--radio` skips the question). It then
+shows what the search is doing, and changes to the picture as soon as there is one.
+
+The first clear picture opens at once. When all are faint, they are compared first. **More screens**
+goes on with the search, and pressed again it looks more thoroughly. If the antenna moves and the
+signal fades, frequency and gain are picked again for the same screen.
+
+## The strip beside the picture
+
+On top is the band the radio is tuned to, live, with the tone the picture is locked on in green. Below
+is every multiple of the screen's pixel clock:
+
+- The filled bar is how clear the picture was when that frequency was last measured.
+- The thin outline is how strong the signal is. A strong signal does not have to carry a picture.
+- A dot has not been measured yet.
+- A dark bar was measured before the signal changed.
+
+Click a bar to go there. A radio hears one of them at a time, so the picture pauses while others are
+measured.
+
+## Controls
+
+**Live** is for the radio:
+
+| Control | Keys | |
+|---|---|---|
+| Screen | | step through the screens that were found, or type a number and Enter in the terminal |
+| Band | Up, Down | next multiple of the pixel clock |
+| Gain | `+`, `-` | of the radio |
+| Average | `[`, `]` | longest averaging: longer is cleaner, shorter follows faint changes sooner |
+| Automatic | `a` | back to picking band and gain by itself, after you set one by hand |
+| Measure all | | listen at every multiple once, which takes some seconds |
+| More screens / Find screens | | go on with the search for other screens / start a new one |
+| Save picture | | a `.png` in the current folder |
+
+**Picture** is for how the picture is shown. It does not touch the reception:
+
+| Control | Keys | |
+|---|---|---|
+| Strength / Phase | `p` | Strength shows how strong the signal is at every spot. Phase uses the timing of its waves too: the background is dark, and other colors stand out from it, even equally strong ones |
+| Heat / Gray | `h` | dark is purple, bright is orange and yellow |
+| Invert | `i` | dark becomes bright: light text on a dark page is often easier to make out |
+
+Real colors, Brightness, Contrast, Sharpen and Less noise are laid out but do nothing yet. The same
+goes for Apply on the **Manual** tab.
+
+Tab hides the strip, and `--no-sidebar` leaves it out.
+
+<img src="images/live-window-phase.png" width="783" alt="The live window with the phase view on: bright letters on a black page">
+
+*Phase view. A recording from about 2 ft away, replayed.*
+
+<img src="images/live-window-heat.png" width="783" alt="The live window with heat colors on">
+
+*The same recording in heat colors.*
+
+## Radios
+
+| Radio | `--radio` | Needs | Tested |
+|---|---|---|---|
+| RTL-SDR | `rtl`, or `rtl:1` for the second one | `rtl_tcp` (package `rtl-sdr`) | yes |
+| RTL-SDR on another machine | `rtl_tcp://HOST:PORT` | a tunnel: `rtl_tcp` has no password | no |
+| HackRF | `hackrf` | `hackrf_transfer` | not on the device yet |
+| Airspy, SDRplay, LimeSDR, USRP and others | `soapy:driver=...` | SoapySDR's Python module | not yet |
+
+## Useful options
+
+| Option | |
+|---|---|
+| `--mode 1920x1080@60` | look for one mode only, which is faster |
+| `--low`, `--high` | limits of the search, in Hz |
+| `--freq 320.2e6 --mode 800x600@60` | no search: stay on this frequency |
+| `--file rec.cu8 --freq ... --mode ...` | replay an `rtl_sdr` recording |
+| `--max-memory 60` | longest average in seconds |
+| `--mp4 out.mp4` | save the view as a video (needs `ffmpeg`) |
+
+With `--freq` only the band in use is measured, and with a recording only the averaging can be changed.
+`rephos live --help` lists everything.
+
+## Nothing shows up?
+
+1. Put the antenna right beside the HDMI cable, near the plug.
+2. Show large, high-contrast text. A plain page leaks no detail, and thin lines are too fine for an
+   RTL-SDR.
+3. Close video streaming apps. They can blank the leaked picture.
+4. Set the monitor to 800x600 or 1280x720 at 60 Hz. Fewer pixels means more detail per sample.
+5. Move other electronics away: chargers, 3D printers and USB hubs can be louder than the leak.
+
+A well-shielded cable may simply not leak enough. That is good news for its owner, and still worth
+[reporting](https://github.com/Shlucus/Re-Phosphor/issues/new/choose).

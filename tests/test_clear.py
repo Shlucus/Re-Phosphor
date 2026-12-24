@@ -1,0 +1,313 @@
+"""rephos live, waves in step: a leak far below the noise, a wandering receiver, other devices, lost
+samples, and a screen that changes, scrolls or stands still."""
+
+from __future__ import annotations
+
+import threading
+
+import numpy as np
+import pytest
+
+from rephos.live import LiveConfig, clear, run_clear, still
+from rephos.live.run import _ahead
+from rephos.live.still import CarrierFinder, find_steady_blanking
+
+FS, FREQ, H = 1.0e6, 280.2e6, 7
+HT, VT, W, HGT = 1056, 628, 800, 600
+
+
+def screen() -> np.ndarray:
+    s = np.zeros((HGT, W))
+    s[80:250, 100:380] = 1
+    s[330:520, 450:700] = 1
+    return s
+
+
+def leak(seconds: float, snr_db: float, seed: int = 0, clock_ppm: float = -4.0, tuner_hz: float = 150.0,
+         drift: float = 2.0, wander: float = 1.0, spur: float = 0.0, shows=None) -> np.ndarray:
+    """Complex samples of a screen on harmonic H; drift in Hz/s, wander in turns. shows(t) is what
+    the screen shows at time t."""
+    n = int(FS * seconds)
+    t = np.arange(n) / FS
+    pclk = 40e6 * (1 + clock_ppm * 1e-6)
+    off = drift / 2 * t * t + wander * np.sin(2 * np.pi * 0.7 * t)
+    px = pclk * t + off / H + 12345.6                  # turns of the tone at the antenna / H
+    frame, px = np.divmod(px, HT * VT)
+    y, x = np.divmod(px.astype(np.int64), HT)
+    amp = np.full(n, 0.2 + 0.5j)
+    act = (x < W) & (y < HGT)
+    if shows is None:
+        lit = screen()[y[act], x[act]]
+    else:
+        f, ya, xa = frame[act], y[act], x[act]
+        lit, new = np.empty(len(f)), np.flatnonzero(np.diff(f)) + 1
+        for a, b in zip([0, *new], [*new, len(f)], strict=True):
+            lit[a:b] = shows(f[a] * HT * VT / pclk)[ya[a:b], xa[a:b]]
+    amp[act] = np.where(lit > 0, 1.0 - 0.3j, 0.4 + 0.1j)
+    turn = (H * pclk - FREQ + tuner_hz) * t + off
+    rng = np.random.default_rng(seed)
+    noise = 10 ** (-snr_db / 20) / np.sqrt(2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    out = amp * np.exp(2j * np.pi * (turn % 1)) + noise
+    if spur:
+        out += spur * np.exp(2j * np.pi * ((H * 40e6 - FREQ + 5400.0) * t))
+    return out
+
+
+class Source:
+    realtime = False
+
+    def __init__(self, x: np.ndarray, lose: tuple[int, int] | None = None) -> None:
+        v = np.empty(2 * len(x), np.float32)
+        v[0::2], v[1::2] = x.real, x.imag
+        self.data = np.clip(np.round(v * 9 + 127.5), 0, 255).astype(np.uint8)
+        self.lose, self.last_gap_bytes = lose, 0
+
+    def chunks(self, nbytes: int):
+        for j in range(len(self.data) // nbytes):
+            if self.lose and self.lose[0] <= j < self.lose[1]:
+                self.last_gap_bytes += nbytes
+                continue
+            yield self.data[j * nbytes:(j + 1) * nbytes].tobytes()
+            self.last_gap_bytes = 0
+
+
+class Keep:
+    def __init__(self) -> None:
+        self.frames = []
+
+    def show(self, g: np.ndarray) -> bool:
+        self.frames.append(g)
+        return True
+
+
+def match(g: np.ndarray, want: np.ndarray | None = None) -> float:
+    cols = np.linspace(0, W, g.shape[1] + 1).astype(int)
+    want = np.add.reduceat(screen() if want is None else want, cols[:-1], axis=1) / np.diff(cols)
+    return float(np.corrcoef(g.astype(float).ravel(), want.ravel())[0, 1])
+
+
+def run(x: np.ndarray, **kw) -> tuple:
+    keep = Keep()
+    folder = run_clear(LiveConfig(rate_sps=FS), Source(x, **kw), [keep], FREQ, log=lambda m: None)
+    return folder, keep.frames
+
+
+def test_picture_far_below_the_noise():
+    folder, frames = run(leak(10, -17))
+    assert folder.locked and folder.quality > 0.8
+    assert match(frames[-1]) > 0.8
+
+
+def test_lost_samples_do_not_break_it():
+    _, frames = run(leak(8, -12), lose=(16, 21))
+    assert match(frames[-1]) > 0.8
+
+
+def test_noise_alone_does_not_lock():
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal(int(6 * FS)) + 1j * rng.standard_normal(int(6 * FS))
+    folder, _ = run(x)
+    assert not folder.locked and folder.quality < 0.4
+
+
+def test_a_stronger_tone_from_another_device_is_not_taken():
+    f = CarrierFinder(FS, FREQ, 40e6, HT)
+    x = leak(3, -8, spur=3.0)
+    for a in range(3):
+        f.push(x[int(a * FS):int((a + 1) * FS)])
+    tone, score = f.find()
+    assert abs(tone - (H * 40e6 * (1 - 4e-6) - FREQ + 150)) < 15
+    assert score > 12
+
+
+def test_a_tone_stronger_than_all_the_noise_is_taken_out():
+    folder, frames = run(leak(5, -12, spur=8.0))
+    assert match(frames[-1]) > 0.8
+
+
+def test_a_new_picture_replaces_the_old_one_at_once():
+    late = np.roll(screen(), (90, -60), (0, 1))
+    _, frames = run(leak(6, 0, shows=lambda t: screen() if t < 4.5 else late))
+    before = [match(g) for g in frames]
+    assert min(before[-9:-7]) > 0.85
+    assert match(frames[-3], late) > 0.85
+
+
+def test_only_what_changed_starts_again():
+    late = screen()
+    late[330:520, 450:700] = 0
+    folder, _ = run(leak(6, -8, shows=lambda t: screen() if t < 4.0 else late))
+    age = np.median(folder.known, axis=1) * folder.usual * folder.beat_s
+    assert folder.seconds > 5
+    assert (folder.known * folder.usual * folder.beat_s < 2.5).mean() > 0.03
+    assert age.max() > 5
+
+
+def test_scrolling_text_stays_sharp():
+    rng = np.random.default_rng(5)
+    page = np.zeros((1500, W))
+    for y in range(20, 1450, 50):
+        for x in range(20, 700, 60):
+            page[y:y + 24, x:x + 40] = rng.random() < 0.6
+
+    def shows(t: float) -> np.ndarray:
+        top = int(max(0.0, t - 3.0) * 180)
+        return page[top:top + HGT]
+
+    folder, frames = run(leak(5, 0, shows=shows))
+    # one double anywhere turns every raster into doubles, which is slow and skips the C steps
+    rasters = folder.sum, folder.mean, folder.shown, folder.ring[-1][0], folder.known, folder.calm
+    assert [x.dtype for x in rasters] == [np.complex64] * 4 + [np.float32] * 2
+    still = match(frames[6], shows(0))
+    # a view is some frames old
+    moving = max(match(frames[-1], shows(4.99 - k / 60)) for k in range(18))
+    assert moving > 0.85 * still
+
+
+def test_what_moved_can_vanish_without_a_match(monkeypatch):
+    page = (np.random.default_rng(5).random((50, 20)) < 0.4).repeat(30, 0).repeat(40, 1).astype(float)
+    find, lost = clear.ClearFolder._shift, []
+
+    def shift(self, *a):
+        if self.layer is not None and self.followed > 2:
+            lost.append(self.beats)
+            return (0, 0), 0.0
+        return find(self, *a)
+
+    monkeypatch.setattr(clear.ClearFolder, "_shift", shift)
+    folder, _ = run(leak(5, 0, shows=lambda t: page[int(max(0.0, t - 3.0) * 180):][:HGT]))
+    assert lost and folder.beats > lost[0] + 5
+
+
+def test_a_run_can_be_ended_from_outside():
+    x = leak(5, -5)
+    source, keep = Source(x), Keep()
+    folder = run_clear(LiveConfig(rate_sps=FS), source, [keep], FREQ, log=lambda m: None,
+                       stop=lambda f: f.locked)
+    assert folder.locked and len(keep.frames) < 12
+
+
+def test_tuned_where_no_harmonic_is():
+    with pytest.raises(ValueError, match="tune near 280"):
+        CarrierFinder(FS, 262e6, 40e6, HT)
+
+
+def test_blanking_is_found_whatever_the_picture():
+    rng = np.random.default_rng(1)
+    img = rng.random((VT, 40)) + 1j * rng.random((VT, 40))
+    img[HGT:], img[:, 30:] = 0.5 + 0.2j, 0.5 + 0.2j
+    assert find_steady_blanking(np.roll(img, (100, 7), (0, 1)), 1 - W / HT, VT - HGT) == (100, 7)
+
+
+def test_noise_is_hardly_ever_taken_for_a_change() -> None:
+    """There are ten looks a second, and each wrong one wipes a patch of a faint picture."""
+    folder = clear.ClearFolder(2.5e6, 280.2e6, -2e5, 7, 1056, 628)
+    rng = np.random.default_rng(0)
+    sure = np.ones((len(folder.tiles), folder.nc), np.float32)
+    wrong = 0
+    for _ in range(300):
+        d = rng.standard_normal((folder.vt, 2 * folder.nc), np.float32).view(np.complex64) / 2 ** 0.5
+        found, enough = folder._surprise(d, sure)
+        wrong += bool((found > enough).any())
+    assert wrong <= 1
+    d[200:240, 20:28] += 1.5                 # a real one is seen
+    found, enough = folder._surprise(d, sure)
+    assert (found > enough)[50:60, 20:28].mean() > 0.8
+
+
+@pytest.mark.skipif(still.compiled is None, reason="installed without a C compiler")
+@pytest.mark.parametrize("shape", [(628, 66), (81, 17)])
+def test_compiled_steps_match_numpy(monkeypatch, shape):
+    rng = np.random.default_rng(3)
+    h, w = shape
+
+    def noise(*size):
+        return (rng.standard_normal(size) + 1j * rng.standard_normal(size)).astype(np.complex64)
+
+    folder = clear.ClearFolder(2.5e6, 240e6, 0.0, 6, 1056, h, 5.0)
+    x, y = noise(h, w), noise(h, w)
+    x[h // 3:h // 2, 3:9] += 2
+    var = rng.uniform(0.2, 2, (h, w)).astype(np.float32)
+    tiles = len(folder.tiles), w
+    a, b = rng.uniform(0.1, 1, (2, *tiles)).astype(np.float32)
+    signal = noise(3 * h * w)
+    piece = still.Piece(signal, 12345, 77.7, 1e-5)
+
+    def run():
+        total = x.copy()
+        clear.add(total, y, 0.37)
+        return (clear.clean(x, var), folder._differ(x, y, a, b), *folder._surprise(x, a),
+                folder.start.raster(piece, 0.6, -2.5), total)
+
+    fast = run()
+    monkeypatch.setattr(clear, "compiled", None)
+    monkeypatch.setattr(still, "compiled", None)
+    for i, (f, s) in enumerate(zip(fast, run(), strict=True)):
+        if i == 2:                     # chances that are never enough are not worked out in C
+            assert ((s > 6) & (s < 40)).any()
+            f, s = (np.where(v > 5.5, v, 0) for v in (f, s))
+            assert np.mean(np.abs(f - s) > 0.05 * s + 0.1) < 0.01     # nor percentiles interpolated
+        else:
+            np.testing.assert_allclose(f, s, atol=2e-4)
+
+
+def test_ahead_keeps_order_passes_errors_and_stops():
+    assert list(_ahead(iter(range(20)), lambda: True)) == list(range(20))
+
+    def broken():
+        yield 1
+        yield 2
+        raise OSError("radio gone")
+
+    with pytest.raises(OSError, match="radio gone"):
+        list(_ahead(broken(), lambda: True))
+    before = threading.active_count()
+    ahead = _ahead(iter(range(1000)), lambda: True)
+    assert [next(ahead) for _ in range(3)] == [0, 1, 2]
+    ahead.close()
+    assert threading.active_count() == before
+
+
+def test_blanking_is_not_lost_on_a_plain_page():
+    def raster(active):
+        r = np.full((VT, 66), 0.4 + 0.3j, np.complex64)
+        r[:HGT, :50] = active
+        rng = np.random.default_rng(1)
+        r += 0.02 * (rng.standard_normal(r.shape) + 1j * rng.standard_normal(r.shape))
+        return np.roll(r, (100, 7), (0, 1))
+
+    busy = np.random.default_rng(2).random((HGT, 50))
+    plain = np.zeros((HGT, 50)) + 1.0
+    plain[:60] = busy[:60]             # a large even area under a busy title bar
+    finder = still.BlankingFinder((VT, 66), 1 - W / HT, VT - HGT)
+    for page in [busy] * 3 + [plain] * 8:
+        assert finder.look(raster(page)) == (100, 7)
+
+
+def test_following_ends_when_nothing_matches_at_all(monkeypatch):
+    folder, _ = run(leak(3, 0))
+    folder.layer, folder.speed = (folder.sum, folder.known), np.array([5.0, 0.0])
+    folder.held, folder.followed = [folder.mean] * folder.BEAT, 5
+    monkeypatch.setattr(folder, "_shift", lambda *a: ((0, 0), 0.0))
+    for _ in range(3):
+        assert folder._carry(folder.mean, 1.0) is folder.mean
+    assert folder.layer is None
+
+
+@pytest.mark.parametrize("c_code", [True, False])
+def test_a_slow_drift_does_not_make_the_picture_jump(c_code, monkeypatch) -> None:
+    """One sample per bin, a little off: each frame then sits elsewhere between the bins."""
+    if not c_code:
+        monkeypatch.setattr(still, "compiled", None)
+    elif still.compiled is None:
+        pytest.skip("installed without the C code")
+    bins, step = 4000, 1 + 3e-5
+    x = np.arange(bins * 8) * step
+    wave = np.exp(2j * np.pi * 0.2 * x).astype(np.complex64)
+    late = []
+    for start in range(0, bins * 7, bins):
+        out = np.zeros(bins, np.complex64)
+        still.fold(wave[start:start + bins], out, x[start] % bins, step)
+        there = np.exp(2j * np.pi * 0.2 * (np.arange(bins) + 0.5))
+        late.append(np.angle(np.vdot(there[50:-200], out[50:-200])) / (2 * np.pi * 0.2))
+    assert np.abs(late).max() < 0.02        # bins; the nearest bin would be off by up to 0.5

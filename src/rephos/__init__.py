@@ -5,3 +5,20 @@ Authorized use only: capture your own equipment or a written-authorized engageme
 """
 
 __version__ = "0.1.0"
+
+STAGES: tuple[str, ...] = (
+    "capture",
+    "raster",
+    "stack",
+    "restore",
+    "transcribe",  # reserved: only its output format is defined
+    "classify",
+    "colorize",
+    "upscale",
+    "report",
+)
+
+LEGAL_NOTICE = (
+    "Capture only on equipment you own or under an explicit, written-authorized engagement. "
+    "Capturing any other screen's emanations is interception."
+)

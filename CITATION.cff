@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: If you use Re-Phosphor in your work, please cite it as below.
+title: Re-Phosphor
+abstract: Finds screens by the radio signal their HDMI cable leaks and shows the picture live, with a cheap software-defined radio.
+type: software
+authors:
+  - alias: Shlucus
+repository-code: https://github.com/Shlucus/Re-Phosphor
+license: GPL-3.0-or-later
+version: 0.1.0

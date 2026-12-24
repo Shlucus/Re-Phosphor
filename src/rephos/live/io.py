@@ -16,10 +16,12 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
+
+from rephos.live.look import Look
 
 
 class RtlSdrSource:
@@ -114,20 +116,44 @@ class FileSource:
 class TkSink:
     """Window via Tk (ships with Python). Call poll() often so the window stays responsive."""
 
-    def __init__(self, scale_w: int, scale_h: int, title: str = "rephos live") -> None:
-        import tkinter as tk
+    def __init__(self, scale_w: int, scale_h: int, title: str = "rephos live",
+                 sidebar: bool = False) -> None:
+        try:
+            import tkinter as tk
+        except ImportError as e:
+            raise FileNotFoundError("Python's tkinter is missing (apt install python3-tk)") from e
 
         self._tk = tk
-        self.root = tk.Tk()
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as e:
+            raise ConnectionError(f"can't open a window here: {e}. --no-window with --png works "
+                                  "without one") from e
         self.root.title(title)
         self.root.configure(background="black")
         self.size = (scale_w, scale_h)
-        self.label = tk.Label(self.root, background="black")
-        self.label.pack()
+        self.look = Look()
+        self.sidebar = None
+        if sidebar:
+            from rephos.live.sidebar import Sidebar
+
+            self.sidebar = Sidebar(tk, self.root, self.save, self.paint)
+        self.label = tk.Label(self.root, background="black", borderwidth=0)
+        self.label.pack(side="left", expand=True)
         self.alive = True
         self.root.protocol("WM_DELETE_WINDOW", self._closed)
         self.root.bind("<Escape>", lambda _e: self._closed())
-        self._photo = None
+        # over the picture: says why it stands still
+        self._note = tk.Label(self.root, background="#101214", foreground="#e8eaeb", padx=12, pady=6)
+        self._photo = self._picture = None
+        # (phase) -> the last picture that way; set by who shows pictures that have a phase
+        self.redraw: Callable[[bool], np.ndarray] | None = None
+        self.start = None                    # the pages before the first picture
+        self._told: queue.SimpleQueue[str] = queue.SimpleQueue()
+        if sidebar:
+            # a black picture, so the window doesn't jump when the first real one comes
+            self.show(np.zeros((1, 1), np.uint8))
+            self._picture = None
         self.poll()
 
     def _closed(self) -> None:
@@ -136,6 +162,11 @@ class TkSink:
     def poll(self) -> bool:
         if self.alive:
             try:
+                lines = []
+                while not self._told.empty():
+                    lines.append(self._told.get())
+                if lines and self.start is not None:
+                    self.start.add(lines)
                 self.root.update()
             except self._tk.TclError:
                 self.alive = False
@@ -144,13 +175,76 @@ class TkSink:
     def show(self, frame: np.ndarray) -> bool:
         if not self.alive:
             return False
-        from PIL import Image, ImageTk
+        self._picture = self._fit(frame)
+        self._put()
+        self._note.place_forget()
+        if self.start is not None:
+            self.start.close()
+            self.start = None
+        return self.poll()
+
+    def _fit(self, frame: np.ndarray):
+        from PIL import Image
 
         im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
-        im = im.resize(self.size, Image.BOX)   # BOX: shrinking 1080 lines keeps them all
-        self._photo = ImageTk.PhotoImage(im)
-        self.label.configure(image=self._photo)
-        return self.poll()
+        return im.resize(self.size, Image.BOX)   # BOX: shrinking 1080 lines keeps them all
+
+    def _put(self) -> None:
+        """The picture on the window, in the colours asked for."""
+        from PIL import ImageTk
+
+        im = self.look.paint(self._picture)
+        if self._photo is None or (self._photo.width(), self._photo.height()) != im.size:
+            # made for colours, which grey fits into. A new one makes Tk lay the window out again
+            self._photo = ImageTk.PhotoImage("RGB", im.size)
+            self._photo.paste(im)
+            self.label.configure(image=self._photo)
+        else:
+            self._photo.paste(im)
+
+    def paint(self, look: Look) -> None:
+        """Another look, at once: also on a picture that stands still."""
+        other, self.look = look.phase != self.look.phase, look
+        if self._picture is not None and self.alive:
+            if other and self.redraw is not None:
+                self._picture = self._fit(self.redraw(look.phase))
+            self._put()
+
+    def welcome(self):
+        """Opens the pages that are there before the first picture."""
+        from rephos.live.start import Start
+
+        self.start = Start(self._tk, self.root, self.poll,
+                           lambda: self.sidebar and self.sidebar.ask("search"))
+        # held to the end: Python may clear away what nobody holds on another thread, and Tk can't
+        self._pages = self.start
+        return self.start
+
+    def tell(self, text: str) -> None:
+        """A line of what the search is doing. From any thread."""
+        self._told.put(text.strip())
+
+    def nothing(self) -> None:
+        """No screen found, and the user can search again."""
+        if self.start is not None and self.alive:
+            self.start.nothing()
+
+    def note(self, text: str) -> None:
+        """Shown over the picture until the next one comes."""
+        if self.alive:
+            self._note.configure(text=text)
+            self._note.place(in_=self.label, relx=0.5, rely=0.03, anchor="n")
+
+    def save(self) -> str:
+        """The picture on show as a .png in the current folder; returns what to tell the user."""
+        if self._picture is None:
+            return "no picture yet"
+        path = Path(time.strftime("rephos_%Y%m%d_%H%M%S.png"))
+        try:
+            self.look.paint(self._picture).save(path)
+        except OSError as e:
+            return f"not saved: {e.strerror}"
+        return f"saved {path}"
 
     def close(self) -> None:
         try:

@@ -1,4 +1,4 @@
-# No-radio G1 check: run the pretrained model on Deep-TEMPEST's released real captures
+# No radio needed: run the pretrained model on Deep-TEMPEST's released real captures
 # (1600x900, R = I, G = Q PNGs). Point frames_dir at ONE image's capture folder, e.g.
 #   rephos run -c configs/deep_tempest_dataset.yaml --set raster.frames_dir=data/deeptempest/<img>
 # Captures of the same screen are not registered to each other, so stack one frame.

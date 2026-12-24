@@ -1,0 +1,43 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+Everything below will be the first release, 0.1.0.
+
+### Live view
+
+- `rephos` finds a screen, its video mode and its clearest frequency without any settings, and shows the
+  picture. It knows about 180 modes.
+- Averages the waves in step with the monitor's clock, so pictures weaker than the noise become readable.
+- Every area of the picture has its own averaging time, and moving content is followed.
+- Takes out steady tones from other devices.
+- Picks frequency and gain again when the signal fades.
+- Window with a radio graph, clarity bars for every frequency, and controls for band, gain and averaging.
+- Phase view, heat colors and inverted colors.
+- Calculates the values between two samples, so the picture has no blocks.
+- Averages faint pictures for up to two minutes.
+- Says so when the radio is unplugged or the page is empty, and follows a monitor that changes its mode.
+- RTL-SDR support. HackRF and SoapySDR radios are supported in code but not tested on the device.
+- `rephos scan` lists the screens in reach. Recordings can be replayed in place of a radio.
+- `install.sh` for Linux, with a menu icon.
+
+### Offline pipeline
+
+- Capture, raster, stack and restore stages with cached results and SHA-256 hashes of every file.
+- `raster.method: live` turns a real recording into one clear picture with the lock of the live view.
+- Restoring with the pretrained Deep-TEMPEST network.
+- Simulation of what an HDMI cable leaks, for tests and training.
+
+### Experimental
+
+- Color map from two or more frequencies.
+- FoldNet, a small network for the live average, with its trainer. No trained model is included.
+
+### Known problems
+
+- Small text is not readable with an RTL-SDR.
+- At long range the search can settle on another device.
+- Brightness, Contrast, Sharpen, Less noise, Real colors and the Manual tab are laid out but do nothing yet.

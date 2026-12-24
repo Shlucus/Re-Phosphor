@@ -1,0 +1,641 @@
+"""`rephos live` with nothing typed in: find the screens, pick one, stay with it.
+
+The finder (rephos.live.scan) lists every screen it can hear. The chosen one is measured at each
+multiple of its clock and shown where its picture is best. While it is shown, its signal is watched:
+when it fades, as it does when the antenna moves, the frequency and gain are picked again for the
+same screen, recognised by its clock."""
+
+from __future__ import annotations
+
+import math
+import queue
+import sys
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+
+import numpy as np
+
+from rephos.live.mode import Timing
+from rephos.live.radio import RadioStopped
+from rephos.live.run import LiveConfig, run_clear, sidebar_of
+from rephos.live.scan import (
+    BESIDE,
+    FAINT,
+    SAME_PPM,
+    SURE,
+    Finder,
+    Screen,
+    Sighting,
+    multiples,
+    proven,
+)
+from rephos.live.sidebar import Mark, Request, Tuning
+
+
+def describe(s: Screen) -> str:
+    t = s.timing
+    where = f"{s.best.freq_hz / 1e6:.1f} MHz"
+    size = " or ".join([s.name, *s.others])
+    text = f"{size}  {t.refresh_hz:.2f} Hz  clock {s.ppm:+.1f} ppm  signal {s.score:.0f}  at {where}"
+    if s.best.detail is not None:
+        wait = s.seconds_to_clear
+        clear = f"clear in about {max(1, wait):.0f} s"
+        if wait > 120:
+            clear = "too weak here" if s.score < SURE else \
+                "not found: too weak, an empty page or copy-protected video"
+        elif s.best.detail < 1:             # little enough to be the frame around an empty page
+            clear = "maybe " + clear
+        text += f"  picture {clear}"
+    return text
+
+
+TRIES = 3           # to hear the screen on show again, before looking for all screens
+
+
+class Watch:
+    """Decides from the strength of the leak's tone when it is time to pick again."""
+
+    FADE = 0.4          # of its usual strength
+    PATIENCE_S = 4.0    # noise bursts pass by themselves
+    GOOD = 0.5          # picture quality worth staying for: looking elsewhere makes it stand still
+    GONE = 0.15         # of its usual strength: what is on show is only the average from before
+    FADED = "the signal faded"
+    LOCK_S = 20.0       # long enough for a lock on anything that can be shown
+
+    def __init__(self, clock=time.monotonic) -> None:
+        self.clock = clock
+        self.hold = 10.0                # seconds between two picks, doubled when picking didn't help
+        self.start()
+
+    def start(self) -> None:
+        self.began = self.locked = self.clock()
+        self.usual = 0.0
+        self.faint_since: float | None = None
+
+    def again(self, folder) -> str:
+        """Why to pick again, or an empty string."""
+        now = self.clock()
+        if not folder.locked:
+            late = now - self.locked > max(self.LOCK_S, self.hold)
+            return "no picture yet" if late else ""
+        self.locked = now
+        rider = folder.start.rider
+        strength = max(rider.level, 0.0) / max(rider.noise, 1e-30)
+        if now - self.began < 3.0 or self.usual == 0.0:
+            self.usual = max(self.usual, strength)
+            return ""
+        if folder.quality > self.GOOD and self.GONE < strength / self.usual <= self.FADE:
+            self.faint_since = None
+            return ""
+        if strength > self.FADE * self.usual:
+            self.faint_since = None
+            self.usual += (strength - self.usual) * 0.02
+            return ""
+        if self.faint_since is None:
+            self.faint_since = now
+        if now - self.faint_since > self.PATIENCE_S and now - self.began > self.hold:
+            return self.FADED
+        return ""
+
+    def picked(self, better: bool) -> None:
+        self.hold = 10.0 if better else min(120.0, 2 * self.hold)
+        self.start()
+
+
+class Keys:
+    """Lines typed in the terminal, without waiting for them."""
+
+    def __init__(self) -> None:
+        self.lines: queue.Queue[str] = queue.Queue()
+        self.typed = sys.stdin is not None and sys.stdin.isatty()
+        if self.typed:
+            threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in sys.stdin:
+            self.lines.put(line.strip())
+
+    def number(self, wait_s: float = 0.0) -> int | None:
+        try:
+            line = self.lines.get(timeout=wait_s) if wait_s else self.lines.get_nowait()
+        except queue.Empty:
+            return None
+        return int(line) if line.isdigit() else None
+
+
+def choose(screens: list[Screen], keys: Keys, log, wait_s: float = 15.0) -> int | None:
+    """The list, and the place in it that the user typed. None: nothing typed."""
+    log(f"{len(screens)} screen{'s' if len(screens) > 1 else ''} in reach:")
+    for i, s in enumerate(screens, 1):
+        log(f"  {i}  {describe(s)}")
+    if keys.typed and len(screens) > 1:
+        log(f"type a number and Enter, or wait {wait_s:.0f} s for the first one with a picture. "
+            "Later too, to change to another screen")
+        n = keys.number(wait_s)
+        if n and n <= len(screens):
+            return n - 1
+    return None
+
+
+def same(a: Screen, b: Screen) -> bool:
+    return a.name == b.name and abs(a.ppm - b.ppm) < SAME_PPM
+
+
+def number(screens: list[Screen], before: Sequence[Screen] = ()) -> None:
+    """Tells screens of the same mode apart. Who had a number keeps it, however the list is sorted."""
+    taken: dict[str, set[int]] = {}
+    new = []
+    for s in screens:
+        old = next((o for o in before if same(o, s)), None)
+        if old is None or old.number in taken.setdefault(s.name, set()):
+            new.append(s)
+        else:
+            s.number = old.number
+            taken[s.name].add(s.number)
+    for s in new:
+        used = taken.setdefault(s.name, set())
+        s.number = next(n for n in range(1, len(screens) + 1) if n not in used)
+        used.add(s.number)
+
+
+def names(screens: list[Screen]) -> list[str]:
+    """For the window: with a number where the name alone fits several."""
+    many = Counter(s.name for s in screens)
+    return [f"{s.name} #{s.number}" if many[s.name] > 1 else s.name for s in screens]
+
+
+def nearest(finder: Finder, log) -> tuple[list[Screen], bool]:
+    """The first screen with a clear picture. Where none is clear, the clearest of those that turn up
+    while every common mode gets its turn: the first one found may be a monitor further away or no
+    screen at all. Without any picture all there are, the likeliest first. And: is one chosen."""
+    seen: list[Screen] = []
+    while True:
+        faint: list[Screen] = []
+        while (s := finder.another(pause=bool(faint))) is not None:
+            log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
+            if finder.survey(s, hasty=True) and (s.best.detail or 0.0) >= FAINT:
+                return [s], True
+            faint.append(s)
+        for s in faint:
+            if len(faint) > 1 or not s.has_picture:
+                finder.closer(s)
+        good = [s for s in faint if s.has_picture]
+        if good:
+            return [max(good, key=lambda s: s.best.detail)], True
+        for s in faint:
+            log(f"\nno clear picture on {s.name}, looking further")
+        seen += faint
+        if not finder.unfinished:
+            return sorted(seen, key=lambda s: (s.seconds_to_clear, -(s.best.detail or 0.0))), False
+
+
+def with_a_picture(finder: Finder, screens: list[Screen], log) -> int:
+    """The first screen with a clear picture, or else the clearest. The strongest signal
+    can be an empty page, a protected video or a device that is no screen at all."""
+    for i, s in enumerate(screens):
+        if finder.survey(s) and s.has_picture:
+            return i
+        if i + 1 < len(screens):
+            log(f"\nno clear picture on {s.name}, trying {screens[i + 1].name}")
+    return min(range(len(screens)), key=lambda i: screens[i].seconds_to_clear)
+
+
+def config_for(s: Screen, base: LiveConfig, rate_sps: float) -> LiveConfig:
+    t = s.timing
+    return replace(base, rate_sps=rate_sps, pixel_clock_hz=s.pixel_clock_hz, width=t.width,
+                   height=t.height, h_total=t.h_total, v_total=t.v_total)
+
+
+def fit(sinks: list, s: Screen) -> None:
+    """Windows and pictures in the shape of the screen, which nobody knew when they were opened."""
+    shape = s.timing.height / s.timing.width
+    for sink in sinks:
+        if getattr(sink, "scale_w", None):
+            sink.scale_h = round(sink.scale_w * shape)
+        elif isinstance(getattr(sink, "size", None), tuple) and hasattr(sink, "root"):
+            sink.size = (sink.size[0], round(sink.size[0] * shape))
+
+
+class Interrupted(Exception):
+    """The user wants something else than what the radio is busy with."""
+
+
+class Shown:
+    """The screen on show: where the radio listens to it, and how it was heard elsewhere."""
+
+    FEW = 4
+
+    def __init__(self, finder: Finder, screen: Screen) -> None:
+        self.finder, self.screen = finder, screen
+        self.by_hand: Sighting | None = None     # harmonic and gain set by the user: no picking then
+        self.heard: dict[int, Sighting] = {}     # at each multiple, when it was last measured
+        self.old: dict[int, Sighting] = {}       # the same from before the signal changed
+        self.silent: set[int] = set()            # listened there, nothing
+        self.checked: list[int] = []             # multiples, those checked last at the end
+
+    @property
+    def at(self) -> Sighting:
+        return self.by_hand or self.screen.best
+
+    def a_few(self) -> list[int]:
+        """This multiple and the ones not checked for longest, for a look around that is over soon."""
+        others = [h for h in self.multiples() if h % 5 and h != self.at.harmonic]
+        clear = {h: -(s.detail or 0.0) for h, s in self.heard.items()}
+        last = {h: i for i, h in enumerate(self.checked)}
+        others.sort(key=lambda h: (last.get(h, -1), clear.get(h, 0.0)))
+        few = [self.at.harmonic, *others[:self.FEW - 1]]
+        self.checked = [h for h in self.checked if h not in few] + few
+        return few
+
+    def survey(self, moved: bool = False, everything: bool = False, few: bool = False) -> bool:
+        """Picks the best frequency. moved: what was heard before no longer counts. everything:
+        listens at every multiple, also where a good one makes it needless. few: at some of them."""
+        s = self.screen
+        if moved:
+            self.old, self.heard = {**self.old, **self.heard}, {}
+        clock, before = s.timing.pixel_clock_hz, {} if moved else {**s.sightings, **self.heard}
+        ok = self.finder.survey(s, everything, self.a_few() if few else None)
+        if s.timing.pixel_clock_hz != clock:     # another mode after all: its multiples differ
+            before, self.old, self.silent, self.by_hand = {}, {}, set(), None
+        if ok and everything:
+            before, self.old = {}, {}
+        self.heard = {**before, **s.sightings} if ok else before
+        self.silent = set() if moved else self.silent - set(self.heard)
+        if ok and everything:
+            self.silent = set(self.multiples()) - set(self.heard)
+        return ok
+
+    def go(self, harmonic: int, gain_db: float | None = None) -> None:
+        known = self.heard.get(harmonic) or self.old.get(harmonic)
+        if known is None:
+            fs = self.finder.radio.rate_sps
+            known = Sighting(harmonic, harmonic * self.screen.pixel_clock_hz + BESIDE * fs, -BESIDE * fs,
+                             0.0, gain_db=self.finder.gain)
+        self.by_hand = known if gain_db is None else replace(known, gain_db=gain_db)
+
+    def learn(self, detail: float, looked_s: float) -> None:
+        """The picture on show tells how clear it is far better than a short listen."""
+        h = self.at.harmonic
+        self.heard[h] = replace(self.heard.get(h) or self.at, detail=detail, looked_s=looked_s)
+        self.silent.discard(h)
+
+    def multiples(self) -> list[int]:
+        return multiples(self.screen.timing, self.finder.low, self.finder.high)
+
+    def marks(self) -> list[Mark]:
+        out = []
+        for h in sorted({*self.multiples(), self.at.harmonic}):
+            s, freq = self.heard.get(h) or self.old.get(h), h * self.screen.pixel_clock_hz
+            if s is None:
+                out.append(Mark(h, freq, 0.0 if h in self.silent else None))
+            else:
+                out.append(Mark(h, freq, max(0.0, 10 / math.log(10) * s.power),
+                                None if s.detail is None else proven(s.detail, s.looked_s),
+                                h not in self.heard))
+        return out
+
+
+def average_for(detail: float | None) -> float:
+    """Longest average (s) for a picture this clear. A faint one goes on getting clearer for minutes,
+    and keeps what it has while the signal fades."""
+    return 120.0 if detail is not None and detail < 0.3 else 30.0
+
+
+def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s: float | None = None,
+             max_seconds: float | None = None, pick: int | None = None, log=None,
+             everything: bool = False, first: bool = False) -> Screen | None:
+    """pick: number of the screen in the list, from 1 (default: ask, or take the first one with a
+    picture). first: show the first screen found at once, without a search for the others. max_s: longest
+    average (default: by how faint the picture is)."""
+    said = log or (lambda m: print(m, flush=True))
+    radio, base, keys = finder.radio, base or LiveConfig(), Keys()
+    sidebar, mine = sidebar_of(sinks), threading.current_thread()
+
+    def alive() -> bool:
+        return all([not hasattr(s, "poll") or s.poll() for s in sinks])
+
+    def tell_sinks(m: str) -> None:
+        for s in sinks:
+            if hasattr(s, "tell"):
+                s.tell(m)
+
+    def log(m: str) -> None:
+        said(m)
+        tell_sinks(m)
+
+    def progress(m: str) -> None:
+        gone = misses >= TRIES
+        sys.stderr.write(f"\r{m:70s}")
+        sys.stderr.flush()
+        tell_sinks(m)
+        if threading.current_thread() is not mine:
+            return                           # a window can only be touched by the thread that made it
+        if sidebar is not None:
+            sidebar.looking(m, radio.freq_hz)
+        for s in sinks:
+            if hasattr(s, "note"):
+                s.note(f"{shown.screen.name} is gone: switched off, or too far away\n{m}" if gone else
+                       f"signal lost: move the antenna closer\n{m}" if lost else m)
+        idle()
+
+    def idle() -> None:
+        """Keeps the window alive while the radio is busy with something else than the picture."""
+        if threading.current_thread() is not mine:
+            return
+        if not alive():
+            raise KeyboardInterrupt          # window closed while looking around
+        asked = getattr(sidebar, "asked", None)
+        if shown is not None and asked is not None and asked.what != "average":
+            raise Interrupted
+
+    lost, shown, misses = False, None, 0
+    finder.log, radio.idle = progress, idle
+    partial = False                          # stopped at the first screen: there may be more
+
+    def search() -> list[Screen]:
+        nonlocal partial
+
+        def found(s: Screen) -> None:
+            log(f"\nfound {s.name} ({s.ppm:+.1f} ppm)")
+
+        log("looking for screens...")
+        out = finder.more(found) if finder.unfinished else \
+            finder.sweep(everything=everything, found=found)
+        partial = finder.unfinished
+        sys.stderr.write("\n")
+        return out
+
+    known = first and not pick and not everything       # known: it was just measured
+    if known:
+        log("looking for screens...")
+        screens, partial = nearest(finder, log)
+        if partial:
+            log("\nthere may be more screens: "
+                + ("press More screens" if sidebar else "--full-search lists them all first"))
+        if screens and not screens[0].has_picture:
+            log("no clear picture anywhere: an empty page, copy-protected video, a device that is no "
+                "screen, or too faint from here. Showing the likeliest one")
+    else:
+        screens = search()
+    number(screens)
+    while not screens:
+        known = False
+        log("no screen found. Move the antenna closer to the screen's cable, or say what it is "
+            "with --mode and where it leaks with --freq.")
+        if sidebar is None or max_seconds is not None:
+            return None
+        sidebar.say("no screen found: move the\nantenna, then Find screens")
+        for s in sinks:
+            if hasattr(s, "nothing"):
+                s.nothing()
+        while not ((asked := sidebar.take()) and asked.what == "search"):
+            if not alive():
+                return None                  # window closed
+            time.sleep(0.05)
+        screens = search()
+        number(screens)
+    at = 0 if known else min(pick, len(screens)) - 1 if pick else choose(screens, keys, log)
+    if at is None and len(screens) > 1:
+        at, known = with_a_picture(finder, screens, log), True
+    at = at or 0
+    shown = Shown(finder, screens[at])
+    if known:
+        shown.heard = dict(shown.screen.sightings)
+
+    end = None if max_seconds is None else time.monotonic() + max_seconds
+    watch = Watch()
+    before: tuple[int, float] | None = None
+    moved = few = False
+    todo: Request | None = None
+    gone: list[Screen] = []                  # in the list, but silent when last listened for
+
+    def longest() -> float:
+        return max_s or average_for(shown.at.detail)
+
+    def tell() -> None:
+        if sidebar is not None:
+            sidebar.tuned(Tuning(
+                radio.freq_hz, shown.at.harmonic, shown.at.gain_db, shown.marks(), finder.low,
+                finder.high, radio.max_gain_db, longest(), names(screens), at,
+                automatic=shown.by_hand is None, partial=partial))
+
+    def act(asked: Request) -> None:
+        """Does what the user wants, up to showing the picture again."""
+        nonlocal screens, at, shown, watch, before, known
+        known = asked.what == "measure"
+        if asked.what == "harmonic":
+            shown.go(int(asked.value))
+        elif asked.what == "gain":
+            shown.go(shown.at.harmonic, asked.value)
+        elif asked.what == "automatic":
+            shown.by_hand = None
+        elif asked.what == "measure":
+            shown.survey(everything=True)
+        elif asked.what in ("screen", "search"):
+            place = int(asked.value)
+            if asked.what == "search":       # stays with the screen on show, if it is still there
+                old, listed = shown.screen, screens
+                screens = search() or screens
+                number(screens, listed)
+                place = next((i for i, s in enumerate(screens) if same(s, old)), 0)
+            at = place
+            shown = Shown(finder, screens[at])
+        if asked.what in ("harmonic", "gain"):
+            shown.by_hand = finder.visit(shown.screen, shown.by_hand)
+        watch, before = Watch(), None
+
+    def look_again() -> bool:
+        """The screen on show stays silent: a new search, in case it was switched off or changed to
+        another mode. Back to it as soon as it is heard. Otherwise on to one with a picture that was
+        not there before, or was gone too: a monitor may change its mode back. Is one of them there."""
+        nonlocal screens, at, shown, partial
+        old, new = shown.screen, []
+        log(f"{old.name} is gone, looking for all screens")
+        for back in finder.again(old):
+            if back:
+                return shown.survey(True)
+        gone[:] = [o for o in gone if any(o is s for s in screens) and o is not old]
+        stayed = [o for o in screens if not any(o is g for g in gone)]
+        for s in finder.confirmed():
+            if not any(same(s, o) for o in stayed) and finder.survey(s) and s.has_picture:
+                new.append(s)
+        partial = finder.unfinished
+        if not new:
+            return False
+        listed = screens
+        screens = [*(o for o in listed if o is not old and not any(same(s, o) for s in new)), *new, old]
+        gone.append(old)
+        number(screens, listed)
+        at = screens.index(max(new, key=lambda s: s.best.detail))
+        shown = Shown(finder, screens[at])
+        shown.heard = dict(shown.screen.sightings)
+        return True
+
+    def follow(tone_hz: float, harmonic: int) -> None:
+        """The clock of the radio drifts while it warms up, and all screens seem to drift with it."""
+        clock = (radio.freq_hz + tone_hz) / harmonic
+        by = (clock / shown.screen.timing.pixel_clock_hz - 1) * 1e6 - shown.screen.ppm
+        for s in {id(s): s for s in (*screens, *finder.screens)}.values():
+            s.ppm += by
+
+    def wish() -> Request | None:
+        """What the user typed or clicked, but for what needs no new start."""
+        nonlocal max_s
+        n = keys.number()
+        if n and n <= len(screens) and n - 1 != at:
+            return Request("screen", n - 1)
+        asked = sidebar.take() if sidebar is not None else None
+        if asked and asked.what == "average":
+            max_s = asked.value
+            tell()
+            return None
+        return asked
+
+    while True:
+        try:
+            asked, todo = todo, None
+            if asked:
+                act(asked)
+            s = shown.screen
+            heard = shown.by_hand is not None or known or shown.survey(moved, few=few)
+            if not heard and misses + 1 >= TRIES:
+                heard = look_again()
+                s = shown.screen
+        except Interrupted:
+            sys.stderr.write("\n")
+            known, todo = False, wish()
+            continue
+        sys.stderr.write("\n")
+        few, lost = False, not heard
+        if lost:
+            misses += 1
+            log(f"can't hear {s.name} any more, looking again")
+            if end is not None and time.monotonic() > end:
+                return s
+            todo = wish()
+            continue
+        moved = known = False
+        misses = 0
+        best = shown.at
+        now = (best.harmonic, best.gain_db)
+        watch.picked(better=now != before)
+        before = now
+        log(f"showing {describe(s)}, gain {best.gain_db:.0f}" if shown.by_hand is None else
+            f"showing {s.name} at {best.freq_hz / 1e6:.1f} MHz, gain {best.gain_db:.0f} (set by hand)")
+        fit(sinks, s)
+        start = None
+        if finder.last is not None and finder.last[0] is best and radio.freq_hz == best.freq_hz:
+            start = best.tone_hz, finder.last[1]        # still tuned in: carry on from there
+        else:
+            radio.tune(best.freq_hz, best.gain_db)
+        finder.last = None
+        tell()
+        why: list[Request | str | bool] = []
+        learnt: list[float | None] = [None]
+
+        def stop(folder, why=why, learnt=learnt, watch=watch, by_hand=shown.by_hand is not None,
+                 harmonic=best.harmonic) -> bool:
+            asked = wish()
+            folder.max_n = longest() / folder.beat_s
+            # only while it is surely this screen: noise would lead anywhere
+            if folder.locked and (proven(folder.detail, folder.looked_s) if folder.looks else
+                                  watch.usual and watch.faint_since is None):
+                follow(folder.start.rider.tone, harmonic)
+            if folder.looks and folder.detail != learnt[0]:
+                learnt[0] = folder.detail
+                shown.learn(folder.detail, folder.looked_s)
+                tell()
+            reason = asked or ("" if by_hand else watch.again(folder))
+            if reason:
+                why[:] = [reason, folder.locked]
+            return bool(why)
+
+        left = None if end is None else max(0.0, end - time.monotonic())
+        run_clear(config_for(s, base, radio.rate_sps), radio, sinks, radio.freq_hz, max_s=longest(),
+                  max_seconds=left, log=log, stop=stop, start=start)
+        if not why and radio.stopped and alive() and (left is None or time.monotonic() < end):
+            if time.monotonic() - watch.began < 10:
+                raise RadioStopped
+            known = True                     # once it may have been a hiccup
+            continue
+        if not why:
+            return s                         # window closed or time is up
+        if isinstance(why[0], Request):
+            todo = why[0]
+        else:
+            log(f"{why[0]}: picking the frequency again")
+            moved, few = why[0] == Watch.FADED, bool(why[1])
+
+
+def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: float,
+              gain_db: float | None, max_s: float = 30.0, max_seconds: float | None = None,
+              log=None) -> None:
+    """One frequency, said by the user, who can go to other multiples and gains in the sidebar.
+    open_source: (freq_hz, gain_db) -> source. gain_db None: a recording, which stays where it is."""
+    sidebar, clock = sidebar_of(sinks), cfg.pixel_clock_hz
+    timing = Timing(cfg.width, cfg.height, cfg.h_total, cfg.v_total, clock / cfg.h_total / cfg.v_total)
+    low, high = min(100e6, freq_hz), max(1000e6, freq_hz)
+    clear: dict[int, float] = {}         # detail of the picture at each multiple shown so far
+    end = None if max_seconds is None else time.monotonic() + max_seconds
+    while True:
+        harmonic = max(1, round(freq_hz / clock))
+
+        def tell(harmonic=harmonic, freq_hz=freq_hz, gain_db=gain_db) -> None:
+            if sidebar is not None:
+                every = sorted({*multiples(timing, low, high), harmonic})
+                marks = [Mark(h, h * clock, detail=clear.get(h)) for h in every]
+                sidebar.tuned(Tuning(freq_hz, harmonic, gain_db, marks,
+                                     low, high, longest_s=max_s,
+                                     screens=[f"{cfg.width}x{cfg.height}@{timing.refresh_hz:.0f}"]))
+
+        asked: list[Request] = []
+
+        def stop(folder, asked=asked, tell=tell, harmonic=harmonic) -> bool:
+            nonlocal max_s
+            if folder.looks and proven(folder.detail, folder.looked_s) != clear.get(harmonic):
+                clear[harmonic] = proven(folder.detail, folder.looked_s)
+                tell()
+            wish = sidebar.take() if sidebar is not None else None
+            if wish and wish.what == "average":
+                max_s = wish.value
+                folder.max_n = max_s / folder.beat_s
+                tell()
+            elif wish:
+                asked[:] = [wish]
+            return bool(asked)
+
+        tell()
+        source = open_source(freq_hz, gain_db)
+        try:
+            # a recording read flat out counts its own seconds, not ours
+            left = max_seconds if gain_db is None or end is None else max(0.0, end - time.monotonic())
+            run_clear(cfg, source, sinks, freq_hz, max_s=max_s, max_seconds=left, log=log, stop=stop)
+        finally:
+            source.close()
+        if not asked:
+            return
+        if asked[0].what == "harmonic":
+            freq_hz = asked[0].value * clock + BESIDE * cfg.rate_sps
+        elif asked[0].what == "gain":
+            gain_db = asked[0].value
+
+
+def previews(finder: Finder, screens: list[Screen], seconds: float = 4.0) -> list[np.ndarray]:
+    """A small picture of each screen, from its best frequency, to tell them apart by eye."""
+    out = []
+    for s in screens:
+        keep: list[np.ndarray] = []
+
+        class Last:
+            def show(self, g: np.ndarray, keep=keep) -> bool:
+                keep[:] = [g]
+                return True
+
+        finder.radio.tune(s.best.freq_hz, s.best.gain_db)
+        run_clear(config_for(s, LiveConfig(), finder.radio.rate_sps), finder.radio, [Last()],
+                  finder.radio.freq_hz, max_seconds=seconds, log=lambda m: None)
+        out.append(keep[0] if keep else np.zeros((s.timing.height, 8), np.uint8))
+    return out

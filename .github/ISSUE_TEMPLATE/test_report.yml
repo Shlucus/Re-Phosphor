@@ -1,0 +1,60 @@
+name: Test report
+description: What you saw on your own monitor, cable and radio. "Nothing found" counts too.
+title: "Test: "
+labels: ["test report"]
+body:
+  - type: checkboxes
+    attributes:
+      label: Permission
+      options:
+        - label: I own the screen I tested, or have written permission to test it.
+          required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Text readable
+        - Only shapes or layout visible
+        - Screen found, but no picture
+        - Wrong screen shown
+        - Nothing found
+    validations:
+      required: true
+  - type: input
+    id: radio
+    attributes:
+      label: Radio and antenna
+      placeholder: RTL-SDR Blog V4, 20 cm whip
+    validations:
+      required: true
+  - type: input
+    id: screen
+    attributes:
+      label: Monitor, resolution and refresh rate
+      placeholder: Dell P2419H, 1920x1080 at 60 Hz
+    validations:
+      required: true
+  - type: input
+    id: cable
+    attributes:
+      label: Cable and what it is connected to
+      placeholder: 2 m unbranded HDMI cable from a laptop
+  - type: input
+    id: distance
+    attributes:
+      label: Distance from antenna to cable
+      placeholder: 50 cm
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What the program said
+      description: The text from the search, and the frequency it chose.
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: Pictures and notes
+      description: Only share pictures of a test page. A leak shows whatever was on the screen.

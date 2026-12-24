@@ -22,11 +22,12 @@ target:
   v_total: 52
   pixel_clock_hz: null      # null => h_total * v_total * refresh_hz
 raster:
-  method: builtin           # builtin | gr_tempest | import_frames
+  method: builtin           # builtin | live | gr_tempest | import_frames
   output: complex           # complex | magnitude
   width: null
   h_offset_px: 0.0          # manual trim on top of the blanking lock
   v_offset_lines: 0
+  average_s: 120            # live: longest averaging of what stands still, in seconds
   max_frames: null
   frames_dir: null
   import_format: auto       # auto | gray | deep_tempest_rg (R = I, G = Q)
