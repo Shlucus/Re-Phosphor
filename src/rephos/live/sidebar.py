@@ -221,6 +221,7 @@ class Sidebar:
                         ("a", lambda: self.ask("automatic")),
                         ("i", lambda: self.show_as(invert=not self.look.invert)),
                         ("h", lambda: self.show_as(heat=not self.look.heat)),
+                        ("p", lambda: self.show_as(phase=not self.look.phase)),
                         ("<Tab>", self.toggle)):
             root.bind(key, lambda _e, do=do: do())
         root.bind("<Button-1>", self._leave_field, add="+")
@@ -281,6 +282,9 @@ class Sidebar:
         self._button(row, "Save picture", lambda: self.answer(save()))
 
     def _picture_page(self, page, _save) -> None:
+        row = self._row(page, "Signal")
+        self.strength = self._button(row, "Strength", lambda: self.show_as(phase=False))
+        self.phase = self._button(row, "Phase", lambda: self.show_as(phase=True))
         row = self._row(page, "Colors")
         self.grey = self._button(row, "Gray", lambda: self.show_as(heat=False))
         self.heat = self._button(row, "Heat", lambda: self.show_as(heat=True))
@@ -344,8 +348,10 @@ class Sidebar:
         self.pages[name].place(relwidth=1, relheight=1)
 
     def show_as(self, **change: bool) -> None:
-        """invert, heat: what is not named stays as it is."""
+        """invert, heat, phase: what is not named stays as it is."""
         look = replace(self.look, **change)
+        self._paint(self.strength, chosen=not look.phase)
+        self._paint(self.phase, chosen=look.phase)
         self._paint(self.grey, chosen=not look.heat)
         self._paint(self.heat, chosen=look.heat)
         self._paint(self.invert, chosen=look.invert)

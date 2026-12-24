@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import queue
 import sys
 import threading
@@ -20,14 +21,17 @@ from rephos.live.folder import (
     deinterfere,
     ets_factor,
     find_blanking,
+    finer,
     refine_line_rate,
     search_line_rate,
     to_gray8,
 )
+from rephos.live.phase import PhaseView
 from rephos.live.scan import proven
 from rephos.live.sidebar import BINS, PIECES, Status
 from rephos.live.still import BlankingFinder, CarrierFinder, Notch
 
+FINER = 4                       # bins shown for each bin of the raster, at most: 4 pixels each is enough
 DETAIL_S = 1.5                  # between two looks at how clear the picture is
 WAIT_S = 0.015                  # between two looks at what the user does
 
@@ -269,10 +273,22 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     for x in heard:                   # what the tone was found in counts for the picture too
         folder.push(notch.clean(x))
     h_blank = 1 - cfg.width / cfg.h_total
+    more = min(FINER, math.ceil(cfg.h_total / folder.nc / 4))
     crop, crop_locked = None, False
     signal_t = due = due_crop = sum(map(len, heard)) / cfg.rate_sps
     busy, frames, wall = 0.0, 0, time.monotonic()
     lost, due_detail = 0.0, 0.0
+    phases, last = None, None         # only while they are asked for; the picture on show
+
+    def grey(phase: bool, new: bool = False) -> np.ndarray:
+        nonlocal phases
+        if not phase:
+            phases = None
+            return to_gray8(np.abs(last))
+        if phases is None or new:
+            phases = phases or PhaseView()
+            phases.follow(last)
+        return phases.draw(last)
 
     def ridden():
         """Everything up to the picture: read, decode, take out other devices, follow the tone."""
@@ -306,9 +322,16 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                         crop_locked = folder.locked
                     crop.look(img)
                     due_crop = signal_t + cfg.crop_every_s
-                img = active_view(img, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                                  origin=crop.origin)
-            g = to_gray8(np.abs(img))
+                y, x = crop.origin
+                last = active_view(finer(img, more), cfg.width, cfg.height, cfg.h_total, cfg.v_total,
+                                   origin=(y, x * more - more // 2))
+            else:
+                last = finer(img, more)
+            for s in sinks:
+                if hasattr(s, "redraw"):
+                    s.redraw = grey
+            look = getattr(sidebar, "look", None)
+            g = grey(look is not None and look.phase, new=True)
             if sidebar is not None:
                 sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost,
                                       cfg.rate_sps, tone, newest,

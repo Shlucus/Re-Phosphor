@@ -98,11 +98,12 @@ The controls under it are on three tabs. Live is for the radio:
 | More screens / Find screens | | go on with the search for other screens / start a new one |
 | Save picture | | a `.png` in the current folder |
 
-Picture is for how the picture is shown. Neither setting touches the reception, and both can be on
+Picture is for how the picture is shown. None of it touches the reception, and all of it can be on
 together:
 
 | Control | Keys | |
 |---|---|---|
+| Strength / Phase | `p` | Strength shows how strong the signal is at every spot. Phase uses the timing of its waves too: the background is dark, and everything of another color stands out, also where it is equally strong |
 | Heat / Gray | `h` | dark is purple, bright is orange and yellow |
 | Invert | `i` | dark becomes bright: light text on a dark page is often easier to make out |
 

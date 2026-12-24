@@ -424,6 +424,47 @@ def test_colours_change_at_once_and_are_saved(window, tmp_path, monkeypatch) -> 
     assert bar.take() is None                        # nothing for the radio to do
 
 
+def test_phase_shows_at_once_and_keeps_the_colours(window) -> None:
+    bar, asked = window.sidebar, []
+    bar.show_as(phase=True)                          # before there is any picture
+    bar.show_as(phase=False)
+
+    def redraw(phase: bool) -> np.ndarray:
+        asked.append(phase)
+        return np.full((600, 50), 255 if phase else 0, np.uint8)
+
+    window.redraw = redraw
+    window.show(redraw(False))
+    bar.show_as(invert=True)
+    assert asked == [False] and (shown(window) == 255).all()
+    bar.show_as(phase=True)
+    assert asked == [False, True] and (shown(window) == 0).all()
+    bar.show_as(phase=False, heat=True)
+    assert (shown(window) == HEAT[-1][1]).all()
+
+
+def test_the_picture_changes_with_the_phase_setting() -> None:
+    class Kept(Window):
+        redraw = None
+        frames: list = []
+
+        def show(self, g: np.ndarray) -> bool:
+            Kept.frames.append(g)
+            assert (g == self.redraw(self.sidebar.look.phase)).all()
+            return super().show(g)
+
+    frames = {}
+    for phase in (False, True):
+        room = Room([("800x600@60", 0.0, ROOM)])
+        room.tune(160.2e6, 0.0)
+        strip, Kept.frames = Strip([], pictures=8), []
+        strip.look = Look(phase=phase)
+        run_clear(LiveConfig(pixel_clock_hz=T["800x600@60"].pixel_clock_hz), room, [Kept(strip)],
+                  160.2e6, max_seconds=8, log=lambda m: None)
+        frames[phase] = Kept.frames[-1]
+    assert frames[True].shape == frames[False].shape and (frames[True] != frames[False]).any()
+
+
 def test_tabs_keep_their_size_and_only_one_shows(window) -> None:
     bar = window.sidebar
     bar.tuned(tuning(screens=["1920x1080@59.94", "b"]))          # the longest there are
@@ -448,10 +489,10 @@ def test_typing_in_a_field_is_not_a_command(window) -> None:
     field = bar.fields["Frequency"]
     field.focus_force()
     window.poll()
-    for key in ("a", "i", "h", "minus", "1", "Tab"):
+    for key in ("a", "i", "h", "p", "minus", "1", "Tab"):
         field.event_generate(f"<{key}>" if len(key) > 1 else f"<Key-{key}>")
     window.poll()
-    assert field.get() == "aih-1"
+    assert field.get() == "aihp-1"
     assert bar.take() is None and bar.look == Look() and bar.visible
     field.event_generate("<Escape>")
     assert window.poll()                             # leaves the field, not the program
@@ -466,7 +507,8 @@ def test_typing_in_a_field_is_not_a_command(window) -> None:
 def test_keys_change_the_colours(window) -> None:
     window.root.focus_force()
     window.poll()
-    for key, look in (("i", Look(True)), ("h", Look(True, True)), ("i", Look(False, True))):
+    for key, look in (("i", Look(True)), ("h", Look(True, True)), ("i", Look(False, True)),
+                      ("p", Look(False, True, True)), ("p", Look(False, True))):
         window.root.event_generate(f"<Key-{key}>")
         window.poll()
         assert window.sidebar.look == look

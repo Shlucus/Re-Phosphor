@@ -27,7 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.fft import fft2, irfft2
+from scipy.fft import fft, fft2, ifft, irfft2, next_fast_len
 
 from rephos.raster.fold import fold
 
@@ -740,6 +740,20 @@ def active_view(img: np.ndarray, width: int, height: int, h_total: int, v_total:
                                                              v_total - height)
     out = np.roll(np.roll(img, -r0, axis=0), -c0, axis=1)
     return out[:height, : max(1, int(round(c * width / h_total)))]
+
+
+def finer(raster: np.ndarray, k: int) -> np.ndarray:
+    """The complex raster with k bins for every one. It is one long signal, so what lies between two
+    bins is known. Take the strength only after this: it has more detail than the bins can hold."""
+    if k == 1:
+        return raster
+    n = next_fast_len(raster.size)         # a few samples from the start follow the end
+    spec = fft(np.resize(raster, n))
+    wide = np.zeros(n * k, spec.dtype)
+    wide[:(n + 1) // 2] = spec[:(n + 1) // 2]
+    wide[-(n // 2):] = spec[-(n // 2):]
+    wide *= k
+    return ifft(wide, overwrite_x=True)[:raster.size * k].reshape(raster.shape[0], -1)
 
 
 class CropLock:

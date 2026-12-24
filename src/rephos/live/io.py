@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
@@ -146,6 +146,8 @@ class TkSink:
         # over the picture: says why it stands still
         self._note = tk.Label(self.root, background="#101214", foreground="#e8eaeb", padx=12, pady=6)
         self._photo = self._picture = None
+        # (phase) -> the last picture that way; set by who shows pictures that have a phase
+        self.redraw: Callable[[bool], np.ndarray] | None = None
         self.start = None                    # the pages before the first picture
         self._told: queue.SimpleQueue[str] = queue.SimpleQueue()
         if sidebar:
@@ -173,17 +175,19 @@ class TkSink:
     def show(self, frame: np.ndarray) -> bool:
         if not self.alive:
             return False
-        from PIL import Image
-
-        im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
-        im = im.resize(self.size, Image.BOX)   # BOX: shrinking 1080 lines keeps them all
-        self._picture = im
+        self._picture = self._fit(frame)
         self._put()
         self._note.place_forget()
         if self.start is not None:
             self.start.close()
             self.start = None
         return self.poll()
+
+    def _fit(self, frame: np.ndarray):
+        from PIL import Image
+
+        im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
+        return im.resize(self.size, Image.BOX)   # BOX: shrinking 1080 lines keeps them all
 
     def _put(self) -> None:
         """The picture on the window, in the colours asked for."""
@@ -199,9 +203,11 @@ class TkSink:
             self._photo.paste(im)
 
     def paint(self, look: Look) -> None:
-        """Other colours, at once: also on a picture that stands still."""
-        self.look = look
+        """Another look, at once: also on a picture that stands still."""
+        other, self.look = look.phase != self.look.phase, look
         if self._picture is not None and self.alive:
+            if other and self.redraw is not None:
+                self._picture = self._fit(self.redraw(look.phase))
             self._put()
 
     def welcome(self):
