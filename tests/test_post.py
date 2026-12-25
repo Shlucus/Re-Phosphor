@@ -292,8 +292,8 @@ def test_foldnet_switch_cleans_the_live_average(tmp_path, monkeypatch) -> None:
     out = post.clean(img, 1.0)
     assert np.allclose(out, foldclean.clean(w, img), atol=1e-3)
     assert post.clean(img + 0.01, 1.2) is not img                 # small changes keep it
-    post.noise_share = 0.25                                      # half as noisy as "in full"
-    assert np.allclose(post.clean(img, 1.3), img - 0.5 * post.noise, atol=1e-3)
+    post.noise_share = 0.07                                      # cleaner: counts a little less
+    assert np.allclose(post.clean(img, 1.3), img - 0.95 * post.noise, atol=1e-3)
     post.noise_share = 0.01                                      # clean already: left as it is
     assert post.clean(img, 1.4) is img
     post.noise_share = 1.0
