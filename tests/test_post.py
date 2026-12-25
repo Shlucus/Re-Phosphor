@@ -312,10 +312,7 @@ def test_join_now_says_what_it_waits_for_and_gives_up_on_a_faint_picture() -> No
     class Folder:
         locked, quality, seconds, resets, moving, layer, known, contrast = \
             True, 0.3, 20.0, 0.0, 0.002, None, np.ones(4), 1.0
-        follow = False
-
-        def _settled(self) -> bool:
-            return True
+        follow, beats, LOOKS = False, 100, 4
 
     o = options.Options(remember=False)
     said: list[str] = []
@@ -569,13 +566,10 @@ def test_one_noisy_spot_does_not_count_as_a_moving_screen() -> None:
     class Folder:
         locked, quality, seconds, resets, moving, layer, known, contrast = \
             True, 0.9, 20.0, 0.0, 0.004, None, np.ones(4), 1.0
-        all_calm, follow = False, False
-
-        def _settled(self) -> bool:
-            return True
+        all_calm, follow, beats, LOOKS = False, False, 100, 4
 
     o = options.Options(remember=False)
     p = post.Post(CFG, Stub(), 100e6, 1, o, lambda m: None)
     o.ask("join")
     p.tick(Folder(), 30.0, 0.0, False)
-    assert p.progress != "Screen moving"
+    assert p.why == ""                     # nothing to wait for: the pass can begin
