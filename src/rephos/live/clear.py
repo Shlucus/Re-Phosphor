@@ -57,6 +57,7 @@ class ClearFolder:
         self.beats = 0
         self.resets = 0.0
         self.slips, self.doubt = 0, -99         # samples lost without a word; beat it last seemed so
+        self.expect = -1                        # up to this beat a jump of the raster is lost samples
         self.wrong = WRONG[0]          # of the changes that are found, how many may be noise
         self.detail = self.looked_s = 0.0       # what look() found, and in how much signal
         self.looks = 0
@@ -139,6 +140,12 @@ class ClearFolder:
 
     def skip(self, samples: int) -> None:
         self.start.skip(samples)
+
+    def expect_slip(self, beats: int = 30) -> None:
+        """The radio was just retuned and back: it often loses samples then without a word, so for
+        the next few beats a jump of the whole raster is that, even by whole lines, where it would
+        otherwise be taken for a page that scrolls."""
+        self.expect = self.beats + beats
 
     def push(self, x: np.ndarray) -> None:
         self.take(self.ride(x))
@@ -231,6 +238,9 @@ class ClearFolder:
                 # while nothing moves, every second look is soon enough to see it start
                 if self.follow and (self.layer is not None or self.beats % 2):
                     b = self._carry(b, w)
+            elif self.beats <= self.expect:     # just back from a retune, the tone not yet held
+                self.bursts.pop()
+                return
             if self.follow:
                 self._change(b, w)
             elif not self.all_calm:            # just turned off: all of it counts as still again
@@ -286,7 +296,7 @@ class ClearFolder:
         side = (by + self.nc // 2) % self.nc - self.nc // 2
         alike = there / math.sqrt(energy * max(heard, energy / 4))
         # by whole lines it may be a page that scrolls
-        if (alike > self.SAME and there > 1.2 * here and abs(side) > 1
+        if (alike > self.SAME and there > 1.2 * here and (abs(side) > 1 or self.beats <= self.expect)
                 and self._all_moved(now, ref, by, match[by])):
             # a whole number of samples, each a little wider than a bin
             wide = self.n * self.BEAT / (self.beat_s * self.fs)
@@ -294,6 +304,8 @@ class ClearFolder:
             self.turned += float(np.angle(match[by]))
             self.match = 0j
             self.slips += 1
+            return True
+        if self.beats <= self.expect:       # just back: a beat that fits nowhere was cut by the hop
             return True
         if (self.beats < self.doubt + 10 or alike < 0.4 or self.layer is not None
                 or (not side and 2 * self.nc < by < self.n - 2 * self.nc)):

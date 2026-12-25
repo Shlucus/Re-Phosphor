@@ -50,10 +50,13 @@ class Wide(Radio):
         self.hops.append(self.freq_hz)
         return 0.0
 
+    def page_at(self, t: int) -> np.ndarray:
+        return page()
+
     def chunks(self, nbytes: int):
-        img = page()
         n = nbytes // 2
         while True:
+            img = self.page_at(self.t)
             t = (np.arange(n * UP) + self.t * UP) / (FS * UP)
             self.t += n
             y, x = np.divmod(((t * PCLK + 77.7) % (HT * VT)).astype(np.int64), HT)
@@ -251,6 +254,38 @@ def test_a_noisy_pass_is_skipped_and_the_live_picture_kept(monkeypatch) -> None:
     assert sum("too noisy" in t for t in bar.said) == 2
     assert bar.shown == "Join more"
     assert all(g.shape == w.frames[0].shape for g in w.frames)
+
+
+class Lossy(Wide):
+    """Loses samples without a word each time it comes back to the tuned frequency, as an RTL-SDR
+    often does after a retune: here 300, which is not a whole number of lines."""
+
+    def hop(self, freq_hz: float) -> float:
+        if freq_hz == CENTRE:
+            self.t += 300
+        return super().hop(freq_hz)
+
+
+def test_samples_lost_on_the_way_back_are_not_taken_for_a_new_page() -> None:
+    bar = Bar(join_mode="Automatic", join_between_s=0, join_rounds=4, join_listen_s=2.0)
+    radio = Lossy()
+    radio.tune(CENTRE, 0.0)
+    run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=60.0, log=lambda m: None)
+    assert radio.hops.count(CENTRE) >= 3
+    assert not any("page changed" in t for t in bar.said)
+
+
+def test_a_new_page_still_ends_the_joined_picture() -> None:
+    class Other(Wide):
+        def page_at(self, t: int) -> np.ndarray:
+            return page() if t < 32 * FS else 1 - page()
+
+    bar = Bar(join_mode="Automatic", join_between_s=0, join_rounds=2, join_listen_s=2.0)
+    radio = Other()
+    radio.tune(CENTRE, 0.0)
+    run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=40.0, log=lambda m: None)
+    assert any("passes joined" in t or "pass joined" in t for t in bar.said)
+    assert any("page changed" in t for t in bar.said)
 
 
 def test_a_stray_tone_is_taken_out_but_page_detail_kept() -> None:
