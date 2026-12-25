@@ -4,6 +4,7 @@ of their own at low priority, so the window keeps answering; the picture goes on
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -27,7 +28,9 @@ STRENGTH = (0.4, 0.75, 0.8, 0.85, 0.95, 1.0)
 LITTLE = 0.05               # share of noise below which FoldNet is not run at all
 CHANGED = 0.03              # share of the page that started again: it is not the same page (noise
                             # alone restarts about 1 %)
-CHANGED_S = 0.5             # ... for this long: a single beat may reach 5 % now and then
+GIVE_UP_S = 60.0            # Join now waits this long for a still, clear screen, then says why not
+CHANGED_S = 0.5             # ... for this long: a single beat may reach 5-15 % now and then
+MOSTLY = 0.3                # ... or this much of it at once: a new page (the average starts over)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
 AGREE = 0.8                 # how alike the two halves of the high slice must be for a pass to count:
                             # live, good passes 0.87-0.98; lost samples, noise bursts and a busy
@@ -87,6 +90,9 @@ class Post:
         self.started = 0                            # rounds begun on this page
         self.skipped = 0                            # ... of them too noisy to keep
         self.changed_at: float | None = None        # since when the page looks changed
+        self.why = ""                               # what joining waits for, on the button
+        self.seconds_before = 0.0                   # how long the average was at the last tick
+        self.waiting_at: float | None = None        # since when Join now waits for it
         self.joined: np.ndarray | None = None       # the joined raster, on top of the live one
         self.cut: tuple | None = None               # where it was cut out, and that
         self.drawn_at = -1e9
@@ -135,7 +141,11 @@ class Post:
             self.changed_at = None
         elif self.changed_at is None:
             self.changed_at = signal_t
-        changed = self.changed_at is not None and signal_t - self.changed_at >= CHANGED_S
+        # a new page: much of it starts again at once, and the average starts over
+        restarted = folder.seconds + 2.0 < self.seconds_before
+        self.seconds_before = folder.seconds
+        changed = restarted or (self.changed_at is not None and (
+            signal_t - self.changed_at >= CHANGED_S or folder.resets > MOSTLY))
         if self.hopper.busy:                    # nothing came from the band: no fade to act on
             folder.quiet_until = time.monotonic() + QUIET_S
         wanted = bool(self.on("join"))         # in the Strength view and the Phase view alike
@@ -143,6 +153,19 @@ class Post:
             and folder.seconds >= float(self.on("join_still_s"))
         rounds = int(self.on("join_rounds"))
         manual = self.on("join_mode") == "Manual"
+        need = float(self.on("join_still_s"))
+        if not folder.locked:
+            self.why = "No picture"
+        elif folder.quality <= SURE:
+            self.why = "Too faint"
+        elif not folder.all_calm or folder.layer is not None:
+            self.why = "Screen moving"
+        elif folder.seconds < need or not folder._settled():
+            self.why = f"Starts in {max(1, math.ceil(need - folder.seconds))} s"
+        elif signal_t < self.next_round:
+            self.why = f"Next in {math.ceil(self.next_round - signal_t)} s"
+        else:
+            self.why = ""
         if self.options is not None and self.options.take("join"):          # Join now
             if not wanted:
                 self.say("turn on Slice joining first")
@@ -156,7 +179,8 @@ class Post:
         if not self.hopper.busy and (float(self.on("join_listen_s")),
                                      float(self.on("join_step"))) != self.plan_of:
             self.hopper = self._hopper()                # times changed in Advanced settings
-        if self.blend.rounds and (not wanted or changed):
+        busy = self.pending is not None or self.aligning or not self.joiner.idle
+        if (self.blend.rounds or busy) and (not wanted or changed):
             self._forget()
             self.next_round = signal_t + AGAIN_S
             if wanted:
@@ -165,6 +189,19 @@ class Post:
             self.hopper.stop()
             self.pending = None
             return
+        waiting = self.started < self.rounds and not self.hopper.busy and self.joiner.idle \
+            and self.pending is None and not self.aligning and self.why != ""
+        if not waiting or not manual:
+            self.waiting_at = None
+        elif self.waiting_at is None:
+            self.waiting_at = signal_t
+        elif signal_t - self.waiting_at >= GIVE_UP_S and not self.why.startswith(("Starts", "Next")):
+            self.rounds, self.waiting_at = self.started, None
+            self.say({"No picture": "joining stopped: no picture for a minute",
+                      "Too faint": "joining stopped: the picture is too faint, try the antenna "
+                                   "closer to the cable",
+                      "Screen moving": "joining stopped: the screen kept moving; it needs a still "
+                                       "page"}[self.why])
         if still and self.started < self.rounds and not self.hopper.busy and self.joiner.idle \
                 and not self.aligning \
                 and self.pending is None and self.hopper.slices is None \
@@ -223,6 +260,8 @@ class Post:
         self.blend, self.joined, self.pending, self.started = Blend(), None, None, 0
         self.skipped = 0
         self.rounds = 0                         # a new page: Join now is asked for again
+        if self.hopper is not None:
+            self.hopper.stop()                  # what it hears now is from the old page
         self.drawn_at = -1e9
 
     @property
@@ -233,8 +272,10 @@ class Post:
         working = self.hopper.busy or self.hopper.slices is not None or not self.joiner.idle \
             or self.pending is not None or self.aligning
         if self.started < self.rounds or working:
+            if not working and self.why:
+                return self.why
             if not self.started:
-                return "Waiting..."            # for a still screen
+                return "Waiting..."
             return f"Joining {self.started} of {self.rounds}"
         if self.started:
             return "Join more"
