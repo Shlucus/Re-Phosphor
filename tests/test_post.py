@@ -422,3 +422,30 @@ def test_advanced_settings_change_and_remember(window) -> None:
     bar._set("join", False)
     bar.ask_join()
     assert not bar.options.take("join")
+
+
+def test_slices_as_the_radio_sent_them_join_the_same(monkeypatch) -> None:
+    """8-bit samples or complex ones, in C or numpy: one and the same average frame."""
+    from rephos.live.folder import cu8_to_complex
+
+    rng = np.random.default_rng(5)
+    raw = rng.integers(0, 256, (20 * join.ROW, 2), np.uint8)
+    args = 123456, 0.0123, 1666.7, 1650
+    out = [join._frame(x, *args) for x in (raw, cu8_to_complex(raw.ravel()))]
+    monkeypatch.setattr(join, "compiled", None)
+    out += [join._frame(x, *args) for x in (raw, cu8_to_complex(raw.ravel()))]
+    for other in out[1:]:
+        # a sample on the border of two values may land in either
+        assert np.mean(np.abs(out[0] - other)) < 1e-3 * np.mean(np.abs(other))
+
+
+def test_a_joined_picture_is_cut_out_once() -> None:
+    from rephos.live.post import Post
+
+    post = Post(CFG, None, 100e6, 1, None, lambda text: None)
+    live = np.ones((VT, 20), np.complex64)
+    post.blend.take(np.ones(4 * live.size, complex), 1.0, (VT, 80))
+    first = post.view(live, (2, 3), 0.0)
+    assert post.view(live, (2, 3), 0.5) is first              # nothing new to draw
+    assert post.view(live, (2, 4), 0.5) is not first
+    assert post.view(live, (2, 3), 5.0) is not first

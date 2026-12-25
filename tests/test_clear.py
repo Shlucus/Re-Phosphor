@@ -261,14 +261,15 @@ def test_noise_is_hardly_ever_taken_for_a_change() -> None:
     folder = clear.ClearFolder(2.5e6, 280.2e6, -2e5, 7, 1056, 628)
     rng = np.random.default_rng(0)
     sure = np.ones((len(folder.tiles), folder.nc), np.float32)
+    nothing = np.zeros((folder.vt, folder.nc), np.complex64)
     wrong = 0
     for _ in range(300):
         d = rng.standard_normal((folder.vt, 2 * folder.nc), np.float32).view(np.complex64) / 2 ** 0.5
-        found, enough = folder._surprise(d, sure)
+        found, enough = folder._surprise(d, nothing, sure, sure, sure)
         wrong += bool((found > enough).any())
     assert wrong <= 1
     d[200:240, 20:28] += 1.5                 # a real one is seen
-    found, enough = folder._surprise(d, sure)
+    found, enough = folder._surprise(d, nothing, sure, sure, sure)
     assert (found > enough)[50:60, 20:28].mean() > 0.8
 
 
@@ -287,6 +288,7 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
     var = rng.uniform(0.2, 2, (h, w)).astype(np.float32)
     tiles = len(folder.tiles), w
     a, b = rng.uniform(0.1, 1, (2, *tiles)).astype(np.float32)
+    folder.loud = rng.uniform(0.5, 2, (tiles[0], 1)).astype(np.float32)
     tones, levels = noise(250, 3), noise(40, 3)
     coarse = noise(40)
     signal = noise(3 * h * w)
@@ -300,8 +302,12 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
         still.turned(left, tones[:, 0].copy(), coarse, straight)
         folder.nc = w
         folder.shown, folder.held = x, [x, y, x, y, x, y]
+        mean, loud, middle = folder._halves()
+        folder.sum, folder.known = x.copy(), 1 + var
+        noise = folder._count(y, 0.7, 2.2)
+        counted = folder.sum, folder.known, folder.mean, noise
         folder.mean, folder.known = 0.9 * x, var
-        return (clear.clean(x, var), folder._differ(x, y, a, b), *folder._surprise(x, a),
+        return (clear.clean(x, var), mean, *folder._surprise(x, y, a, b, a), loud, middle, *counted,
                 folder.start.raster(piece, 0.6, -2.5), finer(x, 2), finer(x, 4), total,
                 left, straight, still.tone_levels(left, tones), np.array(clear.slope(x, var, y)) / 1e4,
                 folder._along(np.array([1.3, -0.4])),

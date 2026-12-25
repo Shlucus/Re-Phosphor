@@ -148,7 +148,8 @@ class TkSink:
         self.root.bind("<Escape>", lambda _e: self._closed())
         # over the picture: says why it stands still
         self._note = tk.Label(self.root, background="#101214", foreground="#e8eaeb", padx=12, pady=6)
-        self._photo = self._picture = None
+        self._photo = self._picture = self._frame = None
+        self._photos: dict = {}              # one for grey pictures, one for colours
         # (phase) -> the last picture that way; set by who shows pictures that have a phase
         self.redraw: Callable[[bool], np.ndarray] | None = None
         self.start = None                    # the pages before the first picture
@@ -189,8 +190,10 @@ class TkSink:
     def show(self, frame: np.ndarray) -> bool:
         if not self.alive:
             return False
-        self._picture = self._fit(frame)
-        self._put()
+        if frame is not self._frame:             # the same one again is on the window already
+            self._picture = self._fit(frame)
+            self._put()
+            self._frame = frame
         self._note.place_forget()
         if self.start is not None:
             self.start.close()
@@ -200,21 +203,32 @@ class TkSink:
     def _fit(self, frame: np.ndarray):
         from PIL import Image
 
-        im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
-        return im.resize(self.size, Image.BOX)   # BOX: shrinking 1080 lines keeps them all
+        w, h = self.size
+        rows, bins = frame.shape
+        if bins > w:
+            im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
+            return im.resize((w, h), Image.BOX)
+        # BOX: shrinking 1080 lines keeps them all. Bins only get wider here, which is each one again
+        # and again: the same picture for a fraction of the work, so that comes last
+        if rows != h:
+            im = Image.fromarray(np.ascontiguousarray(frame, np.uint8), mode="L")
+            frame = np.asarray(im.resize((bins, h), Image.BOX))
+        at = ((np.arange(w) + 0.5) * (bins / w)).astype(np.intp)
+        return Image.fromarray(np.take(frame.astype(np.uint8, copy=False), at, axis=1), mode="L")
 
     def _put(self) -> None:
         """The picture on the window, in the colours asked for."""
         from PIL import ImageTk
 
         im = self.look.paint(self._picture)
-        if self._photo is None or (self._photo.width(), self._photo.height()) != im.size:
-            # made for colours, which grey fits into. A new one makes Tk lay the window out again
-            self._photo = ImageTk.PhotoImage("RGB", im.size)
-            self._photo.paste(im)
-            self.label.configure(image=self._photo)
-        else:
-            self._photo.paste(im)
+        photo = self._photos.get(im.mode)
+        if photo is None or (photo.width(), photo.height()) != im.size:
+            # Tk has less work with a grey one. A new one makes it lay the window out again
+            photo = self._photos[im.mode] = ImageTk.PhotoImage(im.mode, im.size)
+        photo.paste(im)
+        if photo is not self._photo:
+            self._photo = photo
+            self.label.configure(image=photo)
 
     def paint(self, look: Look) -> None:
         """Another look, at once: also on a picture that stands still."""

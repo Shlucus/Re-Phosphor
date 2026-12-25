@@ -21,7 +21,7 @@ from collections import deque
 from collections.abc import Callable
 
 import numpy as np
-from scipy.fft import fft, fft2, ifft, ifft2, next_fast_len
+from scipy.fft import fft, fft2, ifft, next_fast_len
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
 
 from rephos.live.scan import ROUGH
@@ -183,24 +183,35 @@ class ClearFolder:
             y *= np.complex64(cmath.exp(-1j * turn))
         self.held.append(y)
         if len(self.held) == beat:
-            first, last = _total(self.held[:beat // 2]), _total(self.held[beat // 2:])
-            d = first - last
-            self._listen(d)
-            self._beat((first + last) / beat,
-                       float(np.median(power(d[::4])) / np.log(2)) / beat ** 2, lock)
+            mean, loud, middle = self._halves()
+            self._listen(loud)
+            self._beat(mean, float(middle / np.log(2)) / beat ** 2, lock)
             self.held = []
+
+    def _halves(self) -> tuple[np.ndarray, np.ndarray, float]:
+        """Mean of the frames of this beat, and the power of the difference between its first and
+        second half, which is noise and what just moved: per tile, and the median of all."""
+        half = len(self.held) // 2
+        if compiled is None:
+            first, last = _total(self.held[:half]), _total(self.held[half:])
+            d = first - last
+            return (first + last) / len(self.held), self._tile(power(d)), np.median(power(d[::4]))
+        mean = np.empty((self.vt, self.nc), np.complex64)
+        loud = np.empty((len(self.tiles), self.nc), np.float32)
+        return mean, loud, compiled.beat(tuple(self.held), mean, loud, self.vt, self.nc, self.TILE, 4)
 
     def _settled(self) -> bool:
         """Nothing has moved or changed for a few seconds."""
         return self.all_calm and self.layer is None and self.beats > 2 * self.LOOKS
 
-    def _listen(self, d: np.ndarray) -> None:
+    def _listen(self, loud: np.ndarray) -> None:
         """How loud the noise is in each few rows, against the rest: usually, as what a display's own
         power supply sends out goes with the brightness of the lines on it, and in this beat, as
-        interference also comes in bursts. Either would look like a change. d: noise and what just
-        moved. What moves is seldom three quarters of a line wide, and is let through if it is."""
+        interference also comes in bursts. Either would look like a change. loud: power of the noise
+        and of what just moved, per tile. What moves is seldom three quarters of a line wide, and is
+        let through if it is."""
         k = self.nc // 4
-        quiet = np.partition(self._tile(power(d)), k, axis=1)[:, k:k + 1]
+        quiet = np.partition(loud, k, axis=1)[:, k:k + 1]
         quiet = box(quiet, (3, 1))
         quiet /= np.median(quiet) + 1e-30
         self.loud += (quiet - self.loud) / min(self.beats + 1, 40)
@@ -225,21 +236,13 @@ class ClearFolder:
             elif not self.all_calm:            # just turned off: all of it counts as still again
                 self.calm[:] = 1
                 self.all_calm, self.layer = True, None
-        self.sum += w * b
-        self.known += w
-        most = self.max_n / self.usual
-        over = self.known > most
-        if over.any():
-            f = np.where(over, most / self.known, 1).astype(np.float32)
-            self.sum *= f
-            self.known *= f
+        var = self._count(b, w, self.max_n / self.usual)
         self.ring.append((b, w))
         self.beats += 1
-        self.mean = self.sum / self.known
         # one more beat adds next to nothing to a still picture
         if self._settled() and self.beats % 2:
             return
-        self.shown = clean(self.mean, self.loud[self.tile_of] / self.known)
+        self.shown = clean(self.mean, var)
         self.contrast = float(np.var(self.shown))
         self.ref = self.shown if self.all_calm else self.shown * self.calm
         # one beat brings a strong picture back, a faint one loses half a minute of averaging
@@ -247,6 +250,24 @@ class ClearFolder:
         # pieces to look at for a phase good to about 0.1 radian
         sure = float(np.vdot(self.ref, self.ref).real) / (noise * len(self.held))
         self.hold = max(0.0, 1 - sure / 50)
+
+    def _count(self, b: np.ndarray, w: float, most: float) -> np.ndarray:
+        """Adds a beat of weight w to the picture, where no spot may count for more than `most`.
+        Returns the power of the noise in its mean."""
+        if compiled is None or not b.dtype == self.sum.dtype == np.complex64:
+            self.sum += w * b
+            self.known += w
+            over = self.known > most
+            if over.any():
+                f = np.where(over, most / self.known, 1).astype(np.float32)
+                self.sum *= f
+                self.known *= f
+            self.mean = self.sum / self.known
+            return self.loud[self.tile_of] / self.known
+        self.mean, var = np.empty_like(self.sum), np.empty_like(self.known)
+        compiled.count(np.ascontiguousarray(b), self.sum, self.known, self.mean, var,
+                       np.ascontiguousarray(self.loud, np.float32), *b.shape, self.TILE, w, most)
+        return var
 
     def _slipped(self, b: np.ndarray) -> bool:
         """A receiver may lose a few samples without a word. The whole raster then sits somewhere else
@@ -408,9 +429,11 @@ class ClearFolder:
                ) -> tuple[tuple[int, int], float]:
         """(rows, bins) by which the picture (its spectrum `look`) turns up in `now`, and how
         clearly. Among lines of text it is the one closest to the guess."""
-        match = ifft2(fft2(now[:self.fast]) * look).real
         far, side = min(self.vt // 5, 120), max(2, self.nc // 8)
-        near = np.roll(match, (far, side), (0, 1))[:2 * far + 1, :2 * side + 1]
+        # the inverse transform down the columns, then along the rows that are looked at only
+        rows = ifft(fft2(now[:self.fast]) * look, axis=0, norm="forward")[np.arange(-far, far + 1)]
+        rows *= np.float32(1 / look.size)
+        near = np.roll(ifft(rows, axis=1, norm="forward").real, side, 1)[:, :2 * side + 1].copy()
         near[far, side] = 0
         lag = np.hypot(np.arange(-far, far + 1)[:, None] - guess[0],
                        (np.arange(-side, side + 1) - guess[1]) * far / side)
@@ -454,10 +477,10 @@ class ClearFolder:
             before = known - (weight - w)
             old = before > 0.5 * w
             before = np.maximum(before, 0.5 * w)
-            # recent / weight - (total - recent) / before, on tiles of equal age
-            d = self._differ(recent, total, 1 / weight + 1 / before, 1 / before)
             burst = sum(self.bursts[-i] for i in range(1, n + 1)) / n
-            sure, enough = self._surprise(d, old / (burst / weight + self.loud / before + own))
+            # recent / weight - (total - recent) / before, on tiles of equal age
+            sure, enough = self._surprise(recent, total, 1 / weight + 1 / before, 1 / before,
+                                          old / (burst / weight + self.loud / before + own))
             since = np.where((sure > enough) & (sure > best) & old, n, since)
             best = np.maximum(best, sure)
         self.resets = float((since > 0).mean())
@@ -490,29 +513,23 @@ class ClearFolder:
         compiled.energies(np.ascontiguousarray(x, np.complex64), out[0], out[1], *x.shape, self.TILE)
         return out[0], out[1]
 
-    def _differ(self, x: np.ndarray, y: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
-        """x * a - y * b, with a and b per tile."""
-        a, b = (np.ascontiguousarray(v, np.float32) for v in (a, b))
-        if compiled is None:
-            return x * a[self.tile_of] - y * b[self.tile_of]
-        out = np.empty(x.shape, np.complex64)
-        compiled.differ(np.ascontiguousarray(x, np.complex64), np.ascontiguousarray(y, np.complex64),
-                        out, a, b, *x.shape, self.TILE)
-        return out
-
-    def _surprise(self, d: np.ndarray, sure: np.ndarray) -> tuple[np.ndarray, float]:
-        """How unlikely the differences d (noise power 1 / sure) are as noise, per tile: the most of a
-        small strong change, a large faint one and a large even one, as -log10 of the chance. And
-        how much is enough: where a lot has changed, less is needed to believe the next one."""
+    def _surprise(self, x: np.ndarray, y: np.ndarray, a: np.ndarray, b: np.ndarray, sure: np.ndarray
+                  ) -> tuple[np.ndarray, float]:
+        """How unlikely the differences x * a - y * b are as noise (its power is 1 / sure; a, b and
+        sure are per tile). Per tile: the most of a small strong change, a large faint one and a large
+        even one, as -log10 of the chance. And how much is enough: where a lot has changed, less is
+        needed to believe the next one."""
         if compiled is not None:
             out = np.empty(sure.shape, np.float32)
-            enough = compiled.surprise(np.ascontiguousarray(d, np.complex64),
-                                       np.ascontiguousarray(sure, np.float32), out, *d.shape,
+            x, y = (np.ascontiguousarray(v, np.complex64) for v in (x, y))
+            a, b, sure = (np.ascontiguousarray(v, np.float32) for v in (a, b, sure))
+            enough = compiled.surprise(x, y, a, b, sure, out, *x.shape,
                                        self.TILE, PATCHES, STEPS, self.wrong)
             return out, enough
         on = sure > 0
         if not on.any():
             return np.zeros(sure.shape, np.float32), 99.0
+        d = x * a[self.tile_of] - y * b[self.tile_of]
         stats = (self._tile(power(d)) * sure,
                  power(box(self._tile(d) * np.sqrt(3 * self.tile_rows * sure), (3, 1))))
         out, found = np.zeros(sure.shape, np.float32), np.zeros(len(STEPS))

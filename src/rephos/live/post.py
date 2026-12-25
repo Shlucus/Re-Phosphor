@@ -81,6 +81,7 @@ class Post:
         self.blend = Blend()
         self.started = 0                            # rounds begun on this page
         self.joined: np.ndarray | None = None       # the joined raster, on top of the live one
+        self.cut: tuple | None = None               # where it was cut out, and that
         self.drawn_at = -1e9
         self.pending: np.ndarray | None = None      # joined, waiting for the page to settle again
         self.next_round = 0.0
@@ -212,15 +213,18 @@ class Post:
 
     def view(self, img: np.ndarray, origin: tuple[int, int], signal_t: float) -> np.ndarray:
         """The live raster img with the joined detail, cut out like the live one (origin: in bins of
-        img)."""
+        img). The very same array until it is drawn again."""
         cfg = self.cfg
         if self.joined is None or signal_t - self.drawn_at >= REDRAW_S:
-            self.joined = self.blend.picture(img)
+            self.joined, self.cut = self.blend.picture(img), None
             self.drawn_at = signal_t
         k = self.joined.shape[1] / img.shape[1]
         # as the live view does it with finer(): bin x is at x * k, the cut starts half a bin early
-        return active_view(self.joined, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                           origin=(origin[0], int(round(origin[1] * k)) - int(k) // 2))
+        at = origin[0], int(round(origin[1] * k)) - int(k) // 2
+        if self.cut is None or self.cut[0] != at:
+            self.cut = at, active_view(self.joined, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
+                                       origin=at)
+        return self.cut[1]
 
     def clean(self, img: np.ndarray, signal_t: float) -> np.ndarray:
         """img with FoldNet's cleaning, once there is one. FoldNet runs on its own thread every few
