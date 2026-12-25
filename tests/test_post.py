@@ -175,6 +175,27 @@ def test_blend_puts_the_joined_frame_onto_the_live_one() -> None:
     assert join.Blend().add(rng.standard_normal((rows, cj)) + 0j, live) is None
 
 
+def test_blend_quiets_another_devices_tone_and_drops_a_loud_round() -> None:
+    rng = np.random.default_rng(4)
+    rows, cl, cj = 20, 16, 64
+    nl, nj = rows * cl, rows * cj
+    lines = np.fft.fftfreq(nj, 1 / nj)
+    T = np.fft.fft(rng.standard_normal(nj) + 1j * rng.standard_normal(nj))
+    T[np.abs(lines) > 0.9 * cj / cl * nl / 2] = 0
+    live = np.fft.ifft(T[(lines >= -nl / 2) & (lines < nl / 2)]).reshape(rows, cl) * (nl / nj)
+    truth = np.fft.ifft(T).reshape(rows, cj)
+    n = np.arange(nj)
+    toned = truth.ravel() + 40 * np.exp(2j * np.pi * 250 * n / nj)     # beside the live band
+    b = join.Blend()
+    assert b.add(toned.reshape(rows, cj), live) > 0.9
+    out = b.picture(live)
+    assert np.corrcoef(np.abs(out).ravel(), np.abs(truth).ravel())[0, 1] > 0.95
+    loud = truth.ravel() + 3 * (rng.standard_normal(nj) + 1j * rng.standard_normal(nj))
+    loud = np.fft.ifft(np.fft.fft(loud) * (np.abs(lines) > 0.9 * nl / 2) + np.fft.fft(truth.ravel())
+                       * (np.abs(lines) <= 0.9 * nl / 2))
+    assert b.add(loud.reshape(rows, cj), live) is None and b.rounds == 1
+
+
 def test_joined_picture_has_finer_detail_than_the_live_one() -> None:
     radio = Wide(can_hop=False)
     radio.tune(CENTRE, 0.0)
