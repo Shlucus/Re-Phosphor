@@ -568,6 +568,9 @@ def test_one_noisy_spot_does_not_count_as_a_moving_screen() -> None:
             True, 0.9, 20.0, 0.0, 0.004, None, np.ones(4), 1.0
         all_calm, follow, beats, LOOKS = False, False, 100, 4
 
+        def picture(self):
+            return np.ones((40, 30), np.complex64)
+
     o = options.Options(remember=False)
     p = post.Post(CFG, Stub(), 100e6, 1, o, lambda m: None)
     o.ask("join")
@@ -598,4 +601,39 @@ def test_a_jolt_from_lost_samples_is_not_a_new_page() -> None:
     assert p.blend.rounds == 1 and not any("page changed" in s for s in said), said
     f.seconds, f.resets = 0.5, 0.9                    # a real new page later still counts
     p.tick(f, 34.1, 0.0, False)
+    assert any("page changed" in s for s in said), said
+
+
+def test_joining_ends_only_when_the_page_looks_different() -> None:
+    """Lucas: joining always stopped with "page changed" when it did not. A doubtful change is
+    checked against the page as it was when joining began."""
+    rng = np.random.default_rng(4)
+    page = (rng.random((40, 30)) + 1j * rng.random((40, 30))).astype(np.complex64)
+
+    class Folder:
+        locked, quality, seconds, resets, moving, layer, known, contrast = \
+            True, 0.9, 30.0, 0.0, 0.0, None, np.ones(4), 1.0
+        all_calm, follow, beats, LOOKS, slips = True, False, 100, 4, 0
+        shown = page
+
+        def picture(self):
+            return self.shown
+
+    said: list[str] = []
+    o = options.Options(remember=False)
+    p = post.Post(CFG, Stub(), 100e6, 1, o, said.append)
+    f = Folder()
+    p.tick(f, 30.0, 0.0, False)
+    p.blend.rounds, p.page = 1, post._detail(page)
+    f.resets, f.seconds = 0.9, 0.5                  # much of the average starts over...
+    f.shown = page + 0.05 * rng.standard_normal(page.shape)
+    for t in np.arange(30.1, 35.0, 0.1):
+        p.tick(f, float(t), 0.0, False)
+        f.resets, f.seconds = 0.0, f.seconds + 0.1
+    assert p.blend.rounds == 1 and not any("page changed" in s for s in said), said
+    f.resets, f.seconds = 0.9, 0.5                  # ... and now a different page
+    f.shown = (rng.random((40, 30)) + 1j * rng.random((40, 30))).astype(np.complex64)
+    for t in np.arange(35.1, 39.0, 0.1):
+        p.tick(f, float(t), 0.0, False)
+        f.resets, f.seconds = 0.0, f.seconds + 0.1
     assert any("page changed" in s for s in said), said
