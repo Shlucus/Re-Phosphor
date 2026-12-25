@@ -306,11 +306,6 @@ class Hopper:
         self.busy = False
 
 
-def _level(p: np.ndarray) -> np.ndarray:
-    """Strengths on a scale where one loud tone can't outweigh all the rest."""
-    return np.log1p(p / (np.median(p) + 1e-30))
-
-
 class Blend:
     """Joined frames on top of the live raster. Both are one frame of the same screen, so in the
     Fourier transform of the whole frame, read as one long signal, line k of one is line k of the
@@ -319,19 +314,6 @@ class Blend:
     those before, so the outer part grows clearer as the page stays."""
 
     KEEP, EDGE = 0.7, 0.9           # of the live band's half: the live raster alone, then none of it
-    TONE = 30.0                     # times the lines around it: another device's tone, not the screen
-    AROUND = 25                     # lines to each side that tell what is usual there
-    ODD = 4.0                       # times the energy of the rounds before, beyond the live band
-
-    def _quiet_tones(self, x: np.ndarray, where: np.ndarray) -> None:
-        """Lines far stronger than those around them come from another device: heard beside the band,
-        they have not been through the live view's notch. Brought down to what is usual there."""
-        from scipy.ndimage import median_filter
-
-        p = np.abs(x) ** 2
-        usual = median_filter(p, size=2 * self.AROUND + 1, mode="wrap")
-        loud = where & (p > self.TONE * (usual + 1e-30))
-        x[loud] *= np.sqrt(usual[loud] / p[loud])
 
     def __init__(self) -> None:
         self.sum: np.ndarray | None = None      # the joined frames' transforms, moved onto the live
@@ -357,7 +339,7 @@ class Blend:
               ) -> tuple[np.ndarray, float, tuple[int, int]] | None:
         """Moves the joined frame onto the live raster (time and phase, found where both heard the
         same lines) and says how alike the two were there (0..1); None if they are not the same
-        picture, or the round heard much else besides. Changes nothing: may run on another thread."""
+        picture. Changes nothing: may run on another thread."""
         nl, nj = live.size, frame.size
         if nj <= nl or (self.shape is not None and frame.shape != self.shape):
             return None
@@ -368,8 +350,8 @@ class Blend:
         # the same lines, a whole number of them apart. Found where their strengths match best
         heard = lines[np.abs(lines) < nl / 2].astype(np.int64)
         near = np.zeros(nj)
-        near[heard % nj] = _level(np.abs(L[heard % nl]) ** 2)
-        moved_by = int(np.argmax(np.real(np.fft.ifft(np.fft.fft(_level(np.abs(J) ** 2))
+        near[heard % nj] = np.abs(L[heard % nl]) ** 2
+        moved_by = int(np.argmax(np.real(np.fft.ifft(np.fft.fft(np.abs(J) ** 2)
                                                      * np.conj(np.fft.fft(near))))))
         J = np.roll(J, -moved_by)
         both = np.abs(lines) < self.KEEP * nl / 2
@@ -389,14 +371,6 @@ class Blend:
             return None
         gain = sums[best] / max(jj, 1e-30)
         moved = J * gain * np.exp(-2j * np.pi * lines * shifts[best] / nl)
-        # the line rate's own multiples stand out of their neighbours too: they are the screen's
-        self._quiet_tones(moved, (np.abs(lines) >= self.KEEP * nl / 2)
-                          & (np.abs((lines + 1) % frame.shape[0] - 1) > 1))
-        if self.rounds:                  # a round much stronger out there than the others: a tone
-            out = np.abs(lines) >= self.EDGE * nl / 2
-            had = float(np.sum(np.abs(self.sum[out]) ** 2)) / self.rounds ** 2
-            if float(np.sum(np.abs(moved[out]) ** 2)) > self.ODD * had:
-                return None
         return moved, alike, frame.shape
 
     def picture(self, live: np.ndarray) -> np.ndarray:
