@@ -41,6 +41,7 @@ BY_NAME = {o.key: o.name for o in OPTIONS}
 BACK, FIELD, LINE, OVER = "#101214", "#1a1d20", "#33383d", "#454b51"
 TEXT, FAINT, OFF = "#e6e8ea", "#8f979e", "#50565c"
 LOCKED, CLEAR, DIM = "#a5e10e", "#b4bcc4", "#5f676e"
+ON_GREEN = "#000000"            # words on green
 
 
 @dataclass(frozen=True)
@@ -168,7 +169,9 @@ class Sidebar:
         small.configure(size=8)
         big = small.copy()
         big.configure(size=13, weight="bold")
-        self.fonts = small, big                 # Tk forgets fonts nobody holds
+        bold = small.copy()
+        bold.configure(weight="bold")           # dark on green: thin letters fade on small screens
+        self.fonts = small, big, bold           # Tk forgets fonts nobody holds
         self.unit = small.measure("0")
         self.w = 27 * self.unit
         self.row = small.metrics("linespace")
@@ -263,8 +266,9 @@ class Sidebar:
 
     def _paint(self, b, on: bool = True, chosen: bool = False) -> None:
         """on: it does something now. chosen: it is what is set."""
-        back, front = (LOCKED, BACK) if chosen else (LINE, TEXT if on else OFF)
+        back, front = (LOCKED, ON_GREEN) if chosen else (LINE, TEXT if on else OFF)
         b.configure(bg=back, fg=front, activeforeground=front,
+                    font=self.fonts[2] if chosen else self.fonts[0],
                     activebackground=OVER if on and not chosen else back)
 
     def _row(self, page, name: str = "", width: int = 10):
@@ -372,7 +376,7 @@ class Sidebar:
         text = text or "Join now"
         if self.join_now.cget("text") != text:
             self.join_now.configure(text=text)
-            busy = text.startswith(("Joining", "Waiting"))
+            busy = text not in ("Join now", "Join more")
             self._paint(self.join_now, chosen=busy)
 
     def show_advanced(self) -> None:

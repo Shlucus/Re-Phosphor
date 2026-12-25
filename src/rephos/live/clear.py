@@ -238,7 +238,7 @@ class ClearFolder:
                 # while nothing moves, every second look is soon enough to see it start
                 if self.follow and (self.layer is not None or self.beats % 2):
                     b = self._carry(b, w)
-            elif self.beats <= self.expect:     # just back from a retune, the tone not yet held
+            elif self.beats <= self.expect - 20:    # just back from a retune, the tone not yet held
                 self.bursts.pop()
                 return
             if self.follow:
@@ -305,7 +305,7 @@ class ClearFolder:
             self.match = 0j
             self.slips += 1
             return True
-        if self.beats <= self.expect:       # just back: a beat that fits nowhere was cut by the hop
+        if self.beats <= self.expect - 20:  # just back: a beat that fits nowhere was cut by the hop
             return True
         if (self.beats < self.doubt + 10 or alike < 0.4 or self.layer is not None
                 or (not side and 2 * self.nc < by < self.n - 2 * self.nc)):

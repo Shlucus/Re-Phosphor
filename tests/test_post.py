@@ -199,6 +199,7 @@ class Bar:
 
     def joining(self, text):
         self.shown = text
+        self.seen = [*getattr(self, "seen", []), text][-500:]
 
     def status(self, s):
         pass
@@ -255,6 +256,8 @@ def test_manual_joining_waits_for_join_now_and_follows_the_settings() -> None:
     assert radio.hops == [CENTRE - 0.3 * FS, CENTRE + 0.3 * FS, CENTRE] * 2   # 2 rounds, no more
     assert any("pass 2 of 2" in t for t in bar.said)
     assert bar.shown == "Join more"                   # on the Join now button
+    assert any(t.startswith("Starts in") for t in bar.seen)
+    assert "Joining 2 of 2" in bar.seen
 
 
 def test_a_noisy_pass_is_skipped_and_the_live_picture_kept(monkeypatch) -> None:
@@ -290,17 +293,44 @@ def test_samples_lost_on_the_way_back_are_not_taken_for_a_new_page() -> None:
     assert not any("page changed" in t for t in bar.said)
 
 
-def test_a_new_page_still_ends_the_joined_picture() -> None:
+def test_a_new_page_still_ends_the_joined_picture(monkeypatch) -> None:
+    monkeypatch.setattr(post, "AGREE", 0.5)           # the simulated high slice is a little noisier
+
     class Other(Wide):
         def page_at(self, t: int) -> np.ndarray:
-            return page() if t < 32 * FS else 1 - page()
+            return page() if t < 36 * FS else 1 - page()
 
     bar = Bar(join_mode="Automatic", join_between_s=0, join_rounds=2, join_listen_s=2.0)
     radio = Other()
     radio.tune(CENTRE, 0.0)
-    run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=40.0, log=lambda m: None)
-    assert any("passes joined" in t or "pass joined" in t for t in bar.said)
-    assert any("page changed" in t for t in bar.said)
+    run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=45.0, log=lambda m: None)
+    assert any("passes joined" in t or "pass joined" in t for t in bar.said), bar.said
+    assert any("page changed" in t for t in bar.said), bar.said
+
+
+def test_join_now_says_what_it_waits_for_and_gives_up_on_a_faint_picture() -> None:
+    class Folder:
+        locked, quality, seconds, resets, all_calm, layer, known, contrast = \
+            True, 0.3, 20.0, 0.0, True, None, np.ones(4), 1.0
+        follow = False
+
+        def _settled(self) -> bool:
+            return True
+
+    o = options.Options(remember=False)
+    said: list[str] = []
+    p = post.Post(CFG, Stub(), 100e6, 1, o, said.append)
+    f = Folder()
+    o.ask("join")
+    for t in range(0, 70):
+        p.tick(f, float(t), 0.0, False)
+        if t == 1:
+            assert p.progress == "Too faint"
+    assert any("too faint" in s for s in said) and p.progress == ""
+    f.quality, f.all_calm = 0.9, False
+    o.ask("join")
+    p.tick(f, 80.0, 0.0, False)
+    assert p.progress == "Screen moving"
 
 
 def test_a_stray_tone_is_taken_out_but_page_detail_kept() -> None:
