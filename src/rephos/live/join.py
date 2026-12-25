@@ -1,0 +1,324 @@
+"""Sharper still pages: join the picture heard at neighbouring frequencies.
+
+A still page repeats every frame, so everything it sends out sits on the comb of the frame rate. One
+tuning hears a slice of that comb as wide as the radio's sample rate; slices heard one after the other
+at frequencies a little apart overlap, and where they overlap they hear the same lines. That overlap
+tells how to put each slice next to the others (a small delay, a phase and a gain), and the slices
+together hold finer detail across the line than any one of them.
+
+Measured with an RTL-SDR at 1.5 ft on an 800x600 page: three slices 1 MHz apart, 3 s each, in one
+stream (the radio retuned in between) raised how well the headline matched the page from 0.64 to 0.78.
+
+Everything here is done on samples that were already heard: Spectrum per slice, then join()."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.fft import fft, ifft
+
+from rephos.live.folder import cu8_to_complex
+
+PIECE_S = 0.5           # the tone's phase is followed piece by piece, it wanders a little
+MISS_LINES = 8          # how many frame-rate lines a tuning may miss the frequency asked for by
+SHIFT_BINS = 12         # how far slices of one stream may sit apart in time, in bins
+EDGE = 0.47             # of the sample rate: past this, a slice's own filter takes over
+RAMP = 0.08             # of the sample rate: weights fade out over this towards the edge
+
+
+@dataclass
+class Slice:
+    """Samples heard at one tuning. at: number of the first sample in the stream, so that every
+    slice of one stream shares one clock."""
+    freq_hz: float
+    x: np.ndarray
+    at: int = 0
+
+
+@dataclass
+class Spectrum:
+    """One slice on the frame-rate comb. line: number of the comb line (absolute frequency over the
+    frame rate) for each value; s: the average; s1, s2: of each half (they tell what is noise);
+    f: offset from the tuning, Hz; w: how much each value can be trusted, 0..1."""
+    line: np.ndarray
+    s: np.ndarray
+    s1: np.ndarray
+    s2: np.ndarray
+    f: np.ndarray
+    w: np.ndarray
+    agree: float
+    ppm: float = 0.0
+
+
+def _offset(x: np.ndarray, rate: float, freq_hz: float, frame_hz: float, v_total: int) -> float:
+    """How far (Hz) the comb sits from where the tuning says, within half a frame rate: the offset
+    that puts the most power on the lines of the line rate and their frame-rate neighbours. Which
+    line is which is told later (_label)."""
+    n = len(x)
+    power = np.abs(fft(x)) ** 2
+    d = rate / n
+    line_hz = frame_hz * v_total
+    lines = np.arange(np.ceil((freq_hz - EDGE * rate) / line_hz),
+                      np.floor((freq_hz + EDGE * rate) / line_hz) + 1) * line_hz - freq_hz
+    near = (lines[:, None] + np.arange(-3, 4)[None] * frame_hz).ravel()
+    span = int(3000 / d)
+    centre = np.round(lines / d).astype(np.int64)
+    ref = np.median(power[(centre[:, None] + np.arange(-span, span + 1)[None]) % n], axis=1)
+    ref = np.repeat(ref, 7)
+    tries = np.arange(-frame_hz / 2, frame_hz / 2, d / 2)       # the comb repeats every frame_hz
+    at = np.round((near[None] + tries[:, None]) / d).astype(np.int64) % n
+    score = np.minimum(power[at] / ref[None], 60).sum(1)
+    return float(tries[int(np.argmax(score))])
+
+
+def _lock(v: np.ndarray, rounds: int = 10) -> tuple[np.ndarray, float]:
+    """Phase of each piece that makes them add up, each against all the others, and how well they
+    then add up (0: noise, more is better)."""
+    ph = np.zeros(len(v))
+    for _ in range(rounds):
+        u = v * np.exp(-1j * ph)[:, None]
+        total = u.sum(0)
+        ph = np.angle(np.einsum("ij,ij->i", v, np.conj(total[None] - u)))
+    u = v * np.exp(-1j * ph)[:, None]
+    return ph, float(np.sum(np.abs(u.sum(0)) ** 2) / np.sum(np.abs(u) ** 2) - 1)
+
+
+def _trust(line: np.ndarray, s1: np.ndarray, s2: np.ndarray, f: np.ndarray, v_total: int,
+           rate: float) -> np.ndarray:
+    """How alike the two halves are, in groups of values with about the same height of detail
+    (lines of the comb a few frames apart are the same few rows) and part of the slice."""
+    up = np.abs((line + v_total // 2) % v_total - v_total // 2)
+    edges = np.unique(np.r_[0, 1, 2 ** np.arange(1, max(2, int(np.log2(v_total))) + 1),
+                            v_total // 2 + 1])
+    tall = np.digitize(up, edges) - 1
+    part = np.clip(((f + rate / 2) / (rate / 25)).astype(int), 0, 24)
+    group = tall * 25 + part
+    k = int(group.max()) + 1
+    same = np.bincount(group, (s1 * np.conj(s2)).real, k)
+    both = np.bincount(group, (np.abs(s1) ** 2 + np.abs(s2) ** 2) / 2, k)
+    return np.clip(same / np.maximum(both, 1e-30), 0, 1)[group]
+
+
+def spectrum(sl: Slice, rate: float, frame_hz: float, v_total: int, per_line: int,
+             ppm: float | None = None) -> Spectrum:
+    """The slice's average frame, as values on the comb. frame_hz: the screen's frame rate as this
+    radio measures it (its tone over the number of frame-rate lines below it), so that it fits the
+    radio's own sample clock; per_line: values per line of the raster (about rate / line rate).
+    ppm: what is still wrong with frame_hz, if known (slices of one stream share it); found here
+    otherwise, and given back in Spectrum.ppm."""
+    m_all = v_total * per_line
+    p = rate / frame_hz                              # samples per frame
+    near_line = round(sl.freq_hz / frame_hz)
+    car = near_line * frame_hz - sl.freq_hz          # puts the comb on whole values
+    car += _offset(sl.x, rate, sl.freq_hz, frame_hz, v_total)
+    n = int(PIECE_S * rate)
+    j = np.arange(n)
+    turn = np.exp(-2j * np.pi * car / rate * j).astype(np.complex64)
+    pieces = []
+    for b in range(0, len(sl.x) - n + 1, n):
+        start = sl.at + b
+        y = sl.x[b:b + n] * (turn * np.complex64(np.exp(-2j * np.pi * ((car / rate * start) % 1))))
+        where = np.minimum((((j + start) / p) % 1.0 * m_all).astype(np.int64), m_all - 1)
+        total = np.bincount(where, y.real, m_all) + 1j * np.bincount(where, y.imag, m_all)
+        pieces.append(fft(total / np.maximum(np.bincount(where, None, m_all), 1)))
+    z = np.array(pieces)
+    k = np.round(np.fft.fftfreq(m_all, 1 / m_all)).astype(np.int64)
+    f = k * frame_hz
+    # a tuning misses by a few lines of the comb (tuner steps): the strongest lines are those of the
+    # line rate, every v_total-th one, which tells which line is which
+    inside = np.abs(f) < EDGE * rate
+    power = (np.abs(z) ** 2).mean(0)
+    power = np.minimum(power, np.percentile(power[inside], 99.9))
+    near_line -= max(range(-MISS_LINES, MISS_LINES + 1), key=lambda g: float(
+        power[inside & ((near_line + k - g) % v_total == 0)].sum()))
+    on_line = np.abs((near_line + k + v_total // 2) % v_total - v_total // 2) <= 4   # line rate
+    near = on_line & inside
+    # the frame rate is known to a fraction of a ppm: the rest shows as a delay growing from piece
+    # to piece, which is tried here on the folded pieces instead of folding again. Counted from the
+    # start of the stream, so that slices heard one after the other still fit together
+    late = (sl.at + (np.arange(len(z)) + 0.5) * n) / p * m_all * 1e-6         # bins per ppm
+    v = z[:, near]
+    v = v / np.sqrt(np.median(np.abs(v) ** 2) + 1e-30)
+    v = v * np.minimum(1, np.percentile(np.abs(v), 99.5) / np.maximum(np.abs(v), 1e-30))
+    kn = k[near]
+
+    def tilted(e: float) -> np.ndarray:
+        return v * np.exp(2j * np.pi * np.outer(late * e, kn) / m_all)
+
+    if ppm is None:
+        tries = np.arange(-1.2, 1.21, 0.15)
+        e0 = tries[int(np.argmax([_lock(tilted(e), 6)[1] for e in tries]))]
+        tries = e0 + np.arange(-0.1, 0.101, 0.05)
+        ppm = float(tries[int(np.argmax([_lock(tilted(e), 6)[1] for e in tries]))])
+    ph, _ = _lock(tilted(ppm))
+    z *= np.exp(2j * np.pi * np.outer(late * ppm, k) / m_all - 1j * ph[:, None])
+    fix = np.sinc(k / m_all)
+    half = len(z) // 2
+    s, s1, s2 = z.mean(0) / fix, z[:half].mean(0) / fix, z[half:].mean(0) / fix
+    keep = np.abs(f) < EDGE * rate
+    order = np.argsort(k[keep])
+    line = (near_line + k[keep])[order]
+    s, s1, s2, f = s[keep][order], s1[keep][order], s2[keep][order], f[keep][order]
+    ok = on_line[keep][order]
+    agree = abs(np.vdot(s2[ok], s1[ok])) / np.sqrt(np.vdot(s1[ok], s1[ok]).real
+                                                    * np.vdot(s2[ok], s2[ok]).real + 1e-30)
+    return Spectrum(line, s, s1, s2, f, _trust(line, s1, s2, f, v_total, rate), float(agree), ppm)
+
+
+def _common(a: Spectrum, b: Spectrum) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    _, i, j = np.intersect1d(a.line, b.line, assume_unique=True, return_indices=True)
+    return a.line[i], i, j
+
+
+def _place(fixed: Spectrum, sl: Spectrum, per_frame: int, centre: int) -> Spectrum | None:
+    """sl moved to fit `fixed` where they overlap: a small delay, then phase and gain."""
+    line, i, j = _common(fixed, sl)
+    if len(line) < 16:
+        return None
+    w = fixed.w[i] * sl.w[j]
+    x = fixed.s[i] * np.conj(sl.s[j]) * w
+    k = (line - centre).astype(np.float64)
+    # to a quarter bin over all delays at once, then finer near the best within reach
+    up = 4
+    spread = np.zeros(per_frame * up, np.complex128)
+    np.add.at(spread, (line - centre) % (per_frame * up), x)
+    rough = np.abs(fft(spread))
+    reach = np.r_[np.arange(0, SHIFT_BINS * up + 1), np.arange(-SHIFT_BINS * up, 0)] % len(rough)
+    top = reach[int(np.argmax(rough[reach]))]
+    t0 = (top if top < len(rough) // 2 else top - len(rough)) / up
+    tries = t0 + np.arange(-0.5, 0.501, 0.02)
+    fit = np.exp(-2j * np.pi * np.outer(tries, k) / per_frame) @ x
+    best = int(np.argmax(np.abs(fit)))
+    t, phase = tries[best], np.angle(fit[best])
+    step = np.exp(1j * phase + 2j * np.pi * (sl.line - centre) * t / per_frame)
+    b1, b2 = sl.s1[j] * step[j], sl.s2[j] * step[j]
+    gain = float(np.clip(np.sum((fixed.s[i] * np.conj(sl.s[j] * step[j])).real * w)
+                         / max(float(np.sum((b1 * np.conj(b2)).real * w)), 1e-30), 0.3, 3.0))
+    return Spectrum(sl.line, sl.s * step * gain, sl.s1 * step * gain, sl.s2 * step * gain, sl.f,
+                    sl.w, sl.agree, sl.ppm)
+
+
+def join(spectra: list[Spectrum], v_total: int, per_line: int, rate: float, up: int = 4,
+         first: int = 0) -> np.ndarray:
+    """One complex frame (v_total, per_line * up) from slices of one still page; spectra[first] stays
+    where it is and the others are put next to it, nearest first. Slices that share too little with
+    the rest are left out."""
+    per_frame = v_total * per_line
+    base = spectra[first]
+    centre = int(base.line[len(base.line) // 2] // v_total * v_total)
+    placed = [base]
+    rest = sorted((s for n, s in enumerate(spectra) if n != first),
+                  key=lambda s: abs(float(np.median(s.line)) - float(np.median(base.line))))
+    for s in rest:
+        near = max(placed, key=lambda p: len(_common(p, s)[0]))
+        moved = _place(near, s, per_frame, centre)
+        if moved is not None:
+            placed.append(moved)
+    n = per_frame * up
+    num = np.zeros(n, np.complex128)
+    den = np.zeros(n)
+    trust = np.zeros(n)
+    for s in placed:
+        q = np.clip((EDGE * rate - np.abs(s.f)) / (RAMP * rate), 0.02, 1)
+        at = (s.line - centre) % n
+        np.add.at(num, at, s.s * q)
+        np.add.at(den, at, q)
+        np.maximum.at(trust, at, s.w)
+    # each value as much as it can be trusted: what the halves don't agree on is noise
+    return (ifft(num / np.maximum(den, 1e-9) * trust) * n).reshape(v_total, per_line * up)
+
+
+def frame_rate(freq_hz: float, tone_hz: float, harmonic: int, h_total: int, v_total: int) -> float:
+    """The screen's frame rate as the radio hears it: its tone is the harmonic-th multiple of the
+    pixel clock, which is h_total * v_total times the frame rate."""
+    return (freq_hz + tone_hz) / (harmonic * h_total * v_total)
+
+
+class Hopper:
+    """Hears the slices for join() while the live view runs: the samples at the tuned frequency go on
+    to the picture as always, then the radio hops below and above for a few seconds each, and back.
+    Lives in the thread that reads the radio: route() is told every piece of samples as it comes and
+    says whether it belongs to the picture. begin() and stop() may be called from any thread."""
+
+    def __init__(self, radio, centre_hz: float, rate: float, listen_s: float = 3.0,
+                 settle_s: float = 0.3, step: float = 0.4) -> None:
+        self.radio, self.centre, self.rate = radio, float(centre_hz), float(rate)
+        self.listen, self.settle = int(listen_s * rate), int(settle_s * rate)
+        self.plan = [self.centre, self.centre - step * rate, self.centre + step * rate]
+        self.wanted = self.stopping = False
+        self.busy = False
+        self.slices: list[Slice] | None = None        # one round, until taken
+
+    def begin(self) -> None:
+        if not self.busy:
+            self.wanted = True
+
+    def stop(self) -> None:
+        """Back to the tuned frequency as soon as the radio allows; nothing is kept."""
+        self.wanted = False
+        self.stopping = self.busy
+
+    def route(self, b: bytes, at: int, gap: int = 0) -> bool:
+        """b: the next piece of samples, at: the number of its first sample in the stream (lost ones
+        included), gap: samples lost just before it. True if the picture should have it."""
+        if not self.busy:
+            if not self.wanted:
+                return True
+            self.wanted, self.busy, self.stopping = False, True, False
+            self.part, self.wait, self.done, self.keep, self.since = 0, 0, [], [], at
+        if gap and self.part < len(self.plan):
+            self.stopping = True                         # a slice must be unbroken
+        if self.stopping and self.part < len(self.plan):
+            if self.part:
+                self.wait = self._hop(self.centre)
+            self.part, self.done = len(self.plan), []
+        n = len(b) // 2
+        if self.wait > 0:
+            self.wait -= n
+            return False
+        if self.part == len(self.plan):                  # back where the picture is
+            self.busy = False
+            self.slices = self.done or None
+            return True
+        if not self.keep:
+            self.since = at
+        self.keep.append(cu8_to_complex(b))
+        mine = self.part == 0
+        if sum(map(len, self.keep)) >= self.listen:
+            self.done.append(Slice(self.plan[self.part], np.concatenate(self.keep)[:self.listen],
+                                   self.since))
+            self.keep, self.part = [], self.part + 1
+            self.wait = self._hop(self.plan[self.part] if self.part < len(self.plan) else self.centre)
+        return mine
+
+    def _hop(self, freq_hz: float) -> int:
+        """Samples to leave out after the hop: those still from before, and the tuner settling."""
+        return int(self.radio.hop(freq_hz) * self.rate) + self.settle
+
+    def finish(self) -> None:
+        """At the end of the live view: the radio must be where it was tuned."""
+        if self.busy and self.radio.freq_hz != self.centre:
+            self.radio.hop(self.centre)
+        self.busy = False
+
+
+def fit_to(frame: np.ndarray, raster: np.ndarray) -> tuple[np.ndarray, float] | None:
+    """The joined frame moved to where the live raster has its picture: the rows and columns that
+    make their strengths most alike, and how alike (0..1). None if they don't match at all."""
+    rows, cols = raster.shape
+    a = np.abs(raster)
+    k = frame.shape[1] / cols
+    mag = np.abs(frame)
+    if k > 1:                                # as coarse as the raster: a box as wide as one bin
+        wide = int(round(k))
+        mag = np.cumsum(np.concatenate([mag[:, -wide:], mag], 1), 1)
+        mag = (mag[:, wide:] - mag[:, :-wide]) / wide
+    b = mag[:, np.minimum((np.arange(cols) * k).astype(np.int64), frame.shape[1] - 1)]
+    a, b = a - a.mean(), b - b.mean()
+    c = np.real(np.fft.ifft2(np.fft.fft2(a) * np.conj(np.fft.fft2(b))))
+    dy, dx = np.unravel_index(int(np.argmax(c)), c.shape)
+    alike = float(c[dy, dx] / np.sqrt((a * a).sum() * (b * b).sum() + 1e-30))
+    if alike < 0.3:
+        return None
+    return np.roll(frame, (int(dy), int(round(dx * k))), (0, 1)), alike

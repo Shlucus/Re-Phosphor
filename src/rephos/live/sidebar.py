@@ -7,8 +7,10 @@ signal is strong: a strong signal can carry no picture at all. A radio hears one
 the others are as they were when last measured, and dark once the signal has changed since. Click one
 to go there.
 
-The controls are on three tabs: Live for the radio, Picture for how the picture is shown, Manual for
-values typed in by hand. What is still to come on the last two is there, dark, and says so.
+The controls are on four tabs: Live for the radio, Picture for how the picture is shown, Manual for
+values typed in by hand, Post for processing that costs time or computer power (rephos.live.options):
+each has a switch, asks before it is turned on, and tells its pros and cons when its underlined name
+is clicked. What is still to come is there, dark, and says so.
 
 The strip only shows what it is told and collects what the user asks for: take() hands that over, and
 whoever runs the radio acts on it. Everything is drawn once and then moved, a few times a second, so
@@ -24,6 +26,7 @@ import numpy as np
 
 from rephos.live.look import Look
 from rephos.live.mode import CLEAR as CLEAR_AT
+from rephos.live.options import OPTIONS, Option, Options, foldnet_missing
 
 BINS = 1024                     # of the live graph
 PIECES = 16                     # averaged for one look
@@ -32,6 +35,8 @@ GAIN_STEP_DB = 4.0
 LONGEST = "1920x1080@59.94 #2"     # name of a screen: there has to be room for it
 HOLD_S = 3.0                    # an answer to the user stays that long
 LEAST, MOST = 0.005, 10.0       # detail of the shortest and the longest bar
+
+BY_NAME = {o.key: o.name for o in OPTIONS}
 
 BACK, FIELD, LINE, OVER = "#101214", "#1a1d20", "#33383d", "#454b51"
 TEXT, FAINT, OFF = "#e6e8ea", "#8f979e", "#50565c"
@@ -147,7 +152,8 @@ class Sidebar:
     to tell the user, `paint` when the picture is to look different."""
 
     def __init__(self, tk, root, save: Callable[[], str],
-                 paint: Callable[[Look], None] = lambda look: None) -> None:
+                 paint: Callable[[Look], None] = lambda look: None,
+                 options: Options | None = None) -> None:
         from tkinter import font
 
         self.tk, self.root, self.paint = tk, root, paint
@@ -169,6 +175,9 @@ class Sidebar:
         self.visible = True
         self.look = Look()
         self.held = 0.0                         # until when the line at the bottom is taken
+        self.options = options or Options()
+        self.switches: dict[str, object] = {}
+        self.popup = None                       # the one window open over the picture, if any
 
         self.frame = tk.Frame(root, background=BACK, padx=self.unit)
         self.head = tk.Label(self.frame, font=big, fg=TEXT, bg=BACK, anchor="w", text="Radio")
@@ -186,7 +195,7 @@ class Sidebar:
         self.tabs = tk.Frame(self.frame, bg=BACK)
         self.pages, self.heads, self.rows, self.fields = {}, {}, {}, {}
         for name, build in (("Live", self._live_page), ("Picture", self._picture_page),
-                            ("Manual", self._manual_page)):
+                            ("Manual", self._manual_page), ("Post", self._post_page)):
             self.pages[name] = page = tk.Frame(self.holder, bg=BACK)
             self.heads[name] = self._button(self.tabs, name, lambda name=name: self.open(name))
             build(page, save)
@@ -323,6 +332,96 @@ class Sidebar:
         row = self._row(page)
         self._button(row, "Use current", self.fill)
         self._paint(self._button(row, "Apply", self.apply), on=False)
+
+    def _post_page(self, page, _save) -> None:
+        self.tk.Label(page, text="Post-processing", font=self.fonts[0], fg=FAINT, bg=BACK,
+                      anchor="w").pack(fill="x")
+        named = self.fonts[0].copy()
+        named.configure(underline=True)          # click it to read what it does
+        self.fonts += (named,)
+        for o in OPTIONS:
+            row = self._row(page)
+            name = self.tk.Label(row, text=o.name, font=self.fonts[-1], fg=TEXT, bg=BACK, anchor="w",
+                                 cursor="hand2", width=16)
+            name.pack(side="left")
+            name.bind("<Button-1>", lambda _e, o=o: self.explain(o))
+            b = self._button(row, "", lambda o=o: self.switch(o))
+            self.switches[o.key] = b
+            self._show_switch(o.key)
+
+    def _show_switch(self, key: str) -> None:
+        on = getattr(self.options, key)
+        self._paint(self.switches[key], chosen=on)
+        self.switches[key].configure(text="On" if on else "Off")
+
+    def switch(self, o: Option) -> None:
+        """Off at once; on only once the user has read what it costs."""
+        if getattr(self.options, o.key):
+            self._set(o.key, False)
+            return
+        missing = foldnet_missing() if o.key == "foldnet" else ""
+        if missing:
+            self.show_popup(o.name, [("", [missing])], [("OK", None)])
+        elif o.warn:
+            self.show_popup(o.name, [("", [o.warn])],
+                            [("Turn on", lambda: self._set(o.key, True)), ("Cancel", None)])
+        else:
+            self._set(o.key, True)
+
+    def _set(self, key: str, on: bool) -> None:
+        self.options.set(key, on)
+        self._show_switch(key)
+        self.answer(f"{BY_NAME[key]}: {'on' if on else 'off'}")
+
+    def explain(self, o: Option) -> None:
+        self.show_popup(o.name, [("1. Pros", list(o.pros)), ("2. Cons", list(o.cons))],
+                        [("OK", None)])
+
+    def show_popup(self, title: str, parts: list[tuple[str, list[str]]],
+                   buttons: list[tuple[str, Callable[[], None] | None]]) -> None:
+        """A small window over the picture. parts: (heading, lines); buttons: (text, what it
+        does), the first one green. Any button, Escape or closing it ends it."""
+        self.close_popup()
+        top = self.popup = self.tk.Toplevel(self.root, bg=BACK, padx=2 * self.unit, pady=self.unit)
+        top.title(title)
+        top.transient(self.root)
+        top.resizable(False, False)
+        wide = 44 * self.unit
+        self.tk.Label(top, text=title, font=self.fonts[1], fg=TEXT, bg=BACK, anchor="w"
+                      ).pack(fill="x")
+        for head, lines in parts:
+            if head:
+                self.tk.Label(top, text=head, font=self.fonts[0], fg=LOCKED, bg=BACK, anchor="w"
+                              ).pack(fill="x", pady=(self.unit // 2, 0))
+            for line in lines:
+                self.tk.Label(top, text=("\u2022 " if head else "") + line, font=self.fonts[0],
+                              fg=TEXT, bg=BACK, anchor="w", justify="left", wraplength=wide
+                              ).pack(fill="x")
+        row = self.tk.Frame(top, bg=BACK)
+        row.pack(fill="x", pady=(self.unit, 0))
+        self.popup_buttons = []
+        for i, (text, do) in enumerate(buttons):
+            b = self._button(row, text, lambda do=do: self._answered(do))
+            self._paint(b, chosen=i == 0)
+            self.popup_buttons.append(b)
+        top.bind("<Escape>", lambda _e: self.close_popup())
+        top.protocol("WM_DELETE_WINDOW", self.close_popup)
+        top.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - top.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - top.winfo_reqheight()) // 3
+        top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        top.focus_set()
+
+    def _answered(self, do: Callable[[], None] | None) -> None:
+        self.close_popup()
+        if do is not None:
+            do()
+
+    def close_popup(self) -> None:
+        if self.popup is not None:
+            self.popup.destroy()
+            self.popup = None
+            self.root.focus_set()
 
     def _later(self, b, name: str) -> None:
         self._paint(b, on=False)

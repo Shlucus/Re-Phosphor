@@ -11,6 +11,12 @@ REPO = Path(__file__).resolve().parents[1]
 FILE_REPLAY = REPO / "configs" / "file_replay.yaml"
 
 
+@pytest.fixture(autouse=True)
+def own_settings(tmp_path, monkeypatch):
+    """No test reads or changes the settings of whoever runs them."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+
 @pytest.fixture(scope="session")
 def tiny_sample(tmp_path_factory) -> Path:
     p = tmp_path_factory.mktemp("samples") / "tiny.cf32"

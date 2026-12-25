@@ -60,6 +60,7 @@ class ClearFolder:
         self.wrong = WRONG[0]          # of the changes that are found, how many may be noise
         self.detail = self.looked_s = 0.0       # what look() found, and in how much signal
         self.looks = 0
+        self.follow = True             # follow what moves and changes; off: one long average
 
     @property
     def seconds(self) -> float:
@@ -217,9 +218,13 @@ class ClearFolder:
                     return
                 self._slide(b)
                 # while nothing moves, every second look is soon enough to see it start
-                if self.layer is not None or self.beats % 2:
+                if self.follow and (self.layer is not None or self.beats % 2):
                     b = self._carry(b, w)
-            self._change(b, w)
+            if self.follow:
+                self._change(b, w)
+            elif not self.all_calm:            # just turned off: all of it counts as still again
+                self.calm[:] = 1
+                self.all_calm, self.layer = True, None
         self.sum += w * b
         self.known += w
         most = self.max_n / self.usual
