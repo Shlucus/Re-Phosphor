@@ -77,9 +77,11 @@ The choice is remembered for the next start.
 
 | Switch | Starts | |
 |---|---|---|
-| Slice joining | on | while the page stands still, the radio listens 1 MHz below and above the band for 3 s each, up to 4 times 15 s apart, and adds what only those slices heard to the live picture: finer detail across each line, while the live picture's long average keeps the rest clean. The picture stops for about 8 s each time. Needs a radio that can change frequency without stopping its stream: RTL-SDR (rtl_tcp) or SoapySDR. Measured at 1.5 ft on an 800x600 page: the headline matched the page 0.78 instead of 0.64 |
+| Slice joining | on (by hand) | after **Join now**, while the page stands still, the radio listens 1 MHz below and above the band for 3 s each, up to 4 times 15 s apart, and adds what only those slices heard to the live picture: finer detail across each line, while the live picture's long average keeps the rest clean. The picture stops for about 8 s each time. Needs a radio that can change frequency without stopping its stream: RTL-SDR (rtl_tcp) or SoapySDR. Measured at 1.5 ft on an 800x600 page: the headline matched the page 0.78 instead of 0.64 |
 | Motion following | on | scrolling and changed parts of the screen show up at once instead of smearing. Off: one long average everywhere, which costs less |
 | FoldNet | off | a trained network takes noise out of the averaged picture every few seconds, before it is drawn. Helps most on weak pictures; on very weak ones it can get letters wrong. Runs with NumPy alone (no PyTorch). Needs a model file at `~/.local/share/rephos/foldnet.npz` (or named in `REPHOS_FOLDNET`) |
+
+Slice joining starts by hand: press **Join now** on the Post tab, and it joins as soon as the page stands still. **Advanced settings** (next to it) holds the finer settings, changed as you click and remembered: Start (Manual, or Auto to join on its own whenever the page stands still), Listen per side, Rounds, Wait between rounds (Auto only), Still before joining, and Step to each side. Click a name there to see what it changes; **As it starts** puts them all back.
 
 Tab hides the strip, and `--no-sidebar` leaves it out.
 
