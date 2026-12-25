@@ -226,6 +226,21 @@ def test_joined_picture_has_finer_detail_than_the_live_one() -> None:
     assert fine_bars(wide[-1]) > fine_bars(plain.frames[-1]) + 0.1
 
 
+def test_joining_works_in_the_phase_view_too() -> None:
+    class Look:
+        phase = True
+
+    bar = Bar(join_rounds=1, join_listen_s=2.0)
+    bar.look = Look()
+    bar.options.ask("join")
+    radio = Wide()
+    radio.tune(CENTRE, 0.0)
+    w = framed(bar)
+    run_clear(CFG, radio, [w], CENTRE, max_seconds=30.0, log=lambda m: None)
+    assert not any("turn on" in t for t in bar.said)
+    assert radio.hops == [CENTRE - 0.4 * FS, CENTRE + 0.4 * FS, CENTRE]
+
+
 def test_manual_joining_waits_for_join_now_and_follows_the_settings() -> None:
     bar = Bar()                                       # Manual, as it starts
     radio = Wide()

@@ -138,7 +138,7 @@ class Post:
         changed = self.changed_at is not None and signal_t - self.changed_at >= CHANGED_S
         if self.hopper.busy:                    # nothing came from the band: no fade to act on
             folder.quiet_until = time.monotonic() + QUIET_S
-        wanted = self.on("join") and not phase
+        wanted = bool(self.on("join"))         # in the Strength view and the Phase view alike
         still = folder.locked and folder._settled() and folder.quality > SURE \
             and folder.seconds >= float(self.on("join_still_s"))
         rounds = int(self.on("join_rounds"))
