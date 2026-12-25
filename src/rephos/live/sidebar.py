@@ -26,7 +26,7 @@ import numpy as np
 
 from rephos.live.look import Look
 from rephos.live.mode import CLEAR as CLEAR_AT
-from rephos.live.options import OPTIONS, Option, Options, foldnet_missing
+from rephos.live.options import OPTIONS, SETTINGS, Option, Options, Setting, foldnet_missing
 
 BINS = 1024                     # of the live graph
 PIECES = 16                     # averaged for one look
@@ -348,6 +348,94 @@ class Sidebar:
             b = self._button(row, "", lambda o=o: self.switch(o))
             self.switches[o.key] = b
             self._show_switch(o.key)
+        row = self._row(page)
+        self.join_now = self._button(row, "Join now", self.ask_join)
+        self._button(row, "Advanced settings", self.show_advanced)
+
+    def ask_join(self) -> None:
+        """Join now: rounds of slice joining as soon as the page stands still."""
+        if not self.options.join:
+            self.answer("Slice joining is off: turn it on first")
+            return
+        self.options.ask("join")
+        self.answer("Join now: joining once the page stands still")
+
+    def show_advanced(self) -> None:
+        """The finer settings of each option, changed as they are clicked and remembered."""
+        self.close_popup()
+        top = self.popup = self.tk.Toplevel(self.root, bg=BACK, padx=2 * self.unit, pady=self.unit)
+        top.title("Advanced settings")
+        top.transient(self.root)
+        top.resizable(False, False)
+        wide = 44 * self.unit
+        self.tk.Label(top, text="Advanced settings", font=self.fonts[1], fg=TEXT, bg=BACK,
+                      anchor="w").pack(fill="x")
+        self.setting_shown: dict[str, object] = {}
+        for o in OPTIONS:
+            mine = [st for st in SETTINGS if st.of == o.key]
+            if not mine:
+                continue
+            self.tk.Label(top, text=o.name, font=self.fonts[0], fg=LOCKED, bg=BACK, anchor="w"
+                          ).pack(fill="x", pady=(self.unit // 2, 0))
+            for st in mine:
+                row = self.tk.Frame(top, bg=BACK)
+                row.pack(fill="x")
+                name = self.tk.Label(row, text=st.name, font=self.fonts[-1], fg=TEXT, bg=BACK,
+                                     anchor="w", width=20, cursor="hand2")
+                name.pack(side="left")
+                name.bind("<Button-1>", lambda _e, st=st: self.answer(st.tell))
+                if st.choices:
+                    self.setting_shown[st.key] = [
+                        self._button(row, c, lambda st=st, c=c: self.set_setting(st, c))
+                        for c in st.choices]
+                else:
+                    self._button(row, "\u2212", lambda st=st: self.nudge(st, -1), wide=False)
+                    shown = self.tk.Label(row, font=self.fonts[0], fg=TEXT, bg=FIELD, width=7)
+                    shown.pack(side="left", padx=1)
+                    self.setting_shown[st.key] = shown
+                    self._button(row, "+", lambda st=st: self.nudge(st, 1), wide=False)
+                self._show_setting(st)
+        self.tk.Label(top, text="Click a name to see what it changes.", font=self.fonts[0],
+                      fg=FAINT, bg=BACK, anchor="w", wraplength=wide).pack(fill="x",
+                                                                          pady=(self.unit, 0))
+        row = self.tk.Frame(top, bg=BACK)
+        row.pack(fill="x", pady=(self.unit, 0))
+        self.popup_buttons = [self._button(row, "Done", self.close_popup),
+                              self._button(row, "As it starts", self.settings_as_they_start)]
+        self._paint(self.popup_buttons[0], chosen=True)
+        top.bind("<Escape>", lambda _e: self.close_popup())
+        top.protocol("WM_DELETE_WINDOW", self.close_popup)
+        top.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - top.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - top.winfo_reqheight()) // 3
+        top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        top.focus_set()
+
+    def _show_setting(self, st: Setting) -> None:
+        v, shown = getattr(self.options, st.key), self.setting_shown.get(st.key)
+        if shown is None:
+            return
+        if st.choices:
+            for c, b in zip(st.choices, shown, strict=True):
+                self._paint(b, chosen=c == v)
+        else:
+            text = f"{v:g}" if isinstance(v, float) else str(v)
+            shown.configure(text=f"{text} {st.unit}".strip())
+
+    def set_setting(self, st: Setting, v) -> None:
+        self.options.set(st.key, v)
+        self._show_setting(st)
+        v = getattr(self.options, st.key)
+        self.answer(f"{st.name}: {v:g}{st.unit}" if isinstance(v, float) else f"{st.name}: {v}")
+
+    def nudge(self, st: Setting, by: int) -> None:
+        self.set_setting(st, getattr(self.options, st.key) + by * st.step)
+
+    def settings_as_they_start(self) -> None:
+        for st in SETTINGS:
+            self.options.set(st.key, st.start)
+            self._show_setting(st)
+        self.answer("Advanced settings: as they start")
 
     def _show_switch(self, key: str) -> None:
         on = getattr(self.options, key)

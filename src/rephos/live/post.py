@@ -14,11 +14,8 @@ import numpy as np
 from rephos.live.folder import active_view
 from rephos.live.join import Blend, Hopper, frame_rate, join, spectrum
 
-ROUNDS = 4                  # of slice joining on one still page: each makes the outer detail clearer
-BETWEEN_S = 15.0            # of still page between two rounds
 AGAIN_S = 10.0              # after the page changed, before the next round
 QUIET_S = 6.0               # after the radio came back: the tuner settles, its tone looks weaker
-STILL_S = 8.0               # averaged this long, and nothing moved: worth a round
 SURE = 0.5                  # folder quality worth a round
 CLEAN_EVERY_S = 3.0         # FoldNet cleans the average this often (it changes slowly)
 STALE = 0.15                # the average changed this much since: FoldNet's last noise is not for it
@@ -76,8 +73,9 @@ class Post:
                  ) -> None:
         self.cfg, self.options, self.say = cfg, options, say
         self.harmonic, self.freq = harmonic, freq_hz
-        self.hopper = Hopper(source, freq_hz, cfg.rate_sps) if getattr(source, "can_hop", False) \
-            else None
+        self.source = source
+        self.hopper = self._hopper() if getattr(source, "can_hop", False) else None
+        self.rounds = 0                             # asked for on this page: by Join now, or auto
         self.joiner, self.aligner, self.cleaner = Worker(), Worker(), Worker()
         self.aligning = False
         self.blend = Blend()
@@ -95,11 +93,17 @@ class Post:
         self.clean_every = CLEAN_EVERY_S
         self.cleaned_at = -1e9
 
-    def on(self, key: str) -> bool:
+    def on(self, key: str):
+        """An option's switch, or a finer setting's value (rephos.live.options)."""
         if self.options is None:
-            from rephos.live.options import BY_KEY
-            return BY_KEY[key].on
+            from rephos.live.options import BY_KEY, SETTING
+            return SETTING[key].start if key in SETTING else BY_KEY[key].on
         return getattr(self.options, key)
+
+    def _hopper(self) -> Hopper:
+        self.plan_of = (float(self.on("join_listen_s")), float(self.on("join_step")))
+        return Hopper(self.source, self.freq, self.cfg.rate_sps, listen_s=self.plan_of[0],
+                      step=self.plan_of[1])
 
     # -- the radio's thread -----------------------------------------------------------------------
 
@@ -123,7 +127,22 @@ class Post:
             folder.quiet_until = time.monotonic() + QUIET_S
         wanted = self.on("join") and not phase
         still = folder.locked and folder._settled() and folder.quality > SURE \
-            and folder.seconds >= STILL_S
+            and folder.seconds >= float(self.on("join_still_s"))
+        rounds = int(self.on("join_rounds"))
+        manual = self.on("join_mode") == "Manual"
+        if self.options is not None and self.options.take("join"):          # Join now
+            if not wanted:
+                self.say("slice joining is off: turn it on first")
+            else:
+                self.rounds = self.started + rounds
+                self.next_round = 0.0
+                self.say("slice joining: waiting for the page to stand still..." if not still
+                         else "")
+        if not manual:
+            self.rounds = max(self.rounds, rounds)
+        if not self.hopper.busy and (float(self.on("join_listen_s")),
+                                     float(self.on("join_step"))) != self.plan_of:
+            self.hopper = self._hopper()                # times changed in Advanced settings
         if self.blend.rounds and (not wanted or folder.resets > CHANGED):
             self._forget()
             self.next_round = signal_t + AGAIN_S
@@ -132,14 +151,15 @@ class Post:
             self.hopper.stop()
             self.pending = None
             return
-        if still and self.started < ROUNDS and not self.hopper.busy and self.joiner.idle \
+        if still and self.started < self.rounds and not self.hopper.busy and self.joiner.idle \
                 and not self.aligning \
                 and self.pending is None and self.hopper.slices is None \
                 and signal_t >= self.next_round:
             self.started += 1
             self.hopper.begin()
-            self.next_round = signal_t + BETWEEN_S
-            self.say(f"slice joining {self.started}/{ROUNDS}: listening beside the band...")
+            # by hand: one round after the other; on its own: the wait set for it
+            self.next_round = signal_t + (0.0 if manual else float(self.on("join_between_s")))
+            self.say(f"slice joining {self.started}/{self.rounds}: listening beside the band...")
         slices = self.hopper.slices
         if slices is not None:
             self.hopper.slices = None
@@ -175,6 +195,7 @@ class Post:
 
     def _forget(self) -> None:
         self.blend, self.joined, self.pending, self.started = Blend(), None, None, 0
+        self.rounds = 0                         # a new page: Join now is asked for again
         self.drawn_at = -1e9
 
     def _join(self, slices, frame_hz: float) -> np.ndarray:

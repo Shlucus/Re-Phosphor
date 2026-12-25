@@ -178,6 +178,29 @@ def test_blend_puts_the_joined_frame_onto_the_live_one() -> None:
     assert join.Blend().add(rng.standard_normal((rows, cj)) + 0j, live) is None
 
 
+class Bar:
+    """What run_clear reads of the sidebar."""
+    look = None
+
+    def __init__(self, **settings) -> None:
+        self.options = options.Options(remember=False)
+        for k, v in settings.items():
+            self.options.set(k, v)
+        self.said: list[str] = []
+
+    def say(self, text):
+        self.said.append(text)
+
+    def status(self, s):
+        pass
+
+
+def framed(bar: Bar):
+    w = Keep()
+    w.sidebar = bar
+    return w
+
+
 def test_joined_picture_has_finer_detail_than_the_live_one() -> None:
     radio = Wide(can_hop=False)
     radio.tune(CENTRE, 0.0)
@@ -185,7 +208,7 @@ def test_joined_picture_has_finer_detail_than_the_live_one() -> None:
     run_clear(CFG, radio, [plain], CENTRE, max_seconds=40.0, log=lambda m: None)
     radio = Wide()
     radio.tune(CENTRE, 0.0)
-    joined = Keep()
+    joined = framed(Bar(join_mode="Auto"))
     run_clear(CFG, radio, [joined], CENTRE, max_seconds=40.0, log=lambda m: None)
     assert radio.hops[:3] == [CENTRE - 0.4 * FS, CENTRE + 0.4 * FS, CENTRE]
     assert radio.freq_hz == CENTRE
@@ -194,26 +217,43 @@ def test_joined_picture_has_finer_detail_than_the_live_one() -> None:
     assert fine_bars(wide[-1]) > fine_bars(plain.frames[-1]) + 0.1
 
 
-def test_no_joining_when_it_is_off_or_the_radio_cannot_hop(monkeypatch) -> None:
-    class Off:
-        options = options.Options(remember=False)
-        look = None
-
-        def say(self, text):
-            pass
-
-        def status(self, s):
-            pass
-
-    Off.options.set("join", False)
-
-    class Window(Keep):
-        sidebar = Off()
-
+def test_manual_joining_waits_for_join_now_and_follows_the_settings() -> None:
+    bar = Bar()                                       # Manual, as it starts
     radio = Wide()
     radio.tune(CENTRE, 0.0)
-    run_clear(CFG, radio, [Window()], CENTRE, max_seconds=25.0, log=lambda m: None)
+    run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=20.0, log=lambda m: None)
+    assert radio.hops == []                           # nobody pressed Join now
+    bar = Bar(join_rounds=2, join_step=0.3, join_listen_s=2.0)
+    bar.options.ask("join")                           # pressed before the page stood still
+    radio = Wide()
+    radio.tune(CENTRE, 0.0)
+    run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=40.0, log=lambda m: None)
+    assert radio.hops == [CENTRE - 0.3 * FS, CENTRE + 0.3 * FS, CENTRE] * 2   # 2 rounds, no more
+    assert any("2/2" in t for t in bar.said)
+
+
+def test_settings_are_kept_in_their_range_and_remembered(tmp_path) -> None:
+    o = options.Options(tmp_path / "o")
+    assert o.join_mode == "Manual" and o.join_rounds == 4
+    o.set("join_listen_s", 99)
+    o.set("join_mode", "Sometimes")
+    o.set("join_step", 0.33)
+    again = options.Options(tmp_path / "o")
+    assert again.join_listen_s == 10.0 and again.join_mode == "Manual"
+    assert abs(again.join_step - 0.35) < 1e-9
+    assert not again.take("join")
+    again.ask("join")
+    assert again.take("join") and not again.take("join")
+
+
+def test_no_joining_when_it_is_off_or_the_radio_cannot_hop() -> None:
+    bar = Bar(join=False, join_mode="Auto")
+    bar.options.ask("join")
+    radio = Wide()
+    radio.tune(CENTRE, 0.0)
+    run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=25.0, log=lambda m: None)
     assert radio.hops == []
+    assert any("turn it on first" in t for t in bar.said)
 
 
 def test_motion_following_off_skips_the_search_for_changes(monkeypatch) -> None:
@@ -350,3 +390,28 @@ def test_switches_ask_before_turning_on_and_names_tell_pros_and_cons(window, mon
     bar.switch(options.BY_KEY["foldnet"])
     assert len(bar.popup_buttons) == 1 and not bar.options.foldnet
     bar.close_popup()
+
+
+def test_advanced_settings_change_and_remember(window) -> None:
+    bar = window.sidebar
+    bar.open("Post")
+    bar.show_advanced()
+    assert bar.popup is not None
+    rounds = options.SETTING["join_rounds"]
+    bar.nudge(rounds, 1)
+    assert bar.options.join_rounds == 5
+    assert bar.setting_shown["join_rounds"].cget("text") == "5"
+    bar.set_setting(options.SETTING["join_mode"], "Auto")
+    assert bar.options.join_mode == "Auto"
+    for _ in range(30):
+        bar.nudge(options.SETTING["join_listen_s"], 1)
+    assert bar.options.join_listen_s == 10.0
+    assert bar.setting_shown["join_listen_s"].cget("text") == "10 s"
+    bar.settings_as_they_start()
+    assert bar.options.join_mode == "Manual" and bar.options.join_rounds == 4
+    bar.close_popup()
+    bar.ask_join()
+    assert bar.options.take("join")
+    bar._set("join", False)
+    bar.ask_join()
+    assert not bar.options.take("join")
