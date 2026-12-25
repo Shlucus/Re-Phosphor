@@ -463,3 +463,18 @@ def test_a_new_page_or_a_scrolled_one_is_not_a_slip() -> None:
 
     folder, _ = run(leak(6, 0, shows=shows))
     assert folder.slips == 0
+
+
+def test_a_new_page_after_a_retune_is_taken_after_a_few_beats():
+    """Live: a page put up while the radio listened beside the band was dropped beat after beat for
+    50 s, as if cut by the retune, and the old page stood still."""
+    folder, _ = run(leak(3, 0))
+    rng = np.random.default_rng(5)
+    other = (rng.standard_normal(folder.shown.shape)
+             + 1j * rng.standard_normal(folder.shown.shape)).astype(folder.shown.dtype)
+    folder.expect_slip()
+    before = folder.beats
+    for lock in [True, False] * 15:
+        folder.bursts.append(folder.bursts[-1])
+        folder._beat(other * float(np.abs(folder.shown).mean()), folder.usual, lock)
+    assert folder.beats - before >= 15

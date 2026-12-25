@@ -145,7 +145,9 @@ class Post:
             self.noise_share = n2 / (n2 + folder.contrast + 1e-30)
         if self.hopper is None:
             return
-        if folder.resets <= CHANGED:
+        # while the radio is away nothing is folded: resets keeps its last value, which is no news
+        resets = 0.0 if self.hopper.busy else folder.resets
+        if resets <= CHANGED:
             self.changed_at = None
         elif self.changed_at is None:
             self.changed_at = signal_t
@@ -162,7 +164,7 @@ class Post:
             self.changed_at = None
         else:
             changed = restarted or (self.changed_at is not None and (
-                signal_t - self.changed_at >= CHANGED_S or folder.resets > MOSTLY))
+                signal_t - self.changed_at >= CHANGED_S or resets > MOSTLY))
         if self.page is not None and folder.locked and (changed or self.doubt_at is not None):
             # only a page that looks different ends joining: lost samples, a blink or a small
             # update can restart much of the average and still leave the same page. The average

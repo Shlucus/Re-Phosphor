@@ -241,6 +241,7 @@ class ClearFolder:
                     b = self._carry(b, w)
             elif self.beats <= self.expect - 20:    # just back from a retune, the tone not yet held
                 self.bursts.pop()
+                self.expect -= 1               # a few at most: then it is the picture as it is now
                 return
             if self.follow:
                 self._change(b, w)
@@ -307,6 +308,8 @@ class ClearFolder:
             self.slips += 1
             return True
         if self.beats <= self.expect - 20:  # just back: a beat that fits nowhere was cut by the hop
+            # a few at most: live, a page changed while the radio was away was dropped for 50 s
+            self.expect -= 1
             return True
         if (self.beats < self.doubt + 10 or alike < 0.4 or self.layer is not None
                 or (not side and 2 * self.nc < by < self.n - 2 * self.nc)):
