@@ -26,16 +26,18 @@ class Option:
 OPTIONS = (
     Option(
         "join", "Slice joining", True,
-        pros=("Finer detail across each line: small text and thin lines get sharper.",
+        pros=("Finer detail across each line: letters and thin lines get narrower and sharper.",
               "Measured at 1.5 ft: headline match 0.64 -> 0.78, bars 16 px -> 6 px.",
-              "Works on its own, nothing to set: only while the page stands still."),
-        cons=("The picture stops for about 7 s each minute while the radio listens 1 MHz to "
-              "each side.",
-              "About 1 s of computer time per side on a PC, several seconds on a small one.",
+              "Keeps the live picture's long average and adds only the extra detail, so it gets "
+              "no noisier; each round makes that detail clearer."),
+        cons=("The picture stops for about 8 s per round while the radio listens 1 MHz to each "
+              "side: up to 4 rounds, 15 s apart, on each still page.",
+              "Several seconds of computer time per round on a small computer (uConsole: about "
+              "10 s of one core).",
               "Only for still pages, and only with radios that can change frequency without "
-              "stopping (RTL-SDR, SoapySDR)."),
-        warn="Slice joining listens beside the band for about 7 s each minute while the page "
-             "stands still; the picture stops meanwhile. It then shows a sharper picture."),
+              "stopping (RTL-SDR through rtl_tcp, SoapySDR)."),
+        warn="Slice joining listens beside the band for about 8 s at a time, up to 4 times while "
+             "the page stands still; the picture stops meanwhile. It then shows finer detail."),
     Option(
         "follow", "Motion following", True,
         pros=("Scrolling text and moved windows show up at once instead of smearing.",

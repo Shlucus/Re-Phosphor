@@ -12,14 +12,18 @@ from collections.abc import Callable
 import numpy as np
 
 from rephos.live.folder import active_view
-from rephos.live.join import Hopper, fit_to, frame_rate, join, spectrum
+from rephos.live.join import Blend, Hopper, frame_rate, join, spectrum
 
-JOIN_EVERY_S = 60.0         # of still page between two rounds of slice joining
+ROUNDS = 4                  # of slice joining on one still page: each makes the outer detail clearer
+BETWEEN_S = 15.0            # of still page between two rounds
 AGAIN_S = 10.0              # after the page changed, before the next round
+QUIET_S = 6.0               # after the radio came back: the tuner settles, its tone looks weaker
 STILL_S = 8.0               # averaged this long, and nothing moved: worth a round
 SURE = 0.5                  # folder quality worth a round
 RESTORE_EVERY_S = 1.0       # FoldNet at most this often
-CHANGED = 0.01              # share of the page that started again: it is not the same page
+CHANGED = 0.03              # share of the page that started again: it is not the same page (noise
+                            # alone restarts about 1 %)
+REDRAW_S = 1.0              # the joined picture follows the live one this often
 
 
 def _low_priority() -> None:
@@ -68,7 +72,9 @@ class Post:
         self.hopper = Hopper(source, freq_hz, cfg.rate_sps) if getattr(source, "can_hop", False) \
             else None
         self.joiner, self.restorer = Worker(), Worker()
-        self.joined: np.ndarray | None = None       # the joined raster, fitted to the live one
+        self.blend = Blend()
+        self.joined: np.ndarray | None = None       # the joined raster, on top of the live one
+        self.drawn_at = -1e9
         self.pending: np.ndarray | None = None      # joined, waiting for the page to settle again
         self.next_round = 0.0
         self.model = None
@@ -94,21 +100,24 @@ class Post:
         folder.follow = self.on("follow")
         if self.hopper is None:
             return
+        if self.hopper.busy:                    # nothing came from the band: no fade to act on
+            folder.quiet_until = time.monotonic() + QUIET_S
         wanted = self.on("join") and not phase
         still = folder.locked and folder._settled() and folder.quality > SURE \
             and folder.seconds >= STILL_S
-        if self.joined is not None and (not wanted or folder.resets > CHANGED):
-            self.joined = None
+        if self.blend.rounds and (not wanted or folder.resets > CHANGED):
+            self._forget()
             self.next_round = signal_t + AGAIN_S
             self.say("page changed: back to the live picture" if wanted else "")
         if not wanted:
             self.hopper.stop()
             self.pending = None
             return
-        if still and not self.hopper.busy and self.joiner.idle and signal_t >= self.next_round:
+        if still and self.blend.rounds < ROUNDS and not self.hopper.busy and self.joiner.idle \
+                and self.pending is None and signal_t >= self.next_round:
             self.hopper.begin()
-            self.next_round = signal_t + JOIN_EVERY_S
-            self.say("slice joining: listening beside the band...")
+            self.next_round = signal_t + BETWEEN_S
+            self.say(f"slice joining {self.blend.rounds + 1}/{ROUNDS}: listening beside the band...")
         slices = self.hopper.slices
         if slices is not None:
             self.hopper.slices = None
@@ -116,7 +125,6 @@ class Post:
                 frame_hz = frame_rate(self.freq, tone_hz, self.harmonic, self.cfg.h_total,
                                       self.cfg.v_total)
                 self.joiner.run(lambda: self._join(slices, frame_hz))
-                self.say("slice joining: putting the slices together...")
         if self.joiner.error is not None:
             self.say(f"slice joining failed: {self.joiner.error}")
             self.joiner.error = None
@@ -128,12 +136,17 @@ class Post:
             self.say("page changed: back to the live picture")
         if self.pending is not None and still:
             frame, self.pending = self.pending, None
-            fitted = fit_to(frame, folder.picture())
-            if fitted is None:
+            if self.blend.add(frame, folder.picture()) is None:
                 self.say("slice joining: the slices did not fit, live picture kept")
             else:
-                self.joined = fitted[0]
-                self.say("sharper picture: 3 slices joined")
+                self.drawn_at = -1e9
+                self.say(f"sharper picture: {self.blend.rounds} round(s) of 3 slices joined")
+        if self.blend.rounds and signal_t - self.drawn_at >= REDRAW_S:
+            self.joined = self.blend.picture(folder.picture())
+            self.drawn_at = signal_t
+
+    def _forget(self) -> None:
+        self.blend, self.joined, self.pending = Blend(), None, None
 
     def _join(self, slices, frame_hz: float) -> np.ndarray:
         cfg = self.cfg
@@ -147,8 +160,9 @@ class Post:
         """The joined picture, cut out like the live one (origin: in bins of the live raster)."""
         cfg = self.cfg
         k = self.joined.shape[1] / raster_cols
+        # as the live view does it with finer(): bin x is at x * k, the cut starts half a bin early
         return active_view(self.joined, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                           origin=(origin[0], int(round(origin[1] * k))))
+                           origin=(origin[0], int(round(origin[1] * k)) - int(k) // 2))
 
     def restore(self, grey: np.ndarray, signal_t: float) -> np.ndarray:
         """FoldNet's picture of `grey`, once there is one (it comes a little later), else grey."""

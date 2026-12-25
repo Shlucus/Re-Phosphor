@@ -242,9 +242,11 @@ class Hopper:
     says whether it belongs to the picture. begin() and stop() may be called from any thread."""
 
     def __init__(self, radio, centre_hz: float, rate: float, listen_s: float = 3.0,
-                 settle_s: float = 0.3, step: float = 0.4) -> None:
+                 settle_s: float = 0.3, step: float = 0.4, back_s: float = 1.0) -> None:
         self.radio, self.centre, self.rate = radio, float(centre_hz), float(rate)
         self.listen, self.settle = int(listen_s * rate), int(settle_s * rate)
+        # back at the picture a little longer: a sample from beside the band in it tears it apart
+        self.back = int(max(back_s, settle_s) * rate)
         self.plan = [self.centre, self.centre - step * rate, self.centre + step * rate]
         self.wanted = self.stopping = False
         self.busy = False
@@ -294,7 +296,8 @@ class Hopper:
 
     def _hop(self, freq_hz: float) -> int:
         """Samples to leave out after the hop: those still from before, and the tuner settling."""
-        return int(self.radio.hop(freq_hz) * self.rate) + self.settle
+        return int(self.radio.hop(freq_hz) * self.rate) + \
+            (self.back if freq_hz == self.centre else self.settle)
 
     def finish(self) -> None:
         """At the end of the live view: the radio must be where it was tuned."""
@@ -303,22 +306,77 @@ class Hopper:
         self.busy = False
 
 
-def fit_to(frame: np.ndarray, raster: np.ndarray) -> tuple[np.ndarray, float] | None:
-    """The joined frame moved to where the live raster has its picture: the rows and columns that
-    make their strengths most alike, and how alike (0..1). None if they don't match at all."""
-    rows, cols = raster.shape
-    a = np.abs(raster)
-    k = frame.shape[1] / cols
-    mag = np.abs(frame)
-    if k > 1:                                # as coarse as the raster: a box as wide as one bin
-        wide = int(round(k))
-        mag = np.cumsum(np.concatenate([mag[:, -wide:], mag], 1), 1)
-        mag = (mag[:, wide:] - mag[:, :-wide]) / wide
-    b = mag[:, np.minimum((np.arange(cols) * k).astype(np.int64), frame.shape[1] - 1)]
-    a, b = a - a.mean(), b - b.mean()
-    c = np.real(np.fft.ifft2(np.fft.fft2(a) * np.conj(np.fft.fft2(b))))
-    dy, dx = np.unravel_index(int(np.argmax(c)), c.shape)
-    alike = float(c[dy, dx] / np.sqrt((a * a).sum() * (b * b).sum() + 1e-30))
-    if alike < 0.3:
-        return None
-    return np.roll(frame, (int(dy), int(round(dx * k))), (0, 1)), alike
+class Blend:
+    """Joined frames on top of the live raster. Both are one frame of the same screen, so in the
+    Fourier transform of the whole frame, read as one long signal, line k of one is line k of the
+    other. The live raster keeps the middle of the band, where it has been averaged far longer than
+    any round of slices; the joined frames add only what lies beyond it, and each round adds up with
+    those before, so the outer part grows clearer as the page stays."""
+
+    KEEP, EDGE = 0.7, 0.9           # of the live band's half: the live raster alone, then none of it
+
+    def __init__(self) -> None:
+        self.sum: np.ndarray | None = None      # the joined frames' transforms, moved onto the live
+        self.rounds = 0
+        self.shape: tuple[int, int] | None = None
+
+    def _lines(self, n: int) -> np.ndarray:
+        return np.fft.fftfreq(n, 1.0 / n)        # line of the comb at each place of a transform
+
+    def add(self, frame: np.ndarray, live: np.ndarray) -> float | None:
+        """Moves the joined frame onto the live raster (time and phase, found where both heard the
+        same lines), adds it to the rounds before, and says how alike the two were there (0..1);
+        None if they are not the same picture."""
+        nl, nj = live.size, frame.size
+        if nj <= nl or (self.shape is not None and frame.shape != self.shape):
+            return None
+        L = np.fft.fft(live.ravel())
+        J = np.fft.fft(frame.ravel()) * (nl / nj)
+        lines = self._lines(nj)
+        # the slices are mixed down from where the radio was tuned, the live raster from the tone:
+        # the same lines, a whole number of them apart. Found where their strengths match best
+        heard = lines[np.abs(lines) < nl / 2].astype(np.int64)
+        near = np.zeros(nj)
+        near[heard % nj] = np.abs(L[heard % nl]) ** 2
+        moved_by = int(np.argmax(np.real(np.fft.ifft(np.fft.fft(np.abs(J) ** 2)
+                                                     * np.conj(np.fft.fft(near))))))
+        J = np.roll(J, -moved_by)
+        both = np.abs(lines) < self.KEEP * nl / 2
+        k = lines[both]
+        at = k.astype(np.int64) % nl
+        c = L[at] * np.conj(J[both])
+        found = np.zeros(nl, complex)
+        found[at] = c
+        coarse = int(np.argmax(np.abs(np.fft.ifft(found))))
+        shifts = coarse + np.linspace(-0.5, 0.5, 21)
+        sums = np.exp(2j * np.pi * np.outer(shifts, k) / nl) @ c
+        best = int(np.argmax(np.abs(sums)))
+        jj = float(np.vdot(J[both], J[both]).real)
+        ll = float(np.vdot(L[at], L[at]).real)
+        alike = float(np.abs(sums[best]) / np.sqrt(jj * ll + 1e-30))
+        if alike < 0.3:
+            return None
+        gain = sums[best] / max(jj, 1e-30)
+        moved = J * gain * np.exp(-2j * np.pi * lines * shifts[best] / nl)
+        self.sum = moved if self.sum is None else self.sum + moved
+        self.rounds += 1
+        self.shape = frame.shape
+        return alike
+
+    def picture(self, live: np.ndarray) -> np.ndarray:
+        """The live raster as fine as the joined frames, with what only they heard added."""
+        nl = live.size
+        nj = self.sum.size
+        lines = self._lines(nj)
+        a = np.abs(lines) / (nl / 2)
+        w = np.clip((self.EDGE - a) / (self.EDGE - self.KEEP), 0.0, 1.0)
+        inside = a < self.EDGE
+        L = np.fft.fft(live.ravel())
+        at = lines[inside].astype(np.int64) % nl
+        joined = self.sum / self.rounds
+        # the live phase may have turned a little since: put the joined part back onto it
+        turn = np.vdot(joined[inside], L[at])
+        turn = turn / abs(turn) if abs(turn) > 0 else 1.0
+        out = joined * (1 - w) * turn
+        out[inside] += L[at] * w[inside]
+        return (np.fft.ifft(out) * (nj / nl)).astype(np.complex64).reshape(self.shape)

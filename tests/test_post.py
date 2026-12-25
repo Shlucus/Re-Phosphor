@@ -121,7 +121,7 @@ class Stub:
 
 def test_hopper_listens_below_and_above_then_comes_back() -> None:
     radio, piece = Stub(), bytes(2 * 1000)
-    h = join.Hopper(radio, 100e6, 10e3, listen_s=0.3, settle_s=0.1)
+    h = join.Hopper(radio, 100e6, 10e3, listen_s=0.3, settle_s=0.1, back_s=0.1)
     assert h.route(piece, 0)                    # nothing asked for: all of it is the picture's
     h.begin()
     mine = [h.route(piece, 1000 * (i + 1)) for i in range(20)]
@@ -152,6 +152,27 @@ def test_hopper_gives_up_a_round_with_lost_samples_and_on_stop() -> None:
         h.route(piece, 1000 * i)
     h.finish()                                  # the live view ends: back to where it was tuned
     assert radio.freq_hz == 100e6
+
+
+def test_blend_puts_the_joined_frame_onto_the_live_one() -> None:
+    rng = np.random.default_rng(3)
+    rows, cl, cj = 20, 16, 64
+    nl, nj = rows * cl, rows * cj
+    lines = np.fft.fftfreq(nj, 1 / nj)
+    T = np.fft.fft(rng.standard_normal(nj) + 1j * rng.standard_normal(nj))
+    T[np.abs(lines) > 0.9 * cj / cl * nl / 2] = 0          # what the slices can hear at most
+    truth = np.fft.ifft(T).reshape(rows, cj)
+    low = T[(lines >= -nl / 2) & (lines < nl / 2)]           # the same lines, fewer of them
+    live = (np.fft.ifft(low) * (nl / nj) * np.exp(0.4j)).reshape(rows, cl)
+    n = np.arange(nj)
+    joined = 2 * np.exp(1j) * np.roll(truth.ravel(), 37) * np.exp(2j * np.pi * 5 * n / nj)
+    b = join.Blend()
+    assert b.add(joined.reshape(rows, cj), live) > 0.99
+    out = b.picture(live)
+    assert out.shape == (rows, cj)
+    assert np.corrcoef(np.abs(out).ravel(), np.abs(truth).ravel())[0, 1] > 0.99
+    assert b.add(np.roll(joined, 3).reshape(rows, cj), live) > 0.99 and b.rounds == 2
+    assert join.Blend().add(rng.standard_normal((rows, cj)) + 0j, live) is None
 
 
 def test_joined_picture_has_finer_detail_than_the_live_one() -> None:
