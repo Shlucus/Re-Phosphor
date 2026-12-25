@@ -23,7 +23,10 @@ SURE = 0.5                  # folder quality worth a round
 CLEAN_EVERY_S = 3.0         # FoldNet cleans the average this often (it changes slowly)
 STALE = 0.15                # the average changed this much since: FoldNet's last noise is not for it
 SHARE = 4.0                 # FoldNet waits this many times as long as it took
-FULL = 0.5                  # share of noise in a bin from which FoldNet's cleaning counts in full
+# how much of FoldNet's cleaning to take, by the share of noise in the average: measured on 42 real
+# recordings at 7 distances and 4 screen modes, judged by a half of the signal it never saw
+SHARES = (0.005, 0.014, 0.025, 0.045, 0.07, 0.12)
+STRENGTH = (0.4, 0.75, 0.8, 0.85, 0.95, 1.0)
 LITTLE = 0.05               # share of noise below which FoldNet is not run at all
 CHANGED = 0.03              # share of the page that started again: it is not the same page (noise
                             # alone restarts about 1 %)
@@ -233,7 +236,7 @@ class Post:
             self.cleaned_at = -1e9               # find it again soon
             return img
         # all of it while the picture is young or weak, less and less as the average gets clean
-        return img - np.float32(min(1.0, self.noise_share / FULL)) * n
+        return img - np.float32(np.interp(self.noise_share, SHARES, STRENGTH)) * n
 
     def _noise(self, z: np.ndarray) -> np.ndarray:
         if self.model is None:
