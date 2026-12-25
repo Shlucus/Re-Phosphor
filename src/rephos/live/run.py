@@ -349,6 +349,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                       look is not None and look.phase)
             img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
             if img is not None:
+                shown = post.clean(img, signal_t)
                 if cfg.crop:
                     if crop is None or not folder.locked or not crop_locked or signal_t >= due_crop:
                         if not crop_locked:        # before the lock every raster may start elsewhere
@@ -357,15 +358,15 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                         crop.look(img)
                         due_crop = signal_t + cfg.crop_every_s
                     y, x = crop.origin
-                    last = post.view(img.shape[1], crop.origin) if post.joined is not None else \
-                        active_view(finer(img, more), cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                                    origin=(y, x * more - more // 2))
+                    last = post.view(shown, crop.origin, signal_t) if post.joining else \
+                        active_view(finer(shown, more), cfg.width, cfg.height, cfg.h_total,
+                                    cfg.v_total, origin=(y, x * more - more // 2))
                 else:
-                    last = finer(img, more)
+                    last = finer(shown, more)
                 for s in sinks:
                     if hasattr(s, "redraw"):
                         s.redraw = grey
-                g = post.restore(grey(look is not None and look.phase, new=True), signal_t)
+                g = grey(look is not None and look.phase, new=True)
                 if sidebar is not None:
                     sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost,
                                           cfg.rate_sps, tone, newest,
