@@ -32,6 +32,7 @@ GIVE_UP_S = 60.0            # Join now waits this long for a still, clear screen
 STILL = 0.01                # a page with less of it changing is still (live: a still page 0.13 %,
                             # scrolling 8 % or more; one noisy spot used to stop joining)
 CHANGED_S = 0.5             # ... for this long: a single beat may reach 5-15 % now and then
+SLIP_S = 3.0                # after lost samples were put right, only a lost average means a new page
 MOSTLY = 0.3                # ... or this much of it at once: a new page (the average starts over)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
 AGREE = 0.8                 # how alike the two halves of the high slice must be for a pass to count:
@@ -94,6 +95,7 @@ class Post:
         self.changed_at: float | None = None        # since when the page looks changed
         self.why = ""                               # what joining waits for, on the button
         self.seconds_before = 0.0                   # how long the average was at the last tick
+        self.slips, self.slip_t, self.slip_seconds = 0, -1e9, 0.0   # last lost samples, and then
         self.waiting_at: float | None = None        # since when Join now waits for it
         self.joined: np.ndarray | None = None       # the joined raster, on top of the live one
         self.cut: tuple | None = None               # where it was cut out, and that
@@ -145,9 +147,18 @@ class Post:
             self.changed_at = signal_t
         # a new page: much of it starts again at once, and the average starts over
         restarted = folder.seconds + 2.0 < self.seconds_before
+        slips = getattr(folder, "slips", 0)
+        if slips != self.slips:        # samples lost and put right: the picture jolts for a moment
+            self.slips, self.slip_t = slips, signal_t
+            self.slip_seconds = max(self.seconds_before, folder.seconds)
         self.seconds_before = folder.seconds
-        changed = restarted or (self.changed_at is not None and (
-            signal_t - self.changed_at >= CHANGED_S or folder.resets > MOSTLY))
+        if signal_t - self.slip_t < SLIP_S:
+            # live: a jolt reset 40 % at once and cut 30 s of average to 26 s on a still page
+            changed = folder.seconds + 2.0 < 0.5 * self.slip_seconds
+            self.changed_at = None
+        else:
+            changed = restarted or (self.changed_at is not None and (
+                signal_t - self.changed_at >= CHANGED_S or folder.resets > MOSTLY))
         if self.hopper.busy:                    # nothing came from the band: no fade to act on
             folder.quiet_until = time.monotonic() + QUIET_S
         wanted = bool(self.on("join"))         # in the Strength view and the Phase view alike
