@@ -133,7 +133,7 @@ class Post:
         joined picture once the page changed."""
         folder.follow = self.on("follow")
         # FoldNet's noise is only worth finding on a picture that stays as it is for a while
-        self.still = folder.locked and folder._settled() and folder.resets <= CHANGED
+        self.still = folder.locked and _calm(folder) and folder.resets <= CHANGED
         if folder.locked:              # how much of each bin of the average is still noise
             n2 = float(np.mean(1 / np.maximum(folder.known, 1e-30)))
             self.noise_share = n2 / (n2 + folder.contrast + 1e-30)
@@ -151,7 +151,7 @@ class Post:
         if self.hopper.busy:                    # nothing came from the band: no fade to act on
             folder.quiet_until = time.monotonic() + QUIET_S
         wanted = bool(self.on("join"))         # in the Strength view and the Phase view alike
-        still = folder.locked and folder._settled() and folder.quality > SURE \
+        still = folder.locked and _calm(folder) and folder.quality > SURE \
             and folder.seconds >= float(self.on("join_still_s"))
         rounds = int(self.on("join_rounds"))
         manual = self.on("join_mode") == "Manual"
@@ -162,7 +162,7 @@ class Post:
             self.why = "Too faint"
         elif folder.moving > STILL or folder.layer is not None:
             self.why = "Screen moving"
-        elif folder.seconds < need or not folder._settled():
+        elif folder.seconds < need or not _calm(folder):
             self.why = f"Starts in {max(1, math.ceil(need - folder.seconds))} s"
         elif signal_t < self.next_round:
             self.why = f"Next in {math.ceil(self.next_round - signal_t)} s"
@@ -375,3 +375,9 @@ def wait_idle(post: Post, seconds: float = 30.0) -> None:
     end = time.monotonic() + seconds
     while not (post.joiner.idle and post.aligner.idle) and time.monotonic() < end:
         time.sleep(0.01)
+
+
+def _calm(folder) -> bool:
+    """The page stands still enough to join: under STILL of it changing (one noisy spot is not a
+    moving screen), no layer on top, and the average past its first looks."""
+    return folder.moving <= STILL and folder.layer is None and folder.beats > 2 * folder.LOOKS
