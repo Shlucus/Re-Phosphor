@@ -132,11 +132,11 @@ class Post:
         manual = self.on("join_mode") == "Manual"
         if self.options is not None and self.options.take("join"):          # Join now
             if not wanted:
-                self.say("slice joining is off: turn it on first")
+                self.say("turn on Slice joining first")
             else:
                 self.rounds = self.started + rounds
                 self.next_round = 0.0
-                self.say("slice joining: waiting for the page to stand still..." if not still
+                self.say("joining starts as soon as the screen is still..." if not still
                          else "")
         if not manual:
             self.rounds = max(self.rounds, rounds)
@@ -159,7 +159,7 @@ class Post:
             self.hopper.begin()
             # by hand: one round after the other; on its own: the wait set for it
             self.next_round = signal_t + (0.0 if manual else float(self.on("join_between_s")))
-            self.say(f"slice joining {self.started}/{self.rounds}: listening beside the band...")
+            self.say(f"joining pass {self.started} of {self.rounds}: listening beside the band...")
         slices = self.hopper.slices
         if slices is not None:
             self.hopper.slices = None

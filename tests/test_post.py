@@ -208,7 +208,7 @@ def test_joined_picture_has_finer_detail_than_the_live_one() -> None:
     run_clear(CFG, radio, [plain], CENTRE, max_seconds=40.0, log=lambda m: None)
     radio = Wide()
     radio.tune(CENTRE, 0.0)
-    joined = framed(Bar(join_mode="Auto"))
+    joined = framed(Bar(join_mode="Automatic"))
     run_clear(CFG, radio, [joined], CENTRE, max_seconds=40.0, log=lambda m: None)
     assert radio.hops[:3] == [CENTRE - 0.4 * FS, CENTRE + 0.4 * FS, CENTRE]
     assert radio.freq_hz == CENTRE
@@ -229,7 +229,7 @@ def test_manual_joining_waits_for_join_now_and_follows_the_settings() -> None:
     radio.tune(CENTRE, 0.0)
     run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=40.0, log=lambda m: None)
     assert radio.hops == [CENTRE - 0.3 * FS, CENTRE + 0.3 * FS, CENTRE] * 2   # 2 rounds, no more
-    assert any("2/2" in t for t in bar.said)
+    assert any("pass 2 of 2" in t for t in bar.said)
 
 
 def test_settings_are_kept_in_their_range_and_remembered(tmp_path) -> None:
@@ -239,7 +239,7 @@ def test_settings_are_kept_in_their_range_and_remembered(tmp_path) -> None:
     o.set("join_mode", "Sometimes")
     o.set("join_step", 0.33)
     again = options.Options(tmp_path / "o")
-    assert again.join_listen_s == 10.0 and again.join_mode == "Manual"
+    assert again.join_listen_s == 10.0 and again.join_mode == "Manual"   # unknown word: default
     assert abs(again.join_step - 0.35) < 1e-9
     assert not again.take("join")
     again.ask("join")
@@ -247,13 +247,13 @@ def test_settings_are_kept_in_their_range_and_remembered(tmp_path) -> None:
 
 
 def test_no_joining_when_it_is_off_or_the_radio_cannot_hop() -> None:
-    bar = Bar(join=False, join_mode="Auto")
+    bar = Bar(join=False, join_mode="Automatic")
     bar.options.ask("join")
     radio = Wide()
     radio.tune(CENTRE, 0.0)
     run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=25.0, log=lambda m: None)
     assert radio.hops == []
-    assert any("turn it on first" in t for t in bar.said)
+    assert any("turn on Slice joining first" in t for t in bar.said)
 
 
 def test_motion_following_off_skips_the_search_for_changes(monkeypatch) -> None:
@@ -401,13 +401,20 @@ def test_advanced_settings_change_and_remember(window) -> None:
     bar.nudge(rounds, 1)
     assert bar.options.join_rounds == 5
     assert bar.setting_shown["join_rounds"].cget("text") == "5"
-    bar.set_setting(options.SETTING["join_mode"], "Auto")
-    assert bar.options.join_mode == "Auto"
+    gap = options.SETTING["join_between_s"]
+    bar.nudge(gap, 1)                                    # does nothing in Manual: shown off
+    assert bar.options.join_between_s == 15.0
+    assert bar.setting_shown["join_between_s"].cget("fg") != bar.setting_shown["join_rounds"].cget("fg")
+    assert bar.setting_shown["join_step"].cget("text") == "40 %"
+    bar.set_setting(options.SETTING["join_mode"], "Automatic")
+    bar.nudge(gap, 1)
+    assert bar.options.join_between_s == 20.0
+    assert bar.options.join_mode == "Automatic"
     for _ in range(30):
         bar.nudge(options.SETTING["join_listen_s"], 1)
     assert bar.options.join_listen_s == 10.0
     assert bar.setting_shown["join_listen_s"].cget("text") == "10 s"
-    bar.settings_as_they_start()
+    bar.reset_settings()
     assert bar.options.join_mode == "Manual" and bar.options.join_rounds == 4
     bar.close_popup()
     bar.ask_join()

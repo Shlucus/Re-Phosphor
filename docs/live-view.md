@@ -81,7 +81,7 @@ The choice is remembered for the next start.
 | Motion following | on | scrolling and changed parts of the screen show up at once instead of smearing. Off: one long average everywhere, which costs less |
 | FoldNet | off | a trained network takes noise out of the averaged picture every few seconds, before it is drawn. Helps most on weak pictures; on very weak ones it can get letters wrong. Runs with NumPy alone (no PyTorch). Needs a model file at `~/.local/share/rephos/foldnet.npz` (or named in `REPHOS_FOLDNET`) |
 
-Slice joining starts by hand: press **Join now** on the Post tab, and it joins as soon as the page stands still. **Advanced settings** (next to it) holds the finer settings, changed as you click and remembered: Start (Manual, or Auto to join on its own whenever the page stands still), Listen per side, Rounds, Wait between rounds (Auto only), Still before joining, and Step to each side. Click a name there to see what it changes; **As it starts** puts them all back.
+Slice joining starts by hand: press **Join now** on the Post tab, and it joins as soon as the screen is still. **Advanced settings** (next to it) holds the finer settings, changed as you tap and remembered: Mode (Manual, or Automatic to start by itself whenever the screen stays still), Listening time, Passes, Time between passes (Automatic only, greyed out in Manual), Wait for still screen, and Slice spacing. Tap a name there for details; **Default** puts them all back.
 
 Tab hides the strip, and `--no-sidebar` leaves it out.
 
