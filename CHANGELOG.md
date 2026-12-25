@@ -29,6 +29,8 @@ Everything below will be the first release, 0.1.0.
   slices, and shows its progress on the Join now button.
 - Join now treats a page as still when under 1 % of it changes, so one noisy spot no longer stops it,
   and joined detail is placed where it fits the live picture best (or left out if it fits nowhere).
+- Joining ends only when the page looks different from when it began, checked a few seconds after a
+  change is seen, and the picture no longer jumps sideways between two about equal starting places.
 - Less work for the same picture: fewer passes over the averages, a cheaper window, and slices joined
   in less time and memory.
 - FoldNet in the live view runs with NumPy alone: it cleans the averaged picture every few seconds,

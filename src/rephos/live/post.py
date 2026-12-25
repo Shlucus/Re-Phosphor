@@ -32,6 +32,8 @@ GIVE_UP_S = 60.0            # Join now waits this long for a still, clear screen
 STILL = 0.01                # a page with less of it changing is still (live: a still page 0.13 %,
                             # scrolling 8 % or more; one noisy spot used to stop joining)
 CHANGED_S = 0.5             # ... for this long: a single beat may reach 5-15 % now and then
+DOUBT_S = 3.0               # after the page looked changed, before it is compared with the old one
+SAME_PAGE = 0.7             # detail this alike to when joining began: still the same page
 SLIP_S = 3.0                # after lost samples were put right, only a lost average means a new page
 MOSTLY = 0.3                # ... or this much of it at once: a new page (the average starts over)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
@@ -91,6 +93,8 @@ class Post:
         self.aligning = False
         self.blend = Blend()
         self.started = 0                            # rounds begun on this page
+        self.page: np.ndarray | None = None         # the page's detail when joining began
+        self.doubt_at: float | None = None          # since when the page may have changed
         self.skipped = 0                            # ... of them too noisy to keep
         self.changed_at: float | None = None        # since when the page looks changed
         self.why = ""                               # what joining waits for, on the button
@@ -159,10 +163,21 @@ class Post:
         else:
             changed = restarted or (self.changed_at is not None and (
                 signal_t - self.changed_at >= CHANGED_S or folder.resets > MOSTLY))
+        if self.page is not None and folder.locked and (changed or self.doubt_at is not None):
+            # only a page that looks different ends joining: lost samples, a blink or a small
+            # update can restart much of the average and still leave the same page. The average
+            # is given a moment to build up again before the two are compared
+            if self.doubt_at is None:
+                self.doubt_at = signal_t
+            if signal_t - self.doubt_at < DOUBT_S:
+                changed = False
+            else:
+                changed = _alike(_detail(folder.picture()), self.page) < SAME_PAGE
+                self.doubt_at = self.changed_at = None
         if self.hopper.busy:                    # nothing came from the band: no fade to act on
             folder.quiet_until = time.monotonic() + QUIET_S
         wanted = bool(self.on("join"))         # in the Strength view and the Phase view alike
-        still = folder.locked and _calm(folder) and folder.quality > SURE \
+        still = self.doubt_at is None and folder.locked and _calm(folder) and folder.quality > SURE \
             and folder.seconds >= float(self.on("join_still_s"))
         rounds = int(self.on("join_rounds"))
         manual = self.on("join_mode") == "Manual"
@@ -220,6 +235,8 @@ class Post:
                 and self.pending is None and self.hopper.slices is None \
                 and signal_t >= self.next_round:
             self.started += 1
+            if self.page is None:
+                self.page = _detail(folder.picture())
             self.hopper.begin()
             # by hand: one round after the other; on its own: the wait set for it
             self.next_round = signal_t + (0.0 if manual else float(self.on("join_between_s")))
@@ -271,6 +288,7 @@ class Post:
 
     def _forget(self) -> None:
         self.blend, self.joined, self.pending, self.started = Blend(), None, None, 0
+        self.page = self.doubt_at = None
         self.skipped = 0
         self.rounds = 0                         # a new page: Join now is asked for again
         if self.hopper is not None:
@@ -392,3 +410,17 @@ def _calm(folder) -> bool:
     """The page stands still enough to join: under STILL of it changing (one noisy spot is not a
     moving screen), no layer on top, and the average past its first looks."""
     return folder.moving <= STILL and folder.layer is None and folder.beats > 2 * folder.LOOKS
+
+
+def _detail(raster: np.ndarray) -> np.ndarray:
+    """What is on the page, not the even blanking: the change from each spot to the next."""
+    a = np.abs(raster).astype(np.float32)
+    return np.diff(a, axis=1)
+
+
+def _alike(a: np.ndarray, b: np.ndarray) -> float:
+    """0..1: how alike two pages' detail is."""
+    if a.shape != b.shape:
+        return 0.0
+    a, b = a - a.mean(), b - b.mean()
+    return float(np.vdot(a, b) / np.sqrt(np.vdot(a, a) * np.vdot(b, b) + 1e-30))
