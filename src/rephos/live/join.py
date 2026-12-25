@@ -306,6 +306,17 @@ class Hopper:
         self.busy = False
 
 
+def _untone(spec: np.ndarray, outer: np.ndarray, share: float) -> None:
+    """Takes out, in place, single values that hold most of what lies beyond the live band: a page's
+    detail spreads over many values, a stray tone (a clock nearby) sits on one and draws stripes."""
+    for _ in range(3):
+        power = np.abs(spec) ** 2 * outer
+        top = int(np.argmax(power))
+        if power[top] <= share * power.sum():
+            return
+        spec[top] = 0
+
+
 class Blend:
     """Joined frames on top of the live raster. Both are one frame of the same screen, so in the
     Fourier transform of the whole frame, read as one long signal, line k of one is line k of the
@@ -314,6 +325,11 @@ class Blend:
     those before, so the outer part grows clearer as the page stays."""
 
     KEEP, EDGE = 0.7, 0.9           # of the live band's half: the live raster alone, then none of it
+    # beside the band, only the detail that changes slowly down the page: the side slices are heard
+    # for seconds, not the live raster's half a minute, and their finest detail down the page was
+    # mostly noise (live at 1280x720: never worse, up to 0.07 better on the headline)
+    ROWS = 0.13                     # of the rows of the frame
+    TONE = 0.25                     # one value with this share of all a round adds is a stray tone
 
     def __init__(self) -> None:
         self.sum: np.ndarray | None = None      # the joined frames' transforms, moved onto the live
@@ -371,6 +387,7 @@ class Blend:
             return None
         gain = sums[best] / max(jj, 1e-30)
         moved = J * gain * np.exp(-2j * np.pi * lines * shifts[best] / nl)
+        _untone(moved, np.abs(lines) >= self.KEEP * nl / 2, self.TONE)
         return moved, alike, frame.shape
 
     def picture(self, live: np.ndarray) -> np.ndarray:
@@ -383,7 +400,8 @@ class Blend:
         inside = a < self.EDGE
         L = np.fft.fft(live.ravel())
         at = lines[inside].astype(np.int64) % nl
-        joined = self.sum / self.rounds
+        v = self.shape[0]
+        joined = self.sum / self.rounds * (np.abs((lines + v // 2) % v - v // 2) <= self.ROWS * v)
         # the live phase may have turned a little since: put the joined part back onto it
         turn = np.vdot(joined[inside], L[at])
         turn = turn / abs(turn) if abs(turn) > 0 else 1.0

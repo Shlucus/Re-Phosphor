@@ -367,6 +367,14 @@ class Sidebar:
         self.options.ask("join")
         self.answer("Joining starts as soon as the screen is still")
 
+    def joining(self, text: str) -> None:
+        """What slice joining is doing, on the Join now button: green while it waits or joins."""
+        text = text or "Join now"
+        if self.join_now.cget("text") != text:
+            self.join_now.configure(text=text)
+            busy = text.startswith(("Joining", "Waiting"))
+            self._paint(self.join_now, chosen=busy)
+
     def show_advanced(self) -> None:
         """The finer settings of each option, changed as they are clicked and remembered."""
         self.close_popup()

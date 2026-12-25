@@ -28,6 +28,9 @@ LITTLE = 0.05               # share of noise below which FoldNet is not run at a
 CHANGED = 0.03              # share of the page that started again: it is not the same page (noise
                             # alone restarts about 1 %)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
+AGREE = 0.8                 # how alike the two halves of the high slice must be for a pass to count:
+                            # live, good passes 0.87-0.97; lost samples, noise bursts and a busy
+                            # graphics card nearby 0.46-0.76
 
 
 def _low_priority() -> None:
@@ -80,6 +83,7 @@ class Post:
         self.aligning = False
         self.blend = Blend()
         self.started = 0                            # rounds begun on this page
+        self.skipped = 0                            # ... of them too noisy to keep
         self.joined: np.ndarray | None = None       # the joined raster, on top of the live one
         self.drawn_at = -1e9
         self.pending: np.ndarray | None = None      # joined, waiting for the page to settle again
@@ -136,8 +140,8 @@ class Post:
             else:
                 self.rounds = self.started + rounds
                 self.next_round = 0.0
-                self.say("joining starts as soon as the screen is still..." if not still
-                         else "")
+                if not still:
+                    self.say("joining starts as soon as the screen is still...")
         if not manual:
             self.rounds = max(self.rounds, rounds)
         if not self.hopper.busy and (float(self.on("join_listen_s")),
@@ -146,7 +150,8 @@ class Post:
         if self.blend.rounds and (not wanted or folder.resets > CHANGED):
             self._forget()
             self.next_round = signal_t + AGAIN_S
-            self.say("page changed: back to the live picture" if wanted else "")
+            if wanted:
+                self.say("page changed: back to the live picture")
         if not wanted:
             self.hopper.stop()
             self.pending = None
@@ -167,13 +172,21 @@ class Post:
                 frame_hz = frame_rate(self.freq, tone_hz, self.harmonic, self.cfg.h_total,
                                       self.cfg.v_total)
                 self.joiner.run(lambda: self._join(slices, frame_hz))
+            else:
+                self.skipped += 1
+                self.say(f"joining pass {self.started} skipped: the radio lost samples")
         for w in (self.joiner, self.aligner):
             if w.error is not None:
                 self.say(f"slice joining failed: {w.error}")
                 w.error = None
-        frame = self.joiner.take()
-        if frame is not None:
-            self.pending = frame
+        done = self.joiner.take()
+        if done is not None:
+            frame, agree = done
+            if agree < AGREE:
+                self.skipped += 1
+                self.say(f"joining pass {self.started} skipped: too noisy ({agree:.2f})")
+            else:
+                self.pending = frame
         if self.pending is not None and folder.resets > CHANGED:
             self.pending = None                 # the page changed while it was being joined
             self.say("page changed: back to the live picture")
@@ -187,6 +200,7 @@ class Post:
             done = self.aligner.take()
             if done is not None and done[0] is self.blend:      # not from a page since changed
                 if done[1] is None:
+                    self.skipped += 1
                     self.say("slice joining: the slices did not fit, live picture kept")
                 else:
                     self.blend.take(*done[1])
@@ -195,16 +209,37 @@ class Post:
 
     def _forget(self) -> None:
         self.blend, self.joined, self.pending, self.started = Blend(), None, None, 0
+        self.skipped = 0
         self.rounds = 0                         # a new page: Join now is asked for again
         self.drawn_at = -1e9
 
-    def _join(self, slices, frame_hz: float) -> np.ndarray:
+    @property
+    def progress(self) -> str:
+        """What joining is doing, shown on the Join now button: "" when nothing was asked for."""
+        if self.hopper is None or not self.on("join"):
+            return ""
+        working = self.hopper.busy or self.hopper.slices is not None or not self.joiner.idle \
+            or self.pending is not None or self.aligning
+        if self.started < self.rounds or working:
+            if not self.started:
+                return "Waiting..."            # for a still screen
+            return f"Joining {self.started} of {self.rounds}"
+        if self.started:
+            return "Join more"
+        return ""
+
+    def _join(self, slices, frame_hz: float) -> tuple[np.ndarray | None, float]:
+        """The joined frame, and how alike the high slice's halves were; no frame when they were
+        too far apart to be worth joining."""
         cfg = self.cfg
         per_line = max(8, round(cfg.rate_sps / cfg.nominal_line_rate))
         first = spectrum(slices[0], cfg.rate_sps, frame_hz, cfg.v_total, per_line)
         rest = [spectrum(s, cfg.rate_sps, frame_hz, cfg.v_total, per_line, ppm=first.ppm)
                 for s in slices[1:]]
-        return join([first, *rest], cfg.v_total, per_line, cfg.rate_sps)
+        agree = rest[-1].agree
+        if agree < AGREE:
+            return None, agree
+        return join([first, *rest], cfg.v_total, per_line, cfg.rate_sps), agree
 
     @property
     def joining(self) -> bool:
