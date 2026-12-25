@@ -91,6 +91,7 @@ class Post:
         self.noise_of: np.ndarray | None = None      # ... and that average
         self.noise_scale = 0.0
         self.noise_share = 1.0                       # of each bin of the average (folder.locked)
+        self.still = True                            # the picture stays as it is (tick)
         self.clean_every = CLEAN_EVERY_S
         self.cleaned_at = -1e9
 
@@ -111,6 +112,8 @@ class Post:
         """After every piece of signal: start a round, take what the threads finished, and forget the
         joined picture once the page changed."""
         folder.follow = self.on("follow")
+        # FoldNet's noise is only worth finding on a picture that stays as it is for a while
+        self.still = folder.locked and folder._settled() and folder.resets <= CHANGED
         if folder.locked:              # how much of each bin of the average is still noise
             n2 = float(np.mean(1 / np.maximum(folder.known, 1e-30)))
             self.noise_share = n2 / (n2 + folder.contrast + 1e-30)
@@ -221,7 +224,7 @@ class Post:
         if self.noise_share < LITTLE:          # clean enough already: FoldNet would only smooth
             self.noise = None
             return img
-        if self.cleaner.idle and signal_t - self.cleaned_at >= self.clean_every:
+        if self.still and self.cleaner.idle and signal_t - self.cleaned_at >= self.clean_every:
             self.cleaned_at = signal_t
             z = img.copy()
             self.cleaner.run(lambda: self._noise(z))
@@ -233,7 +236,7 @@ class Post:
         # (measured on the picture, without the level that is the same everywhere)
         if np.linalg.norm(img - of - (img.mean() - of.mean())) > STALE * self.noise_scale:
             self.noise = None
-            self.cleaned_at = -1e9               # find it again soon
+            self.cleaned_at = -1e9               # find it again once the picture stands still
             return img
         # all of it while the picture is young or weak, less and less as the average gets clean
         return img - np.float32(np.interp(self.noise_share, SHARES, STRENGTH)) * n

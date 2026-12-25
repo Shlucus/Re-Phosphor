@@ -298,7 +298,10 @@ def test_foldnet_switch_cleans_the_live_average(tmp_path, monkeypatch) -> None:
     assert post.clean(img, 1.4) is img
     post.noise_share = 1.0
     other = np.roll(img, 7, axis=1)       # the page moved, the level stayed: start afresh
+    post.still = False                    # ... and goes on moving: no cleaning meanwhile
     assert post.clean(other, 1.5) is other and post.noise is None
+    assert post.cleaner.idle and post.clean(other, 1.6) is other and post.cleaner.idle
+    post.still = True
     o.set("foldnet", False)
     assert post.clean(img, 2.0) is img
     o.set("foldnet", True)
