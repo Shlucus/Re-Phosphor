@@ -272,7 +272,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         log(f"taking out {len(notch.tones)} strong tone(s) of other devices")
     folder = ClearFolder(cfg.rate_sps, freq_hz, tone, finder.harmonic, cfg.h_total, cfg.v_total,
                          max_s)
-    say = getattr(sidebar, "say", None) or (lambda text: text and log(text))
+    say = getattr(sidebar, "answer", None) or (lambda text: text and log(text))
     post = Post(cfg, source, freq_hz, finder.harmonic, getattr(sidebar, "options", None), say)
     folder.follow = post.on("follow")
     if post.hopper is None and post.on("join"):
@@ -372,6 +372,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                                           cfg.rate_sps, tone, newest,
                                           proven(folder.detail, folder.looked_s) > 0 if folder.looks
                                           else None))
+                    if hasattr(sidebar, "joining"):
+                        sidebar.joining(post.progress)
                     if crop_locked and signal_t >= due_detail:
                         due_detail = signal_t + DETAIL_S
                         folder.look(lambda r, at=crop.origin: active_view(

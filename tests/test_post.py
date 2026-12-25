@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from scipy.signal import firwin, lfilter
 
-from rephos.live import clear, join, options
+from rephos.live import clear, join, options, post
 from rephos.live.radio import Radio
 from rephos.live.run import LiveConfig, run_clear
 
@@ -170,6 +170,7 @@ def test_blend_puts_the_joined_frame_onto_the_live_one() -> None:
     n = np.arange(nj)
     joined = 2 * np.exp(1j) * np.roll(truth.ravel(), 37) * np.exp(2j * np.pi * 5 * n / nj)
     b = join.Blend()
+    b.ROWS = 0.5                    # noise-like detail down the page too: keep all of it here
     assert b.add(joined.reshape(rows, cj), live) > 0.99
     out = b.picture(live)
     assert out.shape == (rows, cj)
@@ -190,6 +191,11 @@ class Bar:
 
     def say(self, text):
         self.said.append(text)
+
+    answer = say
+
+    def joining(self, text):
+        self.shown = text
 
     def status(self, s):
         pass
@@ -230,6 +236,33 @@ def test_manual_joining_waits_for_join_now_and_follows_the_settings() -> None:
     run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=40.0, log=lambda m: None)
     assert radio.hops == [CENTRE - 0.3 * FS, CENTRE + 0.3 * FS, CENTRE] * 2   # 2 rounds, no more
     assert any("pass 2 of 2" in t for t in bar.said)
+    assert bar.shown == "Join more"                   # on the Join now button
+
+
+def test_a_noisy_pass_is_skipped_and_the_live_picture_kept(monkeypatch) -> None:
+    monkeypatch.setattr(post, "AGREE", 1.01)          # no pass is ever clean enough
+    bar = Bar(join_rounds=2, join_listen_s=2.0)
+    bar.options.ask("join")
+    radio = Wide()
+    radio.tune(CENTRE, 0.0)
+    w = framed(bar)
+    run_clear(CFG, radio, [w], CENTRE, max_seconds=40.0, log=lambda m: None)
+    assert len(radio.hops) == 6
+    assert sum("too noisy" in t for t in bar.said) == 2
+    assert bar.shown == "Join more"
+    assert all(g.shape == w.frames[0].shape for g in w.frames)
+
+
+def test_a_stray_tone_is_taken_out_but_page_detail_kept() -> None:
+    rng = np.random.default_rng(1)
+    spec = rng.standard_normal(4000) + 1j * rng.standard_normal(4000)
+    outer = np.abs(np.fft.fftfreq(4000, 1 / 4000)) > 1000
+    page = spec.copy()
+    join._untone(page, outer, join.Blend.TONE)
+    assert np.array_equal(page, spec)                 # detail spread out: nothing taken
+    spec[2500] = 400                                  # one strong tone beside the band
+    join._untone(spec, outer, join.Blend.TONE)
+    assert spec[2500] == 0 and np.count_nonzero(spec == 0) == 1
 
 
 def test_settings_are_kept_in_their_range_and_remembered(tmp_path) -> None:
