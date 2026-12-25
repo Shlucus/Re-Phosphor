@@ -28,19 +28,20 @@ OPTIONS = (
         pros=("Finer detail across each line: letters and thin lines get narrower and sharper.",
               "Measured at 1.5 ft: headline match 0.67 -> 0.83 at 800x600, 0.59 -> 0.77 at "
               "1280x720.",
-              "Keeps the live picture's long average and adds only the extra detail; each round "
+              "Keeps the live picture's long average and adds only the extra detail; each pass "
               "makes that detail clearer.",
-              "Manual (as it starts): press Join now. Times and rounds: Advanced settings."),
-        cons=("The picture stops for about 8 s per round while the radio listens 1 MHz to each "
-              "side.",
-              "Several seconds of computer time per round on a small computer (uConsole: about "
+              "By default it waits for you to press Join now. Timing and passes: Advanced "
+              "settings."),
+        cons=("The picture pauses for about 8 s per pass while the radio listens on each side.",
+              "Several seconds of computer time per pass on a small computer (uConsole: about "
               "10 s of one core).",
-              "Only for still pages, and only with radios that can change frequency without "
+              "Only for still screens, and only with radios that can change frequency without "
               "stopping (RTL-SDR through rtl_tcp, SoapySDR).",
               "Not yet as clear on a weak signal: the joined detail can look grainy."),
-        warn="Slice joining listens beside the band for about 8 s per round while the page "
-             "stands still; the picture stops meanwhile. It then shows finer detail. As it "
-             "starts it waits for Join now (Advanced settings: Auto)."),
+        warn="Slice joining listens beside the band for about 8 s per pass while the screen is "
+             "still, and the picture pauses meanwhile. It then shows finer detail. By default it "
+             "waits for you to press Join now; set Mode to Automatic in Advanced settings to "
+             "have it start by itself."),
     Option(
         "follow", "Motion following", True,
         pros=("Scrolling text and moved windows show up at once instead of smearing.",
@@ -81,6 +82,8 @@ class Setting:
     high: float = 0.0
     step: float = 1.0
     unit: str = ""
+    scale: float = 1.0              # shown as the value times this (0.4 shown as 40 %)
+    only: str = ""                  # "key=value": does something only then, else shown off
 
     def fit(self, v):
         """v made one of the values this setting can have, or the start value."""
@@ -95,26 +98,26 @@ class Setting:
 
 
 SETTINGS = (
-    Setting("join_mode", "join", "Start", "Manual",
-            "Manual: joining starts when you press Join now. Auto: on its own while the page "
-            "stands still.", choices=("Manual", "Auto")),
-    Setting("join_listen_s", "join", "Listen per side", 3.0,
-            "How long the radio listens below and above the band each round. Longer: less "
-            "noise in the fine detail, and the picture stops longer.", low=1.0, high=10.0,
-            step=0.5, unit="s"),
-    Setting("join_rounds", "join", "Rounds", 4,
-            "Rounds joined on one still page (each press of Join now, in Manual). More: "
-            "clearer fine detail, more time and computer work.", low=1, high=10, step=1),
-    Setting("join_between_s", "join", "Wait between rounds", 15.0,
-            "Auto only: still page between two rounds.", low=0.0, high=120.0, step=5.0,
+    Setting("join_mode", "join", "Mode", "Manual",
+            "Manual: joining starts when you press Join now. Automatic: it starts by itself "
+            "whenever the screen stays still.", choices=("Manual", "Automatic")),
+    Setting("join_listen_s", "join", "Listening time", 3.0,
+            "How long the radio listens on each side of the band in every pass. Longer gives "
+            "cleaner detail, but the picture pauses longer.", low=1.0, high=10.0, step=0.5,
             unit="s"),
-    Setting("join_still_s", "join", "Still before joining", 8.0,
-            "How long the page must have stood still before the first round.", low=2.0,
-            high=30.0, step=1.0, unit="s"),
-    Setting("join_step", "join", "Step to each side", 0.4,
-            "How far each side slice lies from the band, as a share of what the radio hears at "
-            "once. Further: finer detail; too far and the slices no longer overlap enough to "
-            "line up.", low=0.25, high=0.45, step=0.05),
+    Setting("join_rounds", "join", "Passes", 4,
+            "How many passes to join each time. More passes give cleaner detail but take "
+            "longer and use more of the computer.", low=1, high=10, step=1),
+    Setting("join_between_s", "join", "Time between passes", 15.0,
+            "Automatic mode only: how long to wait between two passes.", low=0.0, high=120.0,
+            step=5.0, unit="s", only="join_mode=Automatic"),
+    Setting("join_still_s", "join", "Wait for still screen", 8.0,
+            "How long the screen must stay still before joining starts.", low=2.0, high=30.0,
+            step=1.0, unit="s"),
+    Setting("join_step", "join", "Slice spacing", 0.4,
+            "How far each extra slice sits from the band, as a share of what the radio hears "
+            "at once. Wider gives finer detail; too wide and the slices can't be lined up.",
+            low=0.25, high=0.45, step=0.05, unit="%", scale=100),
 )
 SETTING = {s.key: s for s in SETTINGS}
 

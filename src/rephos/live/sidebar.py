@@ -147,6 +147,13 @@ def about(m: Mark) -> str:
     return text + ", ".join(parts)
 
 
+def _amount(v, st: Setting) -> str:
+    """A setting's value as a person reads it: 0.4 with scale 100 is "40 %"."""
+    v = v * st.scale
+    text = f"{v:g}" if isinstance(v, float) else str(v)
+    return f"{text} {st.unit}".strip()
+
+
 class Sidebar:
     """Built by TkSink into its window. `save` is called for the picture button and returns what
     to tell the user, `paint` when the picture is to look different."""
@@ -355,10 +362,10 @@ class Sidebar:
     def ask_join(self) -> None:
         """Join now: rounds of slice joining as soon as the page stands still."""
         if not self.options.join:
-            self.answer("Slice joining is off: turn it on first")
+            self.answer("Turn on Slice joining first")
             return
         self.options.ask("join")
-        self.answer("Join now: joining once the page stands still")
+        self.answer("Joining starts as soon as the screen is still")
 
     def show_advanced(self) -> None:
         """The finer settings of each option, changed as they are clicked and remembered."""
@@ -371,6 +378,7 @@ class Sidebar:
         self.tk.Label(top, text="Advanced settings", font=self.fonts[1], fg=TEXT, bg=BACK,
                       anchor="w").pack(fill="x")
         self.setting_shown: dict[str, object] = {}
+        self.setting_steps: dict[str, tuple] = {}
         for o in OPTIONS:
             mine = [st for st in SETTINGS if st.of == o.key]
             if not mine:
@@ -389,19 +397,21 @@ class Sidebar:
                         self._button(row, c, lambda st=st, c=c: self.set_setting(st, c))
                         for c in st.choices]
                 else:
-                    self._button(row, "\u2212", lambda st=st: self.nudge(st, -1), wide=False)
+                    less = self._button(row, "\u2212", lambda st=st: self.nudge(st, -1),
+                                        wide=False)
                     shown = self.tk.Label(row, font=self.fonts[0], fg=TEXT, bg=FIELD, width=7)
                     shown.pack(side="left", padx=1)
                     self.setting_shown[st.key] = shown
-                    self._button(row, "+", lambda st=st: self.nudge(st, 1), wide=False)
+                    more = self._button(row, "+", lambda st=st: self.nudge(st, 1), wide=False)
+                    self.setting_steps[st.key] = (less, more)
                 self._show_setting(st)
-        self.tk.Label(top, text="Click a name to see what it changes.", font=self.fonts[0],
+        self.tk.Label(top, text="Tap a name for details.", font=self.fonts[0],
                       fg=FAINT, bg=BACK, anchor="w", wraplength=wide).pack(fill="x",
                                                                           pady=(self.unit, 0))
         row = self.tk.Frame(top, bg=BACK)
         row.pack(fill="x", pady=(self.unit, 0))
         self.popup_buttons = [self._button(row, "Done", self.close_popup),
-                              self._button(row, "As it starts", self.settings_as_they_start)]
+                              self._button(row, "Default", self.reset_settings)]
         self._paint(self.popup_buttons[0], chosen=True)
         top.bind("<Escape>", lambda _e: self.close_popup())
         top.protocol("WM_DELETE_WINDOW", self.close_popup)
@@ -411,6 +421,13 @@ class Sidebar:
         top.geometry(f"+{max(0, x)}+{max(0, y)}")
         top.focus_set()
 
+    def _live(self, st: Setting) -> bool:
+        """Whether the setting does anything with the others as they are."""
+        if not st.only:
+            return True
+        key, want = st.only.split("=")
+        return str(getattr(self.options, key)) == want
+
     def _show_setting(self, st: Setting) -> None:
         v, shown = getattr(self.options, st.key), self.setting_shown.get(st.key)
         if shown is None:
@@ -418,24 +435,33 @@ class Sidebar:
         if st.choices:
             for c, b in zip(st.choices, shown, strict=True):
                 self._paint(b, chosen=c == v)
-        else:
-            text = f"{v:g}" if isinstance(v, float) else str(v)
-            shown.configure(text=f"{text} {st.unit}".strip())
+            return
+        live = self._live(st)
+        shown.configure(text=_amount(v, st), fg=TEXT if live else FAINT)
+        for b in self.setting_steps.get(st.key, ()):
+            self._paint(b, on=live)
+
+    def _show_settings(self) -> None:
+        for st in SETTINGS:
+            self._show_setting(st)
 
     def set_setting(self, st: Setting, v) -> None:
         self.options.set(st.key, v)
-        self._show_setting(st)
+        self._show_settings()                    # one setting can switch another on or off
         v = getattr(self.options, st.key)
-        self.answer(f"{st.name}: {v:g}{st.unit}" if isinstance(v, float) else f"{st.name}: {v}")
+        self.answer(f"{st.name}: {v if st.choices else _amount(v, st)}")
 
     def nudge(self, st: Setting, by: int) -> None:
+        if not self._live(st):
+            self.answer(st.tell)
+            return
         self.set_setting(st, getattr(self.options, st.key) + by * st.step)
 
-    def settings_as_they_start(self) -> None:
+    def reset_settings(self) -> None:
         for st in SETTINGS:
             self.options.set(st.key, st.start)
-            self._show_setting(st)
-        self.answer("Advanced settings: as they start")
+        self._show_settings()
+        self.answer("Advanced settings: back to default")
 
     def _show_switch(self, key: str) -> None:
         on = getattr(self.options, key)
