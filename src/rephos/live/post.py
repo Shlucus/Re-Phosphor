@@ -71,8 +71,10 @@ class Post:
         self.harmonic, self.freq = harmonic, freq_hz
         self.hopper = Hopper(source, freq_hz, cfg.rate_sps) if getattr(source, "can_hop", False) \
             else None
-        self.joiner, self.restorer = Worker(), Worker()
+        self.joiner, self.aligner, self.restorer = Worker(), Worker(), Worker()
+        self.aligning = False
         self.blend = Blend()
+        self.started = 0                            # rounds begun on this page
         self.joined: np.ndarray | None = None       # the joined raster, on top of the live one
         self.drawn_at = -1e9
         self.pending: np.ndarray | None = None      # joined, waiting for the page to settle again
@@ -113,11 +115,14 @@ class Post:
             self.hopper.stop()
             self.pending = None
             return
-        if still and self.blend.rounds < ROUNDS and not self.hopper.busy and self.joiner.idle \
-                and self.pending is None and signal_t >= self.next_round:
+        if still and self.started < ROUNDS and not self.hopper.busy and self.joiner.idle \
+                and not self.aligning \
+                and self.pending is None and self.hopper.slices is None \
+                and signal_t >= self.next_round:
+            self.started += 1
             self.hopper.begin()
             self.next_round = signal_t + BETWEEN_S
-            self.say(f"slice joining {self.blend.rounds + 1}/{ROUNDS}: listening beside the band...")
+            self.say(f"slice joining {self.started}/{ROUNDS}: listening beside the band...")
         slices = self.hopper.slices
         if slices is not None:
             self.hopper.slices = None
@@ -125,28 +130,37 @@ class Post:
                 frame_hz = frame_rate(self.freq, tone_hz, self.harmonic, self.cfg.h_total,
                                       self.cfg.v_total)
                 self.joiner.run(lambda: self._join(slices, frame_hz))
-        if self.joiner.error is not None:
-            self.say(f"slice joining failed: {self.joiner.error}")
-            self.joiner.error = None
+        for w in (self.joiner, self.aligner):
+            if w.error is not None:
+                self.say(f"slice joining failed: {w.error}")
+                w.error = None
         frame = self.joiner.take()
         if frame is not None:
             self.pending = frame
         if self.pending is not None and folder.resets > CHANGED:
             self.pending = None                 # the page changed while it was being joined
             self.say("page changed: back to the live picture")
-        if self.pending is not None and still:
-            frame, self.pending = self.pending, None
-            if self.blend.add(frame, folder.picture()) is None:
-                self.say("slice joining: the slices did not fit, live picture kept")
-            else:
-                self.drawn_at = -1e9
-                self.say(f"sharper picture: {self.blend.rounds} round(s) of 3 slices joined")
+        if self.pending is not None and still and self.aligner.idle:
+            frame, self.pending, blend = self.pending, None, self.blend
+            live = folder.picture().copy()
+            self.aligner.run(lambda: (blend, blend.align(frame, live)))
+            self.aligning = True
+        if self.aligning and self.aligner.idle:
+            self.aligning = False
+            done = self.aligner.take()
+            if done is not None and done[0] is self.blend:      # not from a page since changed
+                if done[1] is None:
+                    self.say("slice joining: the slices did not fit, live picture kept")
+                else:
+                    self.blend.take(*done[1])
+                    self.drawn_at = -1e9
+                    self.say(f"sharper picture: {self.blend.rounds} round(s) of 3 slices joined")
         if self.blend.rounds and signal_t - self.drawn_at >= REDRAW_S:
             self.joined = self.blend.picture(folder.picture())
             self.drawn_at = signal_t
 
     def _forget(self) -> None:
-        self.blend, self.joined, self.pending = Blend(), None, None
+        self.blend, self.joined, self.pending, self.started = Blend(), None, None, 0
 
     def _join(self, slices, frame_hz: float) -> np.ndarray:
         cfg = self.cfg
@@ -203,5 +217,5 @@ class Post:
 def wait_idle(post: Post, seconds: float = 30.0) -> None:
     """For tests: until the join thread is done."""
     end = time.monotonic() + seconds
-    while not post.joiner.idle and time.monotonic() < end:
+    while not (post.joiner.idle and post.aligner.idle) and time.monotonic() < end:
         time.sleep(0.01)
