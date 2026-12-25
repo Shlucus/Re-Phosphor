@@ -29,6 +29,8 @@ LITTLE = 0.05               # share of noise below which FoldNet is not run at a
 CHANGED = 0.03              # share of the page that started again: it is not the same page (noise
                             # alone restarts about 1 %)
 GIVE_UP_S = 60.0            # Join now waits this long for a still, clear screen, then says why not
+STILL = 0.01                # a page with less of it changing is still (live: a still page 0.13 %,
+                            # scrolling 8 % or more; one noisy spot used to stop joining)
 CHANGED_S = 0.5             # ... for this long: a single beat may reach 5-15 % now and then
 MOSTLY = 0.3                # ... or this much of it at once: a new page (the average starts over)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
@@ -158,7 +160,7 @@ class Post:
             self.why = "No picture"
         elif folder.quality <= SURE:
             self.why = "Too faint"
-        elif not folder.all_calm or folder.layer is not None:
+        elif folder.moving > STILL or folder.layer is not None:
             self.why = "Screen moving"
         elif folder.seconds < need or not folder._settled():
             self.why = f"Starts in {max(1, math.ceil(need - folder.seconds))} s"
