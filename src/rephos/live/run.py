@@ -288,6 +288,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     busy, frames, wall = 0.0, 0, time.monotonic()
     lost, due_detail = 0.0, 0.0
     phases, last = None, None         # only while they are asked for; the picture on show
+    g = None                          # ... and in greys
 
     def grey(phase: bool, new: bool = False) -> np.ndarray:
         nonlocal phases
@@ -349,7 +350,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                       look is not None and look.phase)
             img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
             if img is not None:
-                shown = post.clean(img, signal_t)
+                shown, before = post.clean(img, signal_t), last
                 if cfg.crop:
                     if crop is None or not folder.locked or not crop_locked or signal_t >= due_crop:
                         if not crop_locked:        # before the lock every raster may start elsewhere
@@ -366,7 +367,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                 for s in sinks:
                     if hasattr(s, "redraw"):
                         s.redraw = grey
-                g = grey(look is not None and look.phase, new=True)
+                if g is None or last is not before:       # a joined one stays for a while
+                    g = grey(look is not None and look.phase, new=True)
                 if sidebar is not None:
                     sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost,
                                           cfg.rate_sps, tone, newest,
