@@ -21,6 +21,7 @@ QUIET_S = 6.0               # after the radio came back: the tuner settles, its 
 STILL_S = 8.0               # averaged this long, and nothing moved: worth a round
 SURE = 0.5                  # folder quality worth a round
 CLEAN_EVERY_S = 3.0         # FoldNet cleans the average this often (it changes slowly)
+STALE = 0.3                 # the average changed this much since: FoldNet's last noise is not for it
 CHANGED = 0.03              # share of the page that started again: it is not the same page (noise
                             # alone restarts about 1 %)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
@@ -81,6 +82,7 @@ class Post:
         self.next_round = 0.0
         self.model = None
         self.noise: np.ndarray | None = None         # what FoldNet last took away from the average
+        self.noise_of: np.ndarray | None = None      # ... and that average
         self.cleaned_at = -1e9
 
     def on(self, key: str) -> bool:
@@ -200,13 +202,21 @@ class Post:
             return img
         done = self.cleaner.take()
         if done is not None:
-            self.noise = done
+            self.noise, self.noise_of = done
         if self.cleaner.idle and signal_t - self.cleaned_at >= CLEAN_EVERY_S:
             self.cleaned_at = signal_t
             z = img.copy()
             self.cleaner.run(lambda: self._noise(z))
-        n = self.noise
-        return img - n if n is not None and n.shape == img.shape else img
+        n, of = self.noise, self.noise_of
+        if n is None or n.shape != img.shape:
+            return img
+        # after a page change, a jump, scrolling or a new start the noise found then is not the
+        # noise now: taking it away would stamp the old page into the picture
+        if np.linalg.norm(img - of) > STALE * np.linalg.norm(of):
+            self.noise = None
+            self.cleaned_at = -1e9               # find it again soon
+            return img
+        return img - n
 
     def _noise(self, z: np.ndarray) -> np.ndarray:
         if self.model is None:
@@ -214,7 +224,7 @@ class Post:
             from rephos.restore.foldclean import load
             self.model = load(foldnet_model())
         from rephos.restore.foldclean import clean
-        return z - clean(self.model, z)
+        return z - clean(self.model, z), z
 
     def close(self) -> None:
         if self.hopper is not None:

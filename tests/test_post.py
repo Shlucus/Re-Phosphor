@@ -312,6 +312,8 @@ def test_foldnet_switch_cleans_the_live_average(tmp_path, monkeypatch) -> None:
     wait_idle(post)
     out = post.clean(img, 1.0)
     assert np.allclose(out, foldclean.clean(w, img), atol=1e-4)
+    other = np.roll(img, 7, axis=1)                             # the page moved: start afresh
+    assert post.clean(other, 1.5) is other and post.noise is None
     o.set("foldnet", False)
     assert post.clean(img, 2.0) is img
     o.set("foldnet", True)
