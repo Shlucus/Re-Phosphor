@@ -21,6 +21,8 @@ Everything below will be the first release, 0.1.0.
   cons, and each switch asks before it turns on something costly.
 - Slice joining: on a still page the radio also listens just below and above the band, and the slices are
   joined into a picture with finer detail across each line.
+- FoldNet in the live view runs with NumPy alone: it cleans the averaged picture every few seconds,
+  before it is drawn. Off at first; needs a model file.
 - Calculates the values between two samples, so the picture has no blocks.
 - Averages faint pictures for up to two minutes.
 - Says so when the radio is unplugged or the page is empty, and follows a monitor that changes its mode.

@@ -3,6 +3,8 @@ them."""
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 from scipy.signal import firwin, lfilter
@@ -103,8 +105,9 @@ def test_foldnet_says_what_is_missing(monkeypatch, tmp_path) -> None:
     monkeypatch.delenv("REPHOS_FOLDNET", raising=False)
     assert options.foldnet_missing()
     (tmp_path / "rephos").mkdir()
-    (tmp_path / "rephos" / "foldnet.pt").write_bytes(b"x")
-    assert options.foldnet_model() == tmp_path / "rephos" / "foldnet.pt"
+    (tmp_path / "rephos" / "foldnet.npz").write_bytes(b"x")
+    assert options.foldnet_model() == tmp_path / "rephos" / "foldnet.npz"
+    assert not options.foldnet_missing()
 
 
 class Stub:
@@ -262,6 +265,65 @@ def test_motion_following_off_skips_the_search_for_changes(monkeypatch) -> None:
     assert folder.locked and not folder.follow
 
 
+def tiny_foldnet(rng: np.random.Generator, out: float = 0.1) -> dict[str, np.ndarray]:
+    """A FoldNet as small as can be, with random weights: the shapes are what matter here."""
+    c = 4
+    w = {"n": np.array(1), "levels": np.array(3), "i.weight": rng.standard_normal((c, 2, 3, 3)) * 0.1,
+         "o.weight": rng.standard_normal((2, c, 3, 3)) * out}
+    for j, (r, s) in enumerate(((2, 1), (2, 1), (2, 2))):
+        w[f"dn.{j}.weight"] = rng.standard_normal((c, c, r, s)) * 0.1
+        w[f"up.{j}.weight"] = rng.standard_normal((c, c, r, s)) * 0.1
+    for name in ("d.0", "d.1", "d.2", "d.3", "e.0", "e.1", "e.2"):
+        for half in "ab":
+            w[f"{name}.0.{half}.weight"] = rng.standard_normal((c, c, 3, 3)) * 0.1
+    return {k: v.astype(np.float32) if v.dtype.kind == "f" else v for k, v in w.items()}
+
+
+def test_foldnet_cleans_any_size_and_level() -> None:
+    from rephos.restore import foldclean
+
+    rng = np.random.default_rng(5)
+    z = (rng.standard_normal((53, 33)) + 1j * rng.standard_normal((53, 33))).astype(np.complex64)
+    w = tiny_foldnet(rng, out=0.0)
+    assert np.allclose(foldclean.clean(w, z), z, atol=1e-5)    # says no noise: all of it stays
+    w = tiny_foldnet(rng)
+    y = foldclean.clean(w, z)
+    assert y.shape == z.shape and np.isfinite(y).all() and not np.allclose(y, z)
+    assert np.allclose(foldclean.clean(w, 5 * z), 5 * y, atol=1e-4)
+
+
+def test_foldnet_switch_cleans_the_live_average(tmp_path, monkeypatch) -> None:
+    from rephos.live.post import Post, wait_idle
+    from rephos.restore import foldclean
+
+    w = tiny_foldnet(np.random.default_rng(6))
+    np.savez(tmp_path / "foldnet.npz", **w)
+    monkeypatch.setenv("REPHOS_FOLDNET", str(tmp_path / "foldnet.npz"))
+    o = options.Options(remember=False)
+    o.set("foldnet", True)
+    said = []
+    post = Post(CFG, Stub(), 100e6, 1, o, said.append)
+    img = (np.random.default_rng(7).standard_normal((VT, 33)) * (1 + 1j)).astype(np.complex64)
+    assert post.clean(img, 0.0) is img                         # the first one comes a little later
+    end = time.monotonic() + 10
+    while post.cleaner.result is None and not post.cleaner.error and \
+            time.monotonic() < end:
+        time.sleep(0.01)
+    wait_idle(post)
+    out = post.clean(img, 1.0)
+    assert np.allclose(out, foldclean.clean(w, img), atol=1e-4)
+    o.set("foldnet", False)
+    assert post.clean(img, 2.0) is img
+    o.set("foldnet", True)
+    monkeypatch.setenv("REPHOS_FOLDNET", str(tmp_path / "missing.npz"))
+    post2 = Post(CFG, Stub(), 100e6, 1, o, said.append)
+    post2.clean(img, 0.0)
+    while not post2.cleaner.idle:
+        time.sleep(0.01)
+    post2.clean(img, 0.1)
+    assert not o.foldnet and any("FoldNet failed" in t for t in said)
+
+
 @pytest.fixture
 def window():
     pytest.importorskip("tkinter")
@@ -294,7 +356,7 @@ def test_switches_ask_before_turning_on_and_names_tell_pros_and_cons(window, mon
     texts = [w.cget("text") for w in bar.popup.winfo_children() if w.winfo_class() == "Label"]
     assert "1. Pros" in texts and "2. Cons" in texts
     bar.close_popup()
-    monkeypatch.setattr("rephos.live.sidebar.foldnet_missing", lambda: "no PyTorch here")
+    monkeypatch.setattr("rephos.live.sidebar.foldnet_missing", lambda: "no model here")
     bar.switch(options.BY_KEY["foldnet"])
     assert len(bar.popup_buttons) == 1 and not bar.options.foldnet
     bar.close_popup()

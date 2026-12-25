@@ -6,7 +6,6 @@ the computer busier. The choice is remembered in ~/.config/rephos/options."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 from dataclasses import dataclass
@@ -48,12 +47,18 @@ OPTIONS = (
              "computer time on every update."),
     Option(
         "foldnet", "FoldNet", False,
-        pros=("A trained network cleans the picture: blocks, edges and rows of text stand out.",),
-        cons=("Heavy: needs PyTorch and a model file, and a fast computer or a graphics card.",
-              "Can invent detail that is not on the screen: trust what it shows less.",
-              "Adds a delay of up to a few seconds to each picture on a small computer."),
-        warn="FoldNet runs a neural network on every picture. It needs PyTorch and a model file, "
-             "keeps the computer busy, and can show detail that is not there."),
+        pros=("A trained network takes noise out of the averaged picture: helps most when the "
+              "picture is weak and grainy.",
+              "Strength, Phase, invert and heat all work on the cleaned picture.",
+              "Needs no PyTorch: runs on small computers too."),
+        cons=("Little gain on a picture that is already strong and clean.",
+              "On a very weak picture it can get letters or digits wrong: trust it less there.",
+              "Keeps one core busy for a moment every few seconds (about 0.3 s on a PC, more on "
+              "a small computer); moving parts can lag behind a little.",
+              "Needs a model file, which does not come with rephos."),
+        warn="FoldNet cleans the averaged picture with a neural network every few seconds. It "
+             "helps most on weak pictures, keeps the computer busier, and on very weak ones it "
+             "can get letters wrong."),
 )
 BY_KEY = {o.key: o for o in OPTIONS}
 
@@ -92,10 +97,10 @@ class Options:
 
 
 def foldnet_model() -> Path | None:
-    """The FoldNet model file: REPHOS_FOLDNET, or foldnet.pt in ~/.local/share/rephos."""
+    """The FoldNet model file: REPHOS_FOLDNET, or foldnet.npz in ~/.local/share/rephos."""
     told = os.environ.get("REPHOS_FOLDNET")
     data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-    for p in ([Path(told)] if told else []) + [data / "rephos" / "foldnet.pt"]:
+    for p in ([Path(told)] if told else []) + [data / "rephos" / "foldnet.npz"]:
         if p.is_file():
             return p
     return None
@@ -103,9 +108,7 @@ def foldnet_model() -> Path | None:
 
 def foldnet_missing() -> str:
     """Why FoldNet can't run here, or an empty string."""
-    if importlib.util.find_spec("torch") is None:
-        return "FoldNet needs PyTorch, which is not installed on this computer."
     if foldnet_model() is None:
-        return ("FoldNet needs a model file: put it at ~/.local/share/rephos/foldnet.pt or name it "
+        return ("FoldNet needs a model file: put foldnet.npz in ~/.local/share/rephos, or name it "
                 "in REPHOS_FOLDNET.")
     return ""

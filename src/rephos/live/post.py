@@ -20,7 +20,7 @@ AGAIN_S = 10.0              # after the page changed, before the next round
 QUIET_S = 6.0               # after the radio came back: the tuner settles, its tone looks weaker
 STILL_S = 8.0               # averaged this long, and nothing moved: worth a round
 SURE = 0.5                  # folder quality worth a round
-RESTORE_EVERY_S = 1.0       # FoldNet at most this often
+CLEAN_EVERY_S = 3.0         # FoldNet cleans the average this often (it changes slowly)
 CHANGED = 0.03              # share of the page that started again: it is not the same page (noise
                             # alone restarts about 1 %)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
@@ -71,7 +71,7 @@ class Post:
         self.harmonic, self.freq = harmonic, freq_hz
         self.hopper = Hopper(source, freq_hz, cfg.rate_sps) if getattr(source, "can_hop", False) \
             else None
-        self.joiner, self.aligner, self.restorer = Worker(), Worker(), Worker()
+        self.joiner, self.aligner, self.cleaner = Worker(), Worker(), Worker()
         self.aligning = False
         self.blend = Blend()
         self.started = 0                            # rounds begun on this page
@@ -80,8 +80,8 @@ class Post:
         self.pending: np.ndarray | None = None      # joined, waiting for the page to settle again
         self.next_round = 0.0
         self.model = None
-        self.restored: np.ndarray | None = None
-        self.restored_at = -1e9
+        self.noise: np.ndarray | None = None         # what FoldNet last took away from the average
+        self.cleaned_at = -1e9
 
     def on(self, key: str) -> bool:
         if self.options is None:
@@ -155,12 +155,10 @@ class Post:
                     self.blend.take(*done[1])
                     self.drawn_at = -1e9
                     self.say(f"sharper picture: {self.blend.rounds} round(s) of 3 slices joined")
-        if self.blend.rounds and signal_t - self.drawn_at >= REDRAW_S:
-            self.joined = self.blend.picture(folder.picture())
-            self.drawn_at = signal_t
 
     def _forget(self) -> None:
         self.blend, self.joined, self.pending, self.started = Blend(), None, None, 0
+        self.drawn_at = -1e9
 
     def _join(self, slices, frame_hz: float) -> np.ndarray:
         cfg = self.cfg
@@ -170,44 +168,53 @@ class Post:
                 for s in slices[1:]]
         return join([first, *rest], cfg.v_total, per_line, cfg.rate_sps)
 
-    def view(self, raster_cols: int, origin: tuple[int, int]) -> np.ndarray:
-        """The joined picture, cut out like the live one (origin: in bins of the live raster)."""
+    @property
+    def joining(self) -> bool:
+        return self.blend.rounds > 0
+
+    def view(self, img: np.ndarray, origin: tuple[int, int], signal_t: float) -> np.ndarray:
+        """The live raster img with the joined detail, cut out like the live one (origin: in bins of
+        img)."""
         cfg = self.cfg
-        k = self.joined.shape[1] / raster_cols
+        if self.joined is None or signal_t - self.drawn_at >= REDRAW_S:
+            self.joined = self.blend.picture(img)
+            self.drawn_at = signal_t
+        k = self.joined.shape[1] / img.shape[1]
         # as the live view does it with finer(): bin x is at x * k, the cut starts half a bin early
         return active_view(self.joined, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
                            origin=(origin[0], int(round(origin[1] * k)) - int(k) // 2))
 
-    def restore(self, grey: np.ndarray, signal_t: float) -> np.ndarray:
-        """FoldNet's picture of `grey`, once there is one (it comes a little later), else grey."""
+    def clean(self, img: np.ndarray, signal_t: float) -> np.ndarray:
+        """img with FoldNet's cleaning, once there is one. FoldNet runs on its own thread every few
+        seconds; in between, what it took away from the average then is taken away from the
+        average now, so the picture still follows the screen."""
         if not self.on("foldnet"):
-            self.restored = None
-            return grey
-        if self.restorer.error is not None:
-            self.say(f"FoldNet failed: {self.restorer.error}")
-            self.restorer.error = None
+            self.noise = None
+            return img
+        if self.cleaner.error is not None:
+            self.say(f"FoldNet failed: {self.cleaner.error}")
+            self.cleaner.error = None
+            self.noise = None
             if self.options is not None:
                 self.options.set("foldnet", False)
-            return grey
-        out = self.restorer.take()
-        if out is not None:
-            self.restored = (np.clip(out, 0, 1) * 255).astype(np.uint8)
-        if self.restorer.idle and signal_t - self.restored_at >= RESTORE_EVERY_S:
-            self.restored_at = signal_t
-            strength = grey.astype(np.float32)[None] / 255
-            self.restorer.run(lambda: self._restore(strength, grey.shape[1]))
-        r = self.restored
-        return r if r is not None and r.shape == grey.shape else grey
+            return img
+        done = self.cleaner.take()
+        if done is not None:
+            self.noise = done
+        if self.cleaner.idle and signal_t - self.cleaned_at >= CLEAN_EVERY_S:
+            self.cleaned_at = signal_t
+            z = img.copy()
+            self.cleaner.run(lambda: self._noise(z))
+        n = self.noise
+        return img - n if n is not None and n.shape == img.shape else img
 
-    def _restore(self, strength: np.ndarray, width: int) -> np.ndarray:
+    def _noise(self, z: np.ndarray) -> np.ndarray:
         if self.model is None:
-            import torch
-
             from rephos.live.options import foldnet_model
-            from rephos.restore.foldnet import load_foldnet
-            self.model = load_foldnet(foldnet_model(), "cuda" if torch.cuda.is_available() else "cpu")
-        from rephos.restore.foldnet import restore_slices
-        return restore_slices(self.model, strength, self.cfg.width / strength.shape[2], width)
+            from rephos.restore.foldclean import load
+            self.model = load(foldnet_model())
+        from rephos.restore.foldclean import clean
+        return z - clean(self.model, z)
 
     def close(self) -> None:
         if self.hopper is not None:
