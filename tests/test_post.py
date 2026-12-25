@@ -573,3 +573,29 @@ def test_one_noisy_spot_does_not_count_as_a_moving_screen() -> None:
     o.ask("join")
     p.tick(Folder(), 30.0, 0.0, False)
     assert p.why == ""                     # nothing to wait for: the pass can begin
+
+
+def test_a_jolt_from_lost_samples_is_not_a_new_page() -> None:
+    """Live: lost samples put right reset 40 % of the page at once and cut the average from 30 s to
+    26 s on a still page; that ended the joined picture."""
+    class Folder:
+        locked, quality, seconds, resets, moving, layer, known, contrast = \
+            True, 0.9, 30.0, 0.0, 0.0, None, np.ones(4), 1.0
+        all_calm, follow, beats, LOOKS, slips = True, False, 100, 4, 0
+
+    said: list[str] = []
+    o = options.Options(remember=False)
+    p = post.Post(CFG, Stub(), 100e6, 1, o, said.append)
+    f = Folder()
+    p.tick(f, 30.0, 0.0, False)
+    p.blend.rounds = 1                               # as if a pass was joined
+    f.slips, f.resets, f.seconds = 1, 0.4, 26.5
+    p.tick(f, 30.1, 0.0, False)
+    f.resets = 0.0
+    for t in np.arange(30.2, 34.0, 0.1):
+        f.seconds += 0.1
+        p.tick(f, float(t), 0.0, False)
+    assert p.blend.rounds == 1 and not any("page changed" in s for s in said), said
+    f.seconds, f.resets = 0.5, 0.9                    # a real new page later still counts
+    p.tick(f, 34.1, 0.0, False)
+    assert any("page changed" in s for s in said), said
