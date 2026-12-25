@@ -23,6 +23,8 @@ SURE = 0.5                  # folder quality worth a round
 CLEAN_EVERY_S = 3.0         # FoldNet cleans the average this often (it changes slowly)
 STALE = 0.15                # the average changed this much since: FoldNet's last noise is not for it
 SHARE = 4.0                 # FoldNet waits this many times as long as it took
+FULL = 0.5                  # share of noise in a bin from which FoldNet's cleaning counts in full
+LITTLE = 0.05               # share of noise below which FoldNet is not run at all
 CHANGED = 0.03              # share of the page that started again: it is not the same page (noise
                             # alone restarts about 1 %)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
@@ -85,6 +87,7 @@ class Post:
         self.noise: np.ndarray | None = None         # what FoldNet last took away from the average
         self.noise_of: np.ndarray | None = None      # ... and that average
         self.noise_scale = 0.0
+        self.noise_share = 1.0                       # of each bin of the average (folder.locked)
         self.clean_every = CLEAN_EVERY_S
         self.cleaned_at = -1e9
 
@@ -105,6 +108,9 @@ class Post:
         """After every piece of signal: start a round, take what the threads finished, and forget the
         joined picture once the page changed."""
         folder.follow = self.on("follow")
+        if folder.locked:              # how much of each bin of the average is still noise
+            n2 = float(np.mean(1 / np.maximum(folder.known, 1e-30)))
+            self.noise_share = n2 / (n2 + folder.contrast + 1e-30)
         if self.hopper is None:
             return
         if self.hopper.busy:                    # nothing came from the band: no fade to act on
@@ -209,6 +215,9 @@ class Post:
             self.noise_scale = float(np.linalg.norm(self.noise_of - self.noise_of.mean()))
             # never more than about a quarter of one core, however slow the computer
             self.clean_every = max(CLEAN_EVERY_S, SHARE * took)
+        if self.noise_share < LITTLE:          # clean enough already: FoldNet would only smooth
+            self.noise = None
+            return img
         if self.cleaner.idle and signal_t - self.cleaned_at >= self.clean_every:
             self.cleaned_at = signal_t
             z = img.copy()
@@ -223,7 +232,8 @@ class Post:
             self.noise = None
             self.cleaned_at = -1e9               # find it again soon
             return img
-        return img - n
+        # all of it while the picture is young or weak, less and less as the average gets clean
+        return img - np.float32(min(1.0, self.noise_share / FULL)) * n
 
     def _noise(self, z: np.ndarray) -> np.ndarray:
         if self.model is None:
