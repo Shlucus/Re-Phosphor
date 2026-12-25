@@ -30,7 +30,7 @@ from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, unifor
 
 from rephos.live.folder import cu8_to_complex
 
-C_VERSION = 7
+C_VERSION = 8
 try:
     from rephos.live import _clear as compiled
     if getattr(compiled, "VERSION", 0) != C_VERSION:
