@@ -71,6 +71,16 @@ measured.
 Real colors, Brightness, Contrast, Sharpen and Less noise are laid out but do nothing yet. The same
 goes for Apply on the **Manual** tab.
 
+**Post** (post-processing) has a switch for each kind of processing that costs time or computer power.
+Click an underlined name to read its pros and cons. Turning one on asks first and says what it costs.
+The choice is remembered for the next start.
+
+| Switch | Starts | |
+|---|---|---|
+| Slice joining | on | while the page stands still, the radio listens 1 MHz below and above the band for 3 s each, about once a minute, and joins what it hears into a picture with finer detail across each line. The picture stops for about 7 s meanwhile. Needs a radio that can change frequency without stopping its stream: RTL-SDR (rtl_tcp) or SoapySDR. Measured at 1.5 ft on an 800x600 page: the headline matched the page 0.78 instead of 0.64 |
+| Motion following | on | scrolling and changed parts of the screen show up at once instead of smearing. Off: one long average everywhere, which costs less |
+| FoldNet | off | a trained network cleans the picture. Needs PyTorch and a model file at `~/.local/share/rephos/foldnet.pt` (or named in `REPHOS_FOLDNET`), and can show detail that is not there |
+
 Tab hides the strip, and `--no-sidebar` leaves it out.
 
 <img src="images/live-window-phase.png" width="783" alt="The live window with the phase view on: bright letters on a black page">

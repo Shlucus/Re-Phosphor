@@ -17,6 +17,10 @@ Everything below will be the first release, 0.1.0.
 - Picks frequency and gain again when the signal fades.
 - Window with a radio graph, clarity bars for every frequency, and controls for band, gain and averaging.
 - Phase view, heat colors and inverted colors.
+- Post tab with switches for slice joining, motion following and FoldNet. Each name shows its pros and
+  cons, and each switch asks before it turns on something costly.
+- Slice joining: on a still page the radio also listens just below and above the band, and the slices are
+  joined into a picture with finer detail across each line.
 - Calculates the values between two samples, so the picture has no blocks.
 - Averages faint pictures for up to two minutes.
 - Says so when the radio is unplugged or the page is empty, and follows a monitor that changes its mode.

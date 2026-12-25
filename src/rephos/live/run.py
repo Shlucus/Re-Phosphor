@@ -27,6 +27,7 @@ from rephos.live.folder import (
     to_gray8,
 )
 from rephos.live.phase import PhaseView
+from rephos.live.post import Post
 from rephos.live.scan import proven
 from rephos.live.sidebar import BINS, PIECES, Status
 from rephos.live.still import BlankingFinder, CarrierFinder, Notch
@@ -271,6 +272,9 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         log(f"taking out {len(notch.tones)} strong tone(s) of other devices")
     folder = ClearFolder(cfg.rate_sps, freq_hz, tone, finder.harmonic, cfg.h_total, cfg.v_total,
                          max_s)
+    say = getattr(sidebar, "say", None) or (lambda text: text and log(text))
+    post = Post(cfg, source, freq_hz, finder.harmonic, getattr(sidebar, "options", None), say)
+    folder.follow = post.on("follow")
     for x in heard:                   # what the tone was found in counts for the picture too
         folder.push(notch.clean(x))
     h_blank = 1 - cfg.width / cfg.h_total
@@ -293,16 +297,25 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         return phases.draw(last)
 
     def ridden():
-        """Everything up to the picture: read, decode, take out other devices, follow the tone."""
+        """Everything up to the picture: read, decode, take out other devices, follow the tone.
+        Samples heard beside the band for slice joining are left out of the picture."""
         nonlocal newest
+        at = 0
         for b in chunks:
             gap = getattr(source, "last_gap_bytes", 0)
             if gap:
                 folder.skip(gap // 2)
+            at += gap // 2
+            mine = post.route(b, at, gap // 2)
+            at += len(b) // 2
+            took = (len(b) + gap) / (2 * cfg.rate_sps)
+            if not mine:
+                folder.skip(len(b) // 2)
+                yield [], took, gap / (2 * cfg.rate_sps)
+                continue
             if sidebar is not None:
                 newest = cu8_to_complex(b[:2 * PIECES * BINS])
-            yield (folder.ride(notch.raw(b)), (len(b) + gap) / (2 * cfg.rate_sps),
-                   gap / (2 * cfg.rate_sps))
+            yield folder.ride(notch.raw(b)), took, gap / (2 * cfg.rate_sps)
 
     def alive_now() -> bool:
         return all([not hasattr(s, "poll") or s.poll() for s in sinks])
@@ -320,55 +333,61 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                 sidebar.say("nothing comes from the radio")
         return alive_now()
 
-    for pieces, took, gone in _ahead(ridden(), lambda: folder.locked, waiting):
-        t0 = came = time.monotonic()
-        folder.take(pieces)
-        signal_t += took
-        # as a share of the last ten seconds. What was missed before the first piece is no loss
-        lost += (gone / took - lost) * min(1.0, took / 10) if frames else 0.0
-        alive = alive_now()
-        img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
-        if img is not None:
-            if cfg.crop:
-                if crop is None or not folder.locked or not crop_locked or signal_t >= due_crop:
-                    if not crop_locked:        # before the lock every raster may start elsewhere
-                        crop = BlankingFinder(img.shape, h_blank, cfg.v_total - cfg.height)
-                        crop_locked = folder.locked
-                    crop.look(img)
-                    due_crop = signal_t + cfg.crop_every_s
-                y, x = crop.origin
-                last = active_view(finer(img, more), cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                                   origin=(y, x * more - more // 2))
-            else:
-                last = finer(img, more)
-            for s in sinks:
-                if hasattr(s, "redraw"):
-                    s.redraw = grey
+    try:
+        for pieces, took, gone in _ahead(ridden(), lambda: folder.locked, waiting):
+            t0 = came = time.monotonic()
+            folder.take(pieces)
+            signal_t += took
+            # as a share of the last ten seconds. What was missed before the first piece is no loss
+            lost += (gone / took - lost) * min(1.0, took / 10) if frames else 0.0
+            alive = alive_now()
             look = getattr(sidebar, "look", None)
-            g = grey(look is not None and look.phase, new=True)
-            if sidebar is not None:
-                sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost,
-                                      cfg.rate_sps, tone, newest,
-                                      proven(folder.detail, folder.looked_s) > 0 if folder.looks
-                                      else None))
-                if crop_locked and signal_t >= due_detail:
-                    due_detail = signal_t + DETAIL_S
-                    folder.look(lambda r, at=crop.origin: active_view(
-                        r, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at))
-            alive = all([s.show(g) for s in sinks]) and alive
-            frames += 1
-            due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
-        busy += time.monotonic() - t0
-        sys.stderr.write(f"\r[{signal_t:6.1f}s] {'locked   ' if folder.locked else 'searching'}  "
-                         f"sure {100 * folder.quality:3.0f}%  averaging {folder.seconds:4.1f} s  "
-                         f"dropped {getattr(source, 'dropped_s', 0.0):.1f}s  "
-                         f"cpu {100 * busy / max(time.monotonic() - wall, 1e-9):4.0f}%  "
-                         f"views {frames}   ")
-        sys.stderr.flush()
-        if not alive or (max_seconds is not None and signal_t >= max_seconds):
-            break
-        if stop is not None and stop(folder):
-            break
+            post.tick(folder, signal_t, folder.start.rider.tone if folder.locked else tone,
+                      look is not None and look.phase)
+            img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
+            if img is not None:
+                if cfg.crop:
+                    if crop is None or not folder.locked or not crop_locked or signal_t >= due_crop:
+                        if not crop_locked:        # before the lock every raster may start elsewhere
+                            crop = BlankingFinder(img.shape, h_blank, cfg.v_total - cfg.height)
+                            crop_locked = folder.locked
+                        crop.look(img)
+                        due_crop = signal_t + cfg.crop_every_s
+                    y, x = crop.origin
+                    last = post.view(img.shape[1], crop.origin) if post.joined is not None else \
+                        active_view(finer(img, more), cfg.width, cfg.height, cfg.h_total, cfg.v_total,
+                                    origin=(y, x * more - more // 2))
+                else:
+                    last = finer(img, more)
+                for s in sinks:
+                    if hasattr(s, "redraw"):
+                        s.redraw = grey
+                g = post.restore(grey(look is not None and look.phase, new=True), signal_t)
+                if sidebar is not None:
+                    sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost,
+                                          cfg.rate_sps, tone, newest,
+                                          proven(folder.detail, folder.looked_s) > 0 if folder.looks
+                                          else None))
+                    if crop_locked and signal_t >= due_detail:
+                        due_detail = signal_t + DETAIL_S
+                        folder.look(lambda r, at=crop.origin: active_view(
+                            r, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at))
+                alive = all([s.show(g) for s in sinks]) and alive
+                frames += 1
+                due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
+            busy += time.monotonic() - t0
+            sys.stderr.write(f"\r[{signal_t:6.1f}s] {'locked   ' if folder.locked else 'searching'}  "
+                             f"sure {100 * folder.quality:3.0f}%  averaging {folder.seconds:4.1f} s  "
+                             f"dropped {getattr(source, 'dropped_s', 0.0):.1f}s  "
+                             f"cpu {100 * busy / max(time.monotonic() - wall, 1e-9):4.0f}%  "
+                             f"views {frames}   ")
+            sys.stderr.flush()
+            if not alive or (max_seconds is not None and signal_t >= max_seconds):
+                break
+            if stop is not None and stop(folder):
+                break
+    finally:
+        post.close()
     sys.stderr.write("\n")
     return folder
 

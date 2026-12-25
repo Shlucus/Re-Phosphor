@@ -1,0 +1,258 @@
+"""Post-processing: the switches, slice joining from start to end, and what the live view does with
+them."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from scipy.signal import firwin, lfilter
+
+from rephos.live import clear, join, options
+from rephos.live.radio import Radio
+from rephos.live.run import LiveConfig, run_clear
+
+# a small screen, so that a whole round of joining takes a few seconds of simulated signal
+FS, HT, VT, W, HG, H = 100e3, 80, 50, 64, 40, 1000
+PCLK = HT * VT * 60.0 * (1 - 3e-6)
+CENTRE = H * PCLK + 20e3
+UP = 4                                   # the leak is made this much wider than the radio hears
+
+
+def page() -> np.ndarray:
+    s = np.zeros((HG, W))
+    s[5:35:4, 4:60] = 1                  # lines across
+    s[8:30, 10:12] = 1                   # bars 2, 1 and 3 pixels wide: finer than one sample
+    s[8:30, 20:21] = 1
+    s[8:30, 30:33] = 1
+    return s
+
+
+class Wide(Radio):
+    """The leak of `page` around the H-th multiple of the pixel clock, as a radio tuned anywhere
+    near it hears it: one stream, which hop() moves without a break."""
+
+    realtime = False
+
+    def __init__(self, can_hop: bool = True, noise: float = 0.35) -> None:
+        super().__init__(FS)
+        self.can_hop, self.noise = can_hop, noise
+        self.t, self.hops, self.zi = 0, [], np.zeros(94, complex)
+        self.taps = firwin(95, 0.84 / UP)
+        self.rng = np.random.default_rng(1)
+
+    def tune(self, freq_hz: float, gain_db: float) -> None:
+        self.freq_hz, self.gain_db = float(freq_hz), float(gain_db)
+
+    def hop(self, freq_hz: float) -> float:
+        self.freq_hz = float(freq_hz)
+        self.hops.append(self.freq_hz)
+        return 0.0
+
+    def chunks(self, nbytes: int):
+        img = page()
+        n = nbytes // 2
+        while True:
+            t = (np.arange(n * UP) + self.t * UP) / (FS * UP)
+            self.t += n
+            y, x = np.divmod(((t * PCLK + 77.7) % (HT * VT)).astype(np.int64), HT)
+            a = np.full(len(t), 0.3 + 0.2j)
+            on = (x < W) & (y < HG)
+            a[on] = np.where(img[y[on], x[on]] > 0, 1.0 - 0.4j, 0.35 + 0.15j)
+            z, self.zi = lfilter(self.taps, 1, a * np.exp(2j * np.pi * (((H * PCLK - self.freq_hz) * t)
+                                                                         % 1)), zi=self.zi)
+            out = z[::UP] + self.noise * (self.rng.standard_normal(n) + 1j * self.rng.standard_normal(n))
+            v = np.empty(2 * n, np.float32)
+            v[0::2], v[1::2] = out.real, out.imag
+            yield np.clip(np.round(v * 30 + 127.5), 0, 255).astype(np.uint8).tobytes()
+
+
+class Keep:
+    def __init__(self) -> None:
+        self.frames: list[np.ndarray] = []
+
+    def show(self, g: np.ndarray) -> bool:
+        self.frames.append(g)
+        return True
+
+
+CFG = LiveConfig(rate_sps=FS, pixel_clock_hz=HT * VT * 60.0, width=W, height=HG, h_total=HT, v_total=VT)
+
+
+def fine_bars(g: np.ndarray) -> float:
+    """How alike the thin bars in the picture g are to those on the page, pixel by pixel; the best
+    of a few pixels of shift, since where the picture starts across is not what is tested here."""
+    x = np.minimum((np.arange(W) * g.shape[1] / W).astype(np.int64), g.shape[1] - 1)
+    seen = g[10:28][:, x].astype(float).mean(0)
+    want = page()[10:28].mean(0)[6:36]
+    return max(float(np.corrcoef(np.roll(seen, k)[6:36], want)[0, 1]) for k in range(-4, 5))
+
+
+def test_options_start_as_said_and_are_remembered(tmp_path) -> None:
+    o = options.Options(tmp_path / "o")
+    assert (o.join, o.follow, o.foldnet) == (True, True, False)
+    o.set("join", False)
+    assert options.Options(tmp_path / "o").join is False
+    (tmp_path / "bad").write_text("not json")
+    assert options.Options(tmp_path / "bad").join is True
+    for o in options.OPTIONS:                   # what the sidebar shows
+        assert o.pros and o.cons and o.name
+
+
+def test_foldnet_says_what_is_missing(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.delenv("REPHOS_FOLDNET", raising=False)
+    assert options.foldnet_missing()
+    (tmp_path / "rephos").mkdir()
+    (tmp_path / "rephos" / "foldnet.pt").write_bytes(b"x")
+    assert options.foldnet_model() == tmp_path / "rephos" / "foldnet.pt"
+
+
+class Stub:
+    can_hop = True
+
+    def __init__(self) -> None:
+        self.freq_hz, self.hops = 100e6, []
+
+    def hop(self, f: float) -> float:
+        self.freq_hz = f
+        self.hops.append(f)
+        return 0.0
+
+
+def test_hopper_listens_below_and_above_then_comes_back() -> None:
+    radio, piece = Stub(), bytes(2 * 1000)
+    h = join.Hopper(radio, 100e6, 10e3, listen_s=0.3, settle_s=0.1)
+    assert h.route(piece, 0)                    # nothing asked for: all of it is the picture's
+    h.begin()
+    mine = [h.route(piece, 1000 * (i + 1)) for i in range(20)]
+    assert radio.hops == [100e6 - 4e3, 100e6 + 4e3, 100e6]
+    assert mine[:3] == [True] * 3 and not any(mine[3:12]) and all(mine[12:])
+    assert [s.freq_hz for s in h.slices] == [100e6, 100e6 - 4e3, 100e6 + 4e3]
+    assert [len(s.x) for s in h.slices] == [3000] * 3
+    assert h.slices[1].at - h.slices[0].at == 4000          # 3000 heard, 1000 settling
+
+
+def test_hopper_gives_up_a_round_with_lost_samples_and_on_stop() -> None:
+    radio, piece = Stub(), bytes(2 * 1000)
+    h = join.Hopper(radio, 100e6, 10e3, listen_s=0.3, settle_s=0.1)
+    h.begin()
+    for i in range(4):
+        h.route(piece, 1000 * i)                # centre heard, now below
+    h.route(piece, 9000, gap=500)
+    while h.busy:
+        h.route(piece, 0)
+    assert radio.freq_hz == 100e6 and h.slices is None
+    h.begin()
+    h.route(piece, 0)
+    h.stop()
+    h.route(piece, 0)
+    assert not h.busy and h.slices is None
+    h.begin()
+    for i in range(4):
+        h.route(piece, 1000 * i)
+    h.finish()                                  # the live view ends: back to where it was tuned
+    assert radio.freq_hz == 100e6
+
+
+def test_joined_picture_has_finer_detail_than_the_live_one() -> None:
+    radio = Wide(can_hop=False)
+    radio.tune(CENTRE, 0.0)
+    plain = Keep()
+    run_clear(CFG, radio, [plain], CENTRE, max_seconds=40.0, log=lambda m: None)
+    radio = Wide()
+    radio.tune(CENTRE, 0.0)
+    joined = Keep()
+    run_clear(CFG, radio, [joined], CENTRE, max_seconds=40.0, log=lambda m: None)
+    assert radio.hops[:3] == [CENTRE - 0.4 * FS, CENTRE + 0.4 * FS, CENTRE]
+    assert radio.freq_hz == CENTRE
+    wide = [g for g in joined.frames if g.shape[1] > plain.frames[-1].shape[1]]
+    assert len(wide) > 10
+    assert fine_bars(wide[-1]) > fine_bars(plain.frames[-1]) + 0.1
+
+
+def test_no_joining_when_it_is_off_or_the_radio_cannot_hop(monkeypatch) -> None:
+    class Off:
+        options = options.Options(remember=False)
+        look = None
+
+        def say(self, text):
+            pass
+
+        def status(self, s):
+            pass
+
+    Off.options.set("join", False)
+
+    class Window(Keep):
+        sidebar = Off()
+
+    radio = Wide()
+    radio.tune(CENTRE, 0.0)
+    run_clear(CFG, radio, [Window()], CENTRE, max_seconds=25.0, log=lambda m: None)
+    assert radio.hops == []
+
+
+def test_motion_following_off_skips_the_search_for_changes(monkeypatch) -> None:
+    def never(*_a):
+        raise AssertionError("looked for changes")
+
+    class Off:
+        options = options.Options(remember=False)
+        look = None
+
+        def say(self, text):
+            pass
+
+        def status(self, s):
+            pass
+
+    Off.options.set("follow", False)
+    Off.options.set("join", False)
+
+    class Window(Keep):
+        sidebar = Off()
+
+    monkeypatch.setattr(clear.ClearFolder, "_change", never)
+    monkeypatch.setattr(clear.ClearFolder, "_carry", never)
+    radio = Wide(can_hop=False)
+    radio.tune(CENTRE, 0.0)
+    folder = run_clear(CFG, radio, [Window()], CENTRE, max_seconds=8.0, log=lambda m: None)
+    assert folder.locked and not folder.follow
+
+
+@pytest.fixture
+def window():
+    pytest.importorskip("tkinter")
+    pytest.importorskip("PIL.ImageTk")
+    from rephos.live.io import TkSink
+
+    try:
+        w = TkSink(400, 300, sidebar=True)
+    except ConnectionError as e:             # no display
+        pytest.skip(str(e))
+    yield w
+    w.close()
+
+
+def test_switches_ask_before_turning_on_and_names_tell_pros_and_cons(window, monkeypatch) -> None:
+    bar = window.sidebar
+    bar.open("Post")
+    follow = options.BY_KEY["follow"]
+    bar.switch(follow)                          # on -> off at once
+    assert not bar.options.follow and bar.popup is None
+    bar.switch(follow)                          # off -> on: asks first
+    assert bar.popup is not None and not bar.options.follow
+    bar.popup_buttons[1].event_generate("<Button-1>")     # Cancel
+    window.poll()
+    assert bar.popup is None and not bar.options.follow
+    bar.switch(follow)
+    bar._answered(lambda: bar._set("follow", True))
+    assert bar.options.follow and bar.switches["follow"].cget("text") == "On"
+    bar.explain(options.BY_KEY["join"])
+    texts = [w.cget("text") for w in bar.popup.winfo_children() if w.winfo_class() == "Label"]
+    assert "1. Pros" in texts and "2. Cons" in texts
+    bar.close_popup()
+    monkeypatch.setattr("rephos.live.sidebar.foldnet_missing", lambda: "no PyTorch here")
+    bar.switch(options.BY_KEY["foldnet"])
+    assert len(bar.popup_buttons) == 1 and not bar.options.foldnet
+    bar.close_popup()
