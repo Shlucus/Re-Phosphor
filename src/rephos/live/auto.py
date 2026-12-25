@@ -100,6 +100,9 @@ class Watch:
             late = now - self.locked > max(self.LOCK_S, self.hold)
             return "no picture yet" if late else ""
         self.locked = now
+        if now < getattr(folder, "quiet_until", 0.0):   # the radio was listening beside the band
+            self.faint_since = self.poor_since = None
+            return ""
         rider = folder.start.rider
         strength = max(rider.level, 0.0) / max(rider.noise, 1e-30)
         if now - self.began < 3.0 or self.usual == 0.0:
