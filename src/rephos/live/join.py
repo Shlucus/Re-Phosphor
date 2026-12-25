@@ -335,6 +335,20 @@ class Hopper:
         self.busy = False
 
 
+TRIES = 3                           # places tried when a joined frame is put onto the live one
+
+
+def _peaks(x: np.ndarray, n: int) -> list[int]:
+    """Where x is highest, n places at least 3 apart (x wraps around)."""
+    out: list[int] = []
+    for i in np.argsort(x)[::-1][:64]:
+        if all(min(abs(int(i) - j), len(x) - abs(int(i) - j)) >= 3 for j in out):
+            out.append(int(i))
+            if len(out) == n:
+                break
+    return out
+
+
 def _untone(spec: np.ndarray, outer: np.ndarray, share: float) -> None:
     """Takes out, in place, single values that hold most of what lies beyond the live band: a page's
     detail spreads over many values, a stray tone (a clock nearby) sits on one and draws stripes."""
@@ -359,6 +373,8 @@ class Blend:
     # mostly noise (live at 1280x720: never worse, up to 0.07 better on the headline)
     ROWS = 0.13                     # of the rows of the frame
     TONE = 0.25                     # one value with this share of all a round adds is a stray tone
+    REFUSE = 0.6                    # a joined frame fitting the live one less is not put on it (live:
+                                    # right places 0.84-0.86, a wrong one 0.43-0.44)
 
     def __init__(self) -> None:
         self.sum: np.ndarray | None = None      # the joined frames' transforms, moved onto the live
@@ -412,23 +428,31 @@ class Blend:
         heard = lines[np.abs(lines) < nl / 2].astype(np.int64)
         near = np.zeros(nj)
         near[heard % nj] = np.abs(L[heard % nl]) ** 2
-        moved_by = int(np.argmax(np.real(np.fft.ifft(np.fft.fft(np.abs(J) ** 2)
-                                                     * np.conj(np.fft.fft(near))))))
-        J = np.roll(J, -moved_by)
+        match = np.real(np.fft.ifft(np.fft.fft(np.abs(J) ** 2) * np.conj(np.fft.fft(near))))
         both = np.abs(lines) < self.KEEP * nl / 2
         k = lines[both]
         at = k.astype(np.int64) % nl
-        c = L[at] * np.conj(J[both])
-        found = np.zeros(nl, complex)
-        found[at] = c
-        coarse = int(np.argmax(np.abs(np.fft.ifft(found))))
+        ll = float(np.vdot(L[at], L[at]).real)
+        # the strongest match is not always the right one (seen half a page off): the best few
+        # places are each tried, by how well the picture then fits
+        tried = None
+        for moved_by in _peaks(match, TRIES):
+            Jm = np.roll(J, -moved_by)
+            c = L[at] * np.conj(Jm[both])
+            found = np.zeros(nl, complex)
+            found[at] = c
+            fits = np.abs(np.fft.ifft(found)) * nl
+            jj = float(np.vdot(Jm[both], Jm[both]).real)
+            for coarse in _peaks(fits, TRIES):
+                a = fits[coarse] / np.sqrt(jj * ll + 1e-30)
+                if tried is None or a > tried[0]:
+                    tried = (a, Jm, c, jj, coarse)
+        _, J, c, jj, coarse = tried
         shifts = coarse + np.linspace(-0.5, 0.5, 21)
         sums = np.exp(2j * np.pi * np.outer(shifts, k) / nl) @ c
         best = int(np.argmax(np.abs(sums)))
-        jj = float(np.vdot(J[both], J[both]).real)
-        ll = float(np.vdot(L[at], L[at]).real)
         alike = float(np.abs(sums[best]) / np.sqrt(jj * ll + 1e-30))
-        if alike < 0.3:
+        if alike < self.REFUSE:
             return None
         gain = sums[best] / max(jj, 1e-30)
         moved = J * gain * np.exp(-2j * np.pi * lines * shifts[best] / nl)

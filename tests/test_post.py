@@ -310,8 +310,8 @@ def test_a_new_page_still_ends_the_joined_picture(monkeypatch) -> None:
 
 def test_join_now_says_what_it_waits_for_and_gives_up_on_a_faint_picture() -> None:
     class Folder:
-        locked, quality, seconds, resets, all_calm, layer, known, contrast = \
-            True, 0.3, 20.0, 0.0, True, None, np.ones(4), 1.0
+        locked, quality, seconds, resets, moving, layer, known, contrast = \
+            True, 0.3, 20.0, 0.0, 0.002, None, np.ones(4), 1.0
         follow = False
 
         def _settled(self) -> bool:
@@ -327,7 +327,7 @@ def test_join_now_says_what_it_waits_for_and_gives_up_on_a_faint_picture() -> No
         if t == 1:
             assert p.progress == "Too faint"
     assert any("too faint" in s for s in said) and p.progress == ""
-    f.quality, f.all_calm = 0.9, False
+    f.quality, f.moving = 0.9, 0.08
     o.ask("join")
     p.tick(f, 80.0, 0.0, False)
     assert p.progress == "Screen moving"
@@ -562,3 +562,20 @@ def test_a_joined_picture_is_cut_out_once() -> None:
     assert post.view(live, (2, 3), 0.5) is first              # nothing new to draw
     assert post.view(live, (2, 4), 0.5) is not first
     assert post.view(live, (2, 3), 5.0) is not first
+
+
+def test_one_noisy_spot_does_not_count_as_a_moving_screen() -> None:
+    """Live on a still page one tile in a few hundred kept flagging change; joining never began."""
+    class Folder:
+        locked, quality, seconds, resets, moving, layer, known, contrast = \
+            True, 0.9, 20.0, 0.0, 0.004, None, np.ones(4), 1.0
+        all_calm, follow = False, False
+
+        def _settled(self) -> bool:
+            return True
+
+    o = options.Options(remember=False)
+    p = post.Post(CFG, Stub(), 100e6, 1, o, lambda m: None)
+    o.ask("join")
+    p.tick(Folder(), 30.0, 0.0, False)
+    assert p.progress != "Screen moving"

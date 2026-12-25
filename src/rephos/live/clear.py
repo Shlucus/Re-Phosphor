@@ -122,6 +122,7 @@ class ClearFolder:
         self.held: list[np.ndarray] = []
         self.calm = np.ones((self.vt, self.nc), np.float32)      # 0 where it just changed
         self.all_calm = True
+        self.moving = 0.0                                         # share of the page changing now
         m = min(len(s.phase), len(s.full))
         full = list(s.full)[-m:]
         k = np.fft.fftfreq(self.n, 1 / self.n)
@@ -500,9 +501,11 @@ class ClearFolder:
             if not self.all_calm:
                 self.calm += 0.3 * (1 - self.calm)
                 self.all_calm = bool(self.calm.min() > 0.999)
+                self.moving = float((self.calm < 0.5).mean())
             return
         self.all_calm = False
         self.calm += 0.3 * ((since == 0)[self.tile_of] - self.calm)
+        self.moving = float((self.calm < 0.5).mean())
         since = since[self.tile_of]
         for n in self.SPANS:
             hit = since == n
