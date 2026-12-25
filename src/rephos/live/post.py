@@ -27,6 +27,7 @@ STRENGTH = (0.4, 0.75, 0.8, 0.85, 0.95, 1.0)
 LITTLE = 0.05               # share of noise below which FoldNet is not run at all
 CHANGED = 0.03              # share of the page that started again: it is not the same page (noise
                             # alone restarts about 1 %)
+CHANGED_S = 0.5             # ... for this long: a single beat may reach 5 % now and then
 REDRAW_S = 1.0              # the joined picture follows the live one this often
 AGREE = 0.8                 # how alike the two halves of the high slice must be for a pass to count:
                             # live, good passes 0.87-0.98; lost samples, noise bursts and a busy
@@ -85,6 +86,7 @@ class Post:
         self.blend = Blend()
         self.started = 0                            # rounds begun on this page
         self.skipped = 0                            # ... of them too noisy to keep
+        self.changed_at: float | None = None        # since when the page looks changed
         self.joined: np.ndarray | None = None       # the joined raster, on top of the live one
         self.cut: tuple | None = None               # where it was cut out, and that
         self.drawn_at = -1e9
@@ -129,6 +131,11 @@ class Post:
             self.noise_share = n2 / (n2 + folder.contrast + 1e-30)
         if self.hopper is None:
             return
+        if folder.resets <= CHANGED:
+            self.changed_at = None
+        elif self.changed_at is None:
+            self.changed_at = signal_t
+        changed = self.changed_at is not None and signal_t - self.changed_at >= CHANGED_S
         if self.hopper.busy:                    # nothing came from the band: no fade to act on
             folder.quiet_until = time.monotonic() + QUIET_S
         wanted = self.on("join") and not phase
@@ -149,7 +156,7 @@ class Post:
         if not self.hopper.busy and (float(self.on("join_listen_s")),
                                      float(self.on("join_step"))) != self.plan_of:
             self.hopper = self._hopper()                # times changed in Advanced settings
-        if self.blend.rounds and (not wanted or folder.resets > CHANGED):
+        if self.blend.rounds and (not wanted or changed):
             self._forget()
             self.next_round = signal_t + AGAIN_S
             if wanted:
@@ -173,7 +180,8 @@ class Post:
             if len(slices) == len(self.hopper.plan):
                 frame_hz = frame_rate(self.freq, tone_hz, self.harmonic, self.cfg.h_total,
                                       self.cfg.v_total)
-                self.joiner.run(lambda: self._join(slices, frame_hz))
+                n, blend = self.started, self.blend
+                self.joiner.run(lambda: (n, blend, *self._join(slices, frame_hz)))
             else:
                 self.skipped += 1
                 if self.started:
@@ -183,14 +191,14 @@ class Post:
                 self.say(f"slice joining failed: {w.error}")
                 w.error = None
         done = self.joiner.take()
-        if done is not None:
-            frame, agree = done
+        if done is not None and done[1] is self.blend:          # not from a page since changed
+            n, _, frame, agree = done
             if agree < AGREE:
                 self.skipped += 1
-                self.say(f"joining pass {self.started} skipped: too noisy ({agree:.2f})")
+                self.say(f"joining pass {n} skipped: too noisy ({agree:.2f})")
             else:
                 self.pending = frame
-        if self.pending is not None and folder.resets > CHANGED:
+        if self.pending is not None and changed:
             self.pending = None                 # the page changed while it was being joined
             self.say("page changed: back to the live picture")
         if self.pending is not None and still and self.aligner.idle:
@@ -208,7 +216,8 @@ class Post:
                 else:
                     self.blend.take(*done[1])
                     self.drawn_at = -1e9
-                    self.say(f"sharper picture: {self.blend.rounds} round(s) of 3 slices joined")
+                    n = self.blend.rounds
+                    self.say(f"sharper picture: {n} pass{'es' if n > 1 else ''} joined")
 
     def _forget(self) -> None:
         self.blend, self.joined, self.pending, self.started = Blend(), None, None, 0

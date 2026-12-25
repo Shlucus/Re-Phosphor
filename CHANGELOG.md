@@ -23,6 +23,8 @@ Everything below will be the first release, 0.1.0.
   joined into a picture with finer detail across each line.
 - Join now and Advanced settings on the Post tab: joining starts by hand (or Automatic), with its
   listening time, passes, waits and slice spacing set there and remembered.
+- After a joining pass, samples the radio lost while retuning are put right instead of being taken
+  for a new page, and a page change has to last half a second to end the joined picture.
 - Slice joining skips noisy passes, removes a stray tone, keeps only steady detail from the side
   slices, and shows its progress on the Join now button.
 - Less work for the same picture: fewer passes over the averages, a cheaper window, and slices joined

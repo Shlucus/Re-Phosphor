@@ -304,7 +304,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         """Everything up to the picture: read, decode, take out other devices, follow the tone.
         Samples heard beside the band for slice joining are left out of the picture."""
         nonlocal newest
-        at = 0
+        at, away = 0, False
         for b in chunks:
             gap = getattr(source, "last_gap_bytes", 0)
             if gap:
@@ -315,8 +315,12 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             took = (len(b) + gap) / (2 * cfg.rate_sps)
             if not mine:
                 folder.skip(len(b) // 2)
+                away = True
                 yield [], took, gap / (2 * cfg.rate_sps)
                 continue
+            if away:                      # back from beside the band
+                folder.expect_slip()
+                away = False
             if sidebar is not None:
                 newest = cu8_to_complex(b[:2 * PIECES * BINS])
             yield folder.ride(notch.raw(b)), took, gap / (2 * cfg.rate_sps)
