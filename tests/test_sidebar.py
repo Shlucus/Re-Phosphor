@@ -428,6 +428,20 @@ def test_colours_change_at_once_and_are_saved(window, tmp_path, monkeypatch) -> 
     assert bar.take() is None                        # nothing for the radio to do
 
 
+def test_the_window_shows_what_a_box_filter_gives(window) -> None:
+    from PIL import Image
+
+    rng = np.random.default_rng(1)
+    for shape in ((600, 200), (1080, 123), (30, 2000)):       # wider, lower, narrower
+        g = rng.integers(0, 256, shape, np.uint8)
+        window.show(g)
+        want = np.asarray(Image.fromarray(g).resize(window.size, Image.BOX))
+        assert (shown(window)[..., 0] == want).all()
+    picture = window._picture
+    window.show(g)                                            # the same one is not drawn again
+    assert window._picture is picture
+
+
 def test_phase_shows_at_once_and_keeps_the_colours(window) -> None:
     bar, asked = window.sidebar, []
     bar.show_as(phase=True)                          # before there is any picture

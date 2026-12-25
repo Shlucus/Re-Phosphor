@@ -25,6 +25,8 @@ Everything below will be the first release, 0.1.0.
   listening time, passes, waits and slice spacing set there and remembered.
 - Slice joining skips noisy passes, removes a stray tone, keeps only steady detail from the side
   slices, and shows its progress on the Join now button.
+- Less work for the same picture: fewer passes over the averages, a cheaper window, and slices joined
+  in less time and memory.
 - FoldNet in the live view runs with NumPy alone: it cleans the averaged picture every few seconds,
   before it is drawn. Off at first; needs a model file.
 - Calculates the values between two samples, so the picture has no blocks.

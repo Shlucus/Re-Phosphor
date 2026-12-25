@@ -19,7 +19,9 @@ import numpy as np
 from scipy.fft import fft, ifft
 
 from rephos.live.folder import cu8_to_complex
+from rephos.live.still import compiled
 
+ROW = 1000              # samples turned by the same phase
 PIECE_S = 0.5           # the tone's phase is followed piece by piece, it wanders a little
 MISS_LINES = 8          # how many frame-rate lines a tuning may miss the frequency asked for by
 SHIFT_BINS = 12         # how far slices of one stream may sit apart in time, in bins
@@ -29,8 +31,9 @@ RAMP = 0.08             # of the sample rate: weights fade out over this towards
 
 @dataclass
 class Slice:
-    """Samples heard at one tuning. at: number of the first sample in the stream, so that every
-    slice of one stream shares one clock."""
+    """Samples heard at one tuning, complex or as the radio sends them: (samples, 2) of 8-bit I and Q,
+    a quarter of the memory. at: number of the first sample in the stream, so that every slice of one
+    stream shares one clock."""
     freq_hz: float
     x: np.ndarray
     at: int = 0
@@ -51,12 +54,21 @@ class Spectrum:
     ppm: float = 0.0
 
 
+def _complex(x: np.ndarray) -> np.ndarray:
+    return x if np.iscomplexobj(x) else cu8_to_complex(x.ravel())
+
+
 def _offset(x: np.ndarray, rate: float, freq_hz: float, frame_hz: float, v_total: int) -> float:
     """How far (Hz) the comb sits from where the tuning says, within half a frame rate: the offset
     that puts the most power on the lines of the line rate and their frame-rate neighbours. Which
     line is which is told later (_label)."""
     n = len(x)
-    power = np.abs(fft(x)) ** 2
+    z = fft(_complex(x), overwrite_x=x.dtype == np.uint8)
+
+    def power(at: np.ndarray) -> np.ndarray:        # only a fifth of it is ever looked at
+        v = z[at]
+        return v.real ** 2 + v.imag ** 2
+
     d = rate / n
     line_hz = frame_hz * v_total
     lines = np.arange(np.ceil((freq_hz - EDGE * rate) / line_hz),
@@ -64,11 +76,11 @@ def _offset(x: np.ndarray, rate: float, freq_hz: float, frame_hz: float, v_total
     near = (lines[:, None] + np.arange(-3, 4)[None] * frame_hz).ravel()
     span = int(3000 / d)
     centre = np.round(lines / d).astype(np.int64)
-    ref = np.median(power[(centre[:, None] + np.arange(-span, span + 1)[None]) % n], axis=1)
+    ref = np.median(power((centre[:, None] + np.arange(-span, span + 1)[None]) % n), axis=1)
     ref = np.repeat(ref, 7)
     tries = np.arange(-frame_hz / 2, frame_hz / 2, d / 2)       # the comb repeats every frame_hz
     at = np.round((near[None] + tries[:, None]) / d).astype(np.int64) % n
-    score = np.minimum(power[at] / ref[None], 60).sum(1)
+    score = np.minimum(power(at) / ref[None], 60).sum(1)
     return float(tries[int(np.argmax(score))])
 
 
@@ -82,6 +94,25 @@ def _lock(v: np.ndarray, rounds: int = 10) -> tuple[np.ndarray, float]:
         ph = np.angle(np.einsum("ij,ij->i", v, np.conj(total[None] - u)))
     u = v * np.exp(-1j * ph)[:, None]
     return ph, float(np.sum(np.abs(u.sum(0)) ** 2) / np.sum(np.abs(u) ** 2) - 1)
+
+
+def _frame(x: np.ndarray, start: int, turn: float, per_frame: float, bins: int) -> np.ndarray:
+    """Average frame of a piece of signal, `bins` values. start: number of its first sample, turn: of
+    the signal per sample, in cycles, to be undone; per_frame: samples in a frame."""
+    n = len(x)
+    first = (turn * start) % 1
+    if compiled is not None and n % ROW == 0 and x.dtype in (np.uint8, np.complex64):
+        fine = np.exp(-2j * np.pi * turn * np.arange(ROW)).astype(np.complex64)
+        coarse = np.exp(-2j * np.pi * ((first + turn * ROW * np.arange(n // ROW)) % 1))
+        total, seen = np.zeros(bins, np.complex64), np.zeros(bins, np.int32)
+        compiled.comb(np.ascontiguousarray(x), total, seen, fine, coarse.astype(np.complex64),
+                      min((start / per_frame) % 1.0 * bins, bins - 1e-6), bins / per_frame)
+        return total / np.maximum(seen, 1)
+    j = np.arange(n)
+    y = _complex(x) * np.exp(-2j * np.pi * (first + turn * j)).astype(np.complex64)
+    where = np.minimum((((j + start) / per_frame) % 1.0 * bins).astype(np.int64), bins - 1)
+    total = np.bincount(where, y.real, bins) + 1j * np.bincount(where, y.imag, bins)
+    return total / np.maximum(np.bincount(where, None, bins), 1)
 
 
 def _trust(line: np.ndarray, s1: np.ndarray, s2: np.ndarray, f: np.ndarray, v_total: int,
@@ -113,16 +144,8 @@ def spectrum(sl: Slice, rate: float, frame_hz: float, v_total: int, per_line: in
     car = near_line * frame_hz - sl.freq_hz          # puts the comb on whole values
     car += _offset(sl.x, rate, sl.freq_hz, frame_hz, v_total)
     n = int(PIECE_S * rate)
-    j = np.arange(n)
-    turn = np.exp(-2j * np.pi * car / rate * j).astype(np.complex64)
-    pieces = []
-    for b in range(0, len(sl.x) - n + 1, n):
-        start = sl.at + b
-        y = sl.x[b:b + n] * (turn * np.complex64(np.exp(-2j * np.pi * ((car / rate * start) % 1))))
-        where = np.minimum((((j + start) / p) % 1.0 * m_all).astype(np.int64), m_all - 1)
-        total = np.bincount(where, y.real, m_all) + 1j * np.bincount(where, y.imag, m_all)
-        pieces.append(fft(total / np.maximum(np.bincount(where, None, m_all), 1)))
-    z = np.array(pieces)
+    z = np.array([fft(_frame(sl.x[b:b + n], sl.at + b, car / rate, p, m_all).astype(np.complex128))
+                  for b in range(0, len(sl.x) - n + 1, n)])
     k = np.round(np.fft.fftfreq(m_all, 1 / m_all)).astype(np.int64)
     f = k * frame_hz
     # a tuning misses by a few lines of the comb (tuner steps): the strongest lines are those of the
@@ -188,7 +211,13 @@ def _place(fixed: Spectrum, sl: Spectrum, per_frame: int, centre: int) -> Spectr
     top = reach[int(np.argmax(rough[reach]))]
     t0 = (top if top < len(rough) // 2 else top - len(rough)) / up
     tries = t0 + np.arange(-0.5, 0.501, 0.02)
-    fit = np.exp(-2j * np.pi * np.outer(tries, k) / per_frame) @ x
+    # every try turns each value a little further than the one before
+    turned, further = (np.exp(-2j * np.pi * k * by / per_frame) for by in (tries[0], 0.02))
+    turned *= x
+    fit = np.empty(len(tries), np.complex128)
+    for n in range(len(tries)):
+        fit[n] = turned.sum()
+        turned *= further
     best = int(np.argmax(np.abs(fit)))
     t, phase = tries[best], np.angle(fit[best])
     step = np.exp(1j * phase + 2j * np.pi * (sl.line - centre) * t / per_frame)
@@ -285,7 +314,7 @@ class Hopper:
             return True
         if not self.keep:
             self.since = at
-        self.keep.append(cu8_to_complex(b))
+        self.keep.append(np.frombuffer(b, np.uint8).reshape(-1, 2))
         mine = self.part == 0
         if sum(map(len, self.keep)) >= self.listen:
             self.done.append(Slice(self.plan[self.part], np.concatenate(self.keep)[:self.listen],
@@ -335,6 +364,22 @@ class Blend:
         self.sum: np.ndarray | None = None      # the joined frames' transforms, moved onto the live
         self.rounds = 0
         self.shape: tuple[int, int] | None = None
+        self.ready: tuple | None = None         # see _outer()
+
+    def _outer(self, nl: int) -> tuple[np.ndarray, ...]:
+        """What picture() needs of the rounds so far, the same for every live raster of nl values."""
+        if self.ready is None or self.ready[0] != nl:
+            nj = self.sum.size
+            lines = self._lines(nj)
+            a = np.abs(lines) / (nl / 2)
+            w = np.clip((self.EDGE - a) / (self.EDGE - self.KEEP), 0.0, 1.0)
+            inside = a < self.EDGE
+            v = self.shape[0]
+            joined = self.sum / self.rounds * (np.abs((lines + v // 2) % v - v // 2)
+                                               <= self.ROWS * v)
+            self.ready = (nl, joined * (1 - w), inside, lines[inside].astype(np.int64) % nl,
+                          joined[inside], w[inside])
+        return self.ready[1:]
 
     def _lines(self, n: int) -> np.ndarray:
         return np.fft.fftfreq(n, 1.0 / n)        # line of the comb at each place of a transform
@@ -348,7 +393,7 @@ class Blend:
         """Adds a round that align() moved into place."""
         self.sum = moved if self.sum is None else self.sum + moved
         self.rounds += 1
-        self.shape = shape
+        self.shape, self.ready = shape, None
         return alike
 
     def align(self, frame: np.ndarray, live: np.ndarray
@@ -392,19 +437,10 @@ class Blend:
 
     def picture(self, live: np.ndarray) -> np.ndarray:
         """The live raster as fine as the joined frames, with what only they heard added."""
-        nl = live.size
-        nj = self.sum.size
-        lines = self._lines(nj)
-        a = np.abs(lines) / (nl / 2)
-        w = np.clip((self.EDGE - a) / (self.EDGE - self.KEEP), 0.0, 1.0)
-        inside = a < self.EDGE
-        L = np.fft.fft(live.ravel())
-        at = lines[inside].astype(np.int64) % nl
-        v = self.shape[0]
-        joined = self.sum / self.rounds * (np.abs((lines + v // 2) % v - v // 2) <= self.ROWS * v)
+        outer, inside, at, joined, w = self._outer(live.size)
+        L = np.fft.fft(live.ravel())[at]
         # the live phase may have turned a little since: put the joined part back onto it
-        turn = np.vdot(joined[inside], L[at])
-        turn = turn / abs(turn) if abs(turn) > 0 else 1.0
-        out = joined * (1 - w) * turn
-        out[inside] += L[at] * w[inside]
-        return (np.fft.ifft(out) * (nj / nl)).astype(np.complex64).reshape(self.shape)
+        turn = np.vdot(joined, L)
+        out = outer * (turn / abs(turn) if abs(turn) > 0 else 1.0)
+        out[inside] += L * w
+        return (np.fft.ifft(out) * (out.size / live.size)).astype(np.complex64).reshape(self.shape)
