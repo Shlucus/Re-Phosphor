@@ -377,6 +377,30 @@ def test_blanking_is_not_lost_on_a_plain_page():
         assert finder.look(raster(page)) == (100, 7)
 
 
+def test_the_picture_start_does_not_flip_between_two_about_equal_places() -> None:
+    """Live at 594 MHz the picture went 4 bins sideways and back every few seconds: part of the
+    blanking was no more even than a plain margin beside it."""
+    rng = np.random.default_rng(3)
+    page = rng.random((HGT, 50)).astype(complex)
+    page[:, :4] = 0.4 + 0.3j            # a plain margin as even as the blanking
+    finder = still.BlankingFinder((VT, 66), 1 - W / HT, VT - HGT)
+    seen = set()
+    for i in range(30):
+        r = np.full((VT, 66), 0.4 + 0.3j, np.complex64)
+        r[:HGT, :50] = page
+        # the start of the blanking now and then busy (sound), now and then not
+        r[:, 62:] += (0.5 if i % 3 else 0.05) * (rng.random((VT, 4)) - 0.5)
+        r += 0.02 * (rng.standard_normal(r.shape) + 1j * rng.standard_normal(r.shape))
+        seen.add(finder.look(r))
+    assert len(seen) == 1, seen
+    moved = np.roll(np.full((VT, 66), 0.4 + 0.3j, np.complex64), 0, 0)
+    moved[:HGT, :50] = rng.random((HGT, 50))
+    moved = np.roll(moved, (0, 20), (0, 1))  # the raster really moved: the start follows
+    for _ in range(10):
+        at = finder.look(moved + 0.02 * rng.standard_normal(moved.shape))
+    assert at == (0, 20)
+
+
 def test_following_ends_when_nothing_matches_at_all(monkeypatch):
     folder, _ = run(leak(3, 0))
     folder.layer, folder.speed = (folder.sum, folder.known), np.array([5.0, 0.0])

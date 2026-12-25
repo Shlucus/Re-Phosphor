@@ -568,6 +568,8 @@ class BlankingFinder:
     but it does not stay, so the evidence of the last looks is added up."""
 
     KEEP = 0.8                         # of the evidence so far, per look
+    SURER = 0.25                       # a new place must beat the one in use by this share of how
+                                       # much better than a usual place it is
 
     def __init__(self, shape: tuple[int, int], h_blank: float, v_blank: int) -> None:
         vt, nc = shape
@@ -591,7 +593,14 @@ class BlankingFinder:
         y, x = np.unravel_index(int(self.against.argmin()), raster.shape)
         near = max(2, raster.shape[0] // 300), max(1, round(0.02 * raster.shape[1]))
         if self.origin is None or abs(y - self.origin[0]) > near[0] or abs(x - self.origin[1]) > near[1]:
-            self.origin = int(y), int(x)       # else it is the same place, and should not tremble
+            # else it is the same place, and should not tremble. A place about as good as the one
+            # in use is not taken either: live, part of the blanking (where sound may be sent)
+            # was no more even than a plain margin on the page, and the picture went 4 bins
+            # sideways and back every few seconds
+            best = float(self.against[y, x])
+            if self.origin is None or (float(self.against[self.origin]) - best
+                                       > self.SURER * (float(np.median(self.against)) - best)):
+                self.origin = int(y), int(x)
         return self.origin
 
 
