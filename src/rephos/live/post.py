@@ -29,8 +29,9 @@ CHANGED = 0.03              # share of the page that started again: it is not th
                             # alone restarts about 1 %)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
 AGREE = 0.8                 # how alike the two halves of the high slice must be for a pass to count:
-                            # live, good passes 0.87-0.97; lost samples, noise bursts and a busy
-                            # graphics card nearby 0.46-0.76
+                            # live, good passes 0.87-0.98; lost samples, noise bursts and a busy
+                            # graphics card nearby mostly 0.46-0.80 (one 0.89 got through). How
+                            # alike they are also falls with a weaker signal: no higher than this
 
 
 def _low_priority() -> None:
@@ -175,7 +176,8 @@ class Post:
                 self.joiner.run(lambda: self._join(slices, frame_hz))
             else:
                 self.skipped += 1
-                self.say(f"joining pass {self.started} skipped: the radio lost samples")
+                if self.started:
+                    self.say(f"joining pass {self.started} skipped: the radio lost samples")
         for w in (self.joiner, self.aligner):
             if w.error is not None:
                 self.say(f"slice joining failed: {w.error}")
