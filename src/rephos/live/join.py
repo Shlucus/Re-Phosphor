@@ -373,12 +373,15 @@ class Blend:
     # mostly noise (live at 1280x720: never worse, up to 0.07 better on the headline)
     ROWS = 0.13                     # of the rows of the frame
     TONE = 0.25                     # one value with this share of all a round adds is a stray tone
+    DOUBT = 1.0                     # added to what the rounds are worth: one noisy round alone shows
+                                    # only part of its detail (halves alike 0.5 = worth 1: half of it)
     REFUSE = 0.6                    # a joined frame fitting the live one less is not put on it (live:
                                     # right places 0.84-0.86, a wrong one 0.43-0.44)
 
     def __init__(self) -> None:
         self.sum: np.ndarray | None = None      # the joined frames' transforms, moved onto the live
         self.rounds = 0
+        self.weight = 0.0                       # what all rounds are worth together (see take())
         self.shape: tuple[int, int] | None = None
         self.ready: tuple | None = None         # see _outer()
 
@@ -391,11 +394,17 @@ class Blend:
             w = np.clip((self.EDGE - a) / (self.EDGE - self.KEEP), 0.0, 1.0)
             inside = a < self.EDGE
             v = self.shape[0]
-            joined = self.sum / self.rounds * (np.abs((lines + v // 2) % v - v // 2)
+            joined = self.sum / (self.weight + self.DOUBT) * (np.abs((lines + v // 2) % v - v // 2)
                                                <= self.ROWS * v)
             self.ready = (nl, joined * (1 - w), inside, lines[inside].astype(np.int64) % nl,
                           joined[inside], w[inside])
         return self.ready[1:]
+
+    @staticmethod
+    def worth(agree: float) -> float:
+        """What a round whose high slice's halves were alike by agree is worth."""
+        a = min(max(agree, 0.0), 0.98)
+        return a / (1 - a)
 
     def _lines(self, n: int) -> np.ndarray:
         return np.fft.fftfreq(n, 1.0 / n)        # line of the comb at each place of a transform
@@ -405,9 +414,14 @@ class Blend:
         found = self.align(frame, live)
         return None if found is None else self.take(*found)
 
-    def take(self, moved: np.ndarray, alike: float, shape: tuple[int, int]) -> float:
-        """Adds a round that align() moved into place."""
-        self.sum = moved if self.sum is None else self.sum + moved
+    def take(self, moved: np.ndarray, alike: float, shape: tuple[int, int],
+             agree: float = 0.95) -> float:
+        """Adds a round that align() moved into place. agree: how alike the halves of its high slice
+        were. A round counts by how clean it is: halves alike by a share a mean a signal to noise of
+        about a / (1 - a), so a noisy round counts for less instead of being lost."""
+        w = self.worth(agree)
+        self.sum = moved * w if self.sum is None else self.sum + moved * w
+        self.weight += w
         self.rounds += 1
         self.shape, self.ready = shape, None
         return alike

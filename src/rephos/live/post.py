@@ -37,10 +37,10 @@ SAME_PAGE = 0.7             # detail this alike to when joining began: still the
 SLIP_S = 3.0                # after lost samples were put right, only a lost average means a new page
 MOSTLY = 0.3                # ... or this much of it at once: a new page (the average starts over)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
-AGREE = 0.8                 # how alike the two halves of the high slice must be for a pass to count:
-                            # live, good passes 0.87-0.98; lost samples, noise bursts and a busy
-                            # graphics card nearby mostly 0.46-0.80 (one 0.89 got through). How
-                            # alike they are also falls with a weaker signal: no higher than this
+AGREE = 0.6                 # how alike the two halves of the high slice must be for a pass to count
+                            # at all (live, good passes 0.87-0.98; lost samples or a busy graphics
+                            # card nearby 0.39-0.57). Above it a pass counts by how clean it is
+                            # (Blend.take): 0.8 used to throw every pass away on a weaker signal
 
 
 def _low_priority() -> None:
@@ -105,6 +105,7 @@ class Post:
         self.cut: tuple | None = None               # where it was cut out, and that
         self.drawn_at = -1e9
         self.pending: np.ndarray | None = None      # joined, waiting for the page to settle again
+        self.pending_agree = self.aligned_agree = 1.0   # how clean that pass was
         self.next_round = 0.0
         self.model = None
         self.noise: np.ndarray | None = None         # what FoldNet last took away from the average
@@ -267,11 +268,13 @@ class Post:
                 self.say(f"joining pass {n} skipped: too noisy ({agree:.2f})")
             else:
                 self.pending = frame
+                self.pending_agree = agree
         if self.pending is not None and changed:
             self.pending = None                 # the page changed while it was being joined
             self.say("page changed: back to the live picture")
         if self.pending is not None and still and self.aligner.idle:
             frame, self.pending, blend = self.pending, None, self.blend
+            self.aligned_agree = self.pending_agree
             live = folder.picture().copy()
             self.aligner.run(lambda: (blend, blend.align(frame, live)))
             self.aligning = True
@@ -283,7 +286,7 @@ class Post:
                     self.skipped += 1
                     self.say("slice joining: the slices did not fit, live picture kept")
                 else:
-                    self.blend.take(*done[1])
+                    self.blend.take(*done[1], agree=self.aligned_agree)
                     self.drawn_at = -1e9
                     n = self.blend.rounds
                     self.say(f"sharper picture: {n} pass{'es' if n > 1 else ''} joined")

@@ -32,6 +32,8 @@ Everything below will be the first release, 0.1.0.
 - Joining ends only when the page looks different from when it began, checked a few seconds after a
   change is seen, and the picture no longer jumps sideways between two about equal starting places.
 - Slice spacing now goes up to 70 % and starts at 60 %, which gave the finest detail on real pages.
+- A somewhat noisy joining pass counts for less instead of being skipped; only really bad ones are
+  skipped, so a weaker signal still gets joined.
 - Less work for the same picture: fewer passes over the averages, a cheaper window, and slices joined
   in less time and memory.
 - FoldNet in the live view runs with NumPy alone: it cleans the averaged picture every few seconds,
