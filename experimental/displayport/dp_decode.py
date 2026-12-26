@@ -70,7 +70,7 @@ def _positions(iq, mode, fs, freq, ppm, starts, blocks, pool):
 
 
 def find_scrambler(
-    iq, mode: Mode, fs: float, freq: float, pool, blocks: int = 8, ppm_range=60, log=print
+    iq, mode: Mode, fs: float, freq: float, pool, blocks: int = 8, ppm_range=60, centre=0.0, log=print
 ):
     """(clock error in ppm, first reset modulo the sequence length, samples between resets, clarity)."""
     _, period = _template(mode, fs, freq, 0.0)
@@ -78,7 +78,7 @@ def find_scrambler(
     few = starts[:: max(1, len(starts) // 24)][:24]
     ppm = max(
         (np.median(_positions(iq, mode, fs, freq, p, few, blocks, pool)[0][:, 1]), p)
-        for p in np.arange(-ppm_range, ppm_range + 1, 2.0)
+        for p in np.arange(-ppm_range, ppm_range + 1, 2.0) + centre
     )[1]
     got, period = _positions(iq, mode, fs, freq, ppm, starts, blocks, pool)
     pos, middle = got[:, 0], starts + period * blocks / 2
@@ -158,7 +158,7 @@ class Decoder:
         far better than timing: without it the phase can't be averaged."""
         period, home, best = PERIOD / self.rate * self.fs, self.first, (0.0, 0, 0.0)
         pick = np.unique(np.linspace(4, int((len(self.iq) - home) / self.reset) - 5, 8).astype(int))
-        for m in range(-3, 4):
+        for m in range(-6, 7):
             self.first, power = home + m * period, 0.0
             for v in map(self._symbols, pick):
                 if v is None:
@@ -170,6 +170,30 @@ class Decoder:
                 best = (power.max(), m, fft.fftfreq(n, self.step / self.rate)[power.argmax()])
         self.first = home + best[1] * period
         self._set_clock(self.ppm + best[2] / self.freq * 1e6)
+
+    def swing_error(self, rate: float, start: float, pool, bins: int = 48) -> np.ndarray:
+        """Phase left over at each point of a clock swing, averaged over the recording (radians)."""
+
+        def one(n):
+            v = self._symbols(n)
+            if v is None:
+                return 0
+            zero = self._match(v, 0) * self.pilot
+            slow = np.convolve(
+                np.add.reduceat(zero, np.arange(0, len(zero), self.step)),
+                np.hanning(self.smooth + 2)[1:-1],
+                "same",
+            )
+            turn = np.interp(self.k, (np.arange(len(slow)) + 0.5) * self.step, np.unwrap(np.angle(slow)))
+            zero = zero * np.exp(-1j * turn)
+            at = (
+                (self.first + n * self.reset + self.k * (self.fs / self.rate)) * rate / self.fs + start
+            ) % 1
+            bin_ = (at * bins).astype(int) % bins
+            return np.bincount(bin_, zero.real, bins) + 1j * np.bincount(bin_, zero.imag, bins)
+
+        count = int((len(self.iq) - self.first) / self.reset) + 1
+        return np.angle(sum(pool.map(one, range(0, count, max(1, count // 160)))))
 
     def picture(self, pool, shift: int = 0) -> np.ndarray:
         """(height, width) picture: high = like white, low = like black, middle = any other colour.
@@ -225,6 +249,14 @@ def main() -> None:
     )
     ap.add_argument("--link", type=float, default=1.62e9, help="bits per second on each lane")
     ap.add_argument("--lanes", type=int, default=1, choices=(1, 2, 4))
+    ap.add_argument(
+        "--spread",
+        type=float,
+        nargs="?",
+        const=-2500.0,
+        metavar="PPM",
+        help="the link clock is spread; its mean error in ppm (dp_find.py shows it)",
+    )
     ap.add_argument("--blocks", type=int, default=8, help="scrambler periods per look, more if weak")
     ap.add_argument("--smooth", type=float, default=1.5, help="blur of the saved picture, in pixels")
     ap.add_argument("--workers", type=int, default=4)
@@ -237,9 +269,26 @@ def main() -> None:
     mode = Mode(int(w), int(h), int(ht), int(vt), float(clock), a.link, a.lanes)
     iq = load(a.recording)
     with ThreadPoolExecutor(a.workers) as pool:
-        ppm, first, reset, _ = find_scrambler(iq, mode, a.fs, a.freq, pool, a.blocks)
+        swing, centre = None, 0.0
+        if a.spread is not None:
+            from dp_find import unspread
+
+            swing = unspread(
+                iq, a.fs, a.freq, a.link, mode.pixel_clock / mode.h_total, pool, a.spread or 1e-9
+            )
+            print(
+                f"clock swing: {swing.rate:.2f} times a second, {swing.depth:.2%} deep, "
+                f"mean {swing.mean_ppm:+.0f} ppm, clarity {swing.clarity:.1f}"
+            )
+            iq, centre = swing.remove(iq, a.fs, a.freq), round(swing.mean_ppm)
+        reach = 60 if swing is None else 700
+        ppm, first, reset, _ = find_scrambler(iq, mode, a.fs, a.freq, pool, a.blocks, reach, centre)
         d = Decoder(iq, mode, a.fs, a.freq, ppm, first, reset)
         d.align()
+        if swing is not None:
+            from dp_spread import polish
+
+            polish(d, swing, pool)
         print(f"clock from the carrier: {d.ppm:+.2f} ppm")
         for name, shift in ((a.out, 0), (a.out.with_stem(a.out.stem + "_control"), 5000)):
             p = gaussian_filter(d.picture(pool, shift), a.smooth)
