@@ -80,6 +80,7 @@ class Keep:
         return True
 
 
+STEP = float(options.SETTING["join_step"].start)   # slice spacing as it starts
 CFG = LiveConfig(rate_sps=FS, pixel_clock_hz=HT * VT * 60.0, width=W, height=HG, h_total=HT, v_total=VT)
 
 
@@ -218,7 +219,8 @@ def test_joined_picture_has_finer_detail_than_the_live_one() -> None:
     run_clear(CFG, radio, [plain], CENTRE, max_seconds=40.0, log=lambda m: None)
     radio = Wide()
     radio.tune(CENTRE, 0.0)
-    joined = framed(Bar(join_mode="Automatic"))
+    # the simulated leak fades fast beside the band: slices nearer to it stay clean enough here
+    joined = framed(Bar(join_mode="Automatic", join_step=0.4))
     run_clear(CFG, radio, [joined], CENTRE, max_seconds=40.0, log=lambda m: None)
     assert radio.hops[:3] == [CENTRE - 0.4 * FS, CENTRE + 0.4 * FS, CENTRE]
     assert radio.freq_hz == CENTRE
@@ -239,7 +241,7 @@ def test_joining_works_in_the_phase_view_too() -> None:
     w = framed(bar)
     run_clear(CFG, radio, [w], CENTRE, max_seconds=30.0, log=lambda m: None)
     assert not any("turn on" in t for t in bar.said)
-    assert radio.hops == [CENTRE - 0.4 * FS, CENTRE + 0.4 * FS, CENTRE]
+    assert radio.hops == [CENTRE - STEP * FS, CENTRE + STEP * FS, CENTRE]
 
 
 def test_manual_joining_waits_for_join_now_and_follows_the_settings() -> None:
@@ -515,7 +517,7 @@ def test_advanced_settings_change_and_remember(window) -> None:
     bar.nudge(gap, 1)                                    # does nothing in Manual: shown off
     assert bar.options.join_between_s == 15.0
     assert bar.setting_shown["join_between_s"].cget("fg") != bar.setting_shown["join_rounds"].cget("fg")
-    assert bar.setting_shown["join_step"].cget("text") == "40 %"
+    assert bar.setting_shown["join_step"].cget("text") == "60 %"
     bar.set_setting(options.SETTING["join_mode"], "Automatic")
     bar.nudge(gap, 1)
     assert bar.options.join_between_s == 20.0
