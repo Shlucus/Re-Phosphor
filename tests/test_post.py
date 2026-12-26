@@ -639,3 +639,22 @@ def test_joining_ends_only_when_the_page_looks_different() -> None:
         p.tick(f, float(t), 0.0, False)
         f.resets, f.seconds = 0.0, f.seconds + 0.1
     assert any("page changed" in s for s in said), said
+
+
+def test_a_noisy_pass_counts_for_less_instead_of_being_lost() -> None:
+    """Lucas: every pass was skipped as too noisy on a weaker signal. Passes now count by how clean
+    their high slice was; only really bad ones (lost samples, a busy graphics card) are skipped."""
+    assert post.AGREE <= 0.6
+    rng = np.random.default_rng(6)
+    truth = rng.standard_normal(400) + 1j * rng.standard_normal(400)
+    clean = truth + 0.1 * rng.standard_normal(400)
+    noisy = truth + 2.0 * rng.standard_normal(400)
+    even, weighted = join.Blend(), join.Blend()
+    for b, a in ((even, 0.95), (weighted, 0.95)):
+        b.take(clean, 1.0, (20, 20), agree=a)
+    even.take(noisy, 1.0, (20, 20), agree=0.95)       # as if it were as clean as the first
+    weighted.take(noisy, 1.0, (20, 20), agree=0.65)
+    def err(b):
+        return float(np.abs(b.sum / (b.weight + b.DOUBT) - truth).mean())
+    assert err(weighted) < err(even)
+    assert join.Blend.worth(0.95) > 5 * join.Blend.worth(0.65)
