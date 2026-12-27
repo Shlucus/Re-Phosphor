@@ -478,3 +478,17 @@ def test_a_new_page_after_a_retune_is_taken_after_a_few_beats():
         folder.bursts.append(folder.bursts[-1])
         folder._beat(other * float(np.abs(folder.shown).mean()), folder.usual, lock)
     assert folder.beats - before >= 15
+
+
+def test_averaging_disabled_shows_each_update_alone():
+    """Lucas: Average down to Disabled, for a picture as live as a single-frame viewer. Each update
+    then holds its own beat only: a change shows at once, and a faint page stays noisy."""
+    from rephos.live.sidebar import OFF_S
+    keep = Keep()
+    late = np.roll(screen(), (90, -60), (0, 1))
+    x = leak(6, 10, shows=lambda t: screen() if t < 4.5 else late)
+    folder = run_clear(LiveConfig(rate_sps=FS), Source(x), [keep], FREQ, max_s=OFF_S,
+                       log=lambda m: None)
+    assert folder.max_n < 1
+    assert float(folder.known.max()) * folder.usual * folder.beat_s <= 1.01 * folder.beat_s
+    assert match(keep.frames[-2], late) > 0.5

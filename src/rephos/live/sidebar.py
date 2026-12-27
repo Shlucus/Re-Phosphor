@@ -30,7 +30,8 @@ from rephos.live.options import OPTIONS, SETTINGS, Option, Options, Setting, fol
 
 BINS = 1024                     # of the live graph
 PIECES = 16                     # averaged for one look
-AVERAGES_S = (1, 2, 3, 5, 10, 20, 30, 60, 120)
+OFF_S = 0.05                    # Average "Disabled": shorter than one update, so none is averaged
+AVERAGES_S = (OFF_S, 1, 2, 3, 5, 10, 20, 30, 60, 120)
 GAIN_STEP_DB = 4.0
 LONGEST = "1920x1080@59.94 #2"     # name of a screen: there has to be room for it
 HOLD_S = 3.0                    # an answer to the user stays that long
@@ -117,6 +118,11 @@ def spectrum(x: np.ndarray) -> np.ndarray:
     z = np.fft.fft(x[:n * BINS].reshape(n, BINS) * np.hanning(BINS).astype(np.float32), axis=1)
     p = (z.real ** 2 + z.imag ** 2).mean(0)
     return np.fft.fftshift(10 * np.log10(p + 1e-12))
+
+
+def average_text(s: float) -> str:
+    """The Average row: how long the picture is averaged, or Disabled (each update alone)."""
+    return "Disabled" if s < 1 else f"up to {s:.0f} s"
 
 
 def step_average(now_s: float, up: bool) -> float:
@@ -592,7 +598,7 @@ class Sidebar:
             return
         for name, text in (("Frequency", f"{t.freq_hz / 1e6:.3f}"),
                            ("Gain", "" if t.gain_db is None else f"{t.gain_db:.1f}"),
-                           ("Average", f"{t.longest_s:.0f}"),
+                           ("Average", f"{t.longest_s:.0f}" if t.longest_s >= 1 else "0"),
                            ("Screen", t.screens[t.screen] if t.screens else ""),
                            ("Pixel clock", next((f"{m.freq_hz / m.harmonic / 1e6:.3f}"
                                                  for m in t.marks), ""))):
@@ -707,7 +713,7 @@ class Sidebar:
                 ("Screen", t.screens[t.screen] if t.screens else "-", many),
                 ("Band", f"\u00d7{t.harmonic}", real and len(t.marks) > 1),
                 ("Gain", f"{t.gain_db:.0f} dB" if real else "recording", real),
-                ("Average", f"up to {t.longest_s:.0f} s", True)):
+                ("Average", average_text(t.longest_s), True)):
             less, value, more = self.rows[name]
             value.configure(text=text)
             for b in (less, more):

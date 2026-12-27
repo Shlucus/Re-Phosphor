@@ -18,12 +18,14 @@ from rephos.live.run import LiveConfig, run_clear
 from rephos.live.scan import Finder, Screen, Sighting, measure, proven
 from rephos.live.sidebar import (
     BINS,
+    OFF_S,
     PIECES,
     Mark,
     Request,
     Status,
     Tuning,
     about,
+    average_text,
     beside,
     length,
     spectrum,
@@ -85,7 +87,9 @@ def test_live_graph_shows_a_tone_where_it_is() -> None:
 
 def test_steps_stay_inside_what_there_is() -> None:
     assert (step_average(30, True), step_average(30, False)) == (60, 20)
-    assert (step_average(120, True), step_average(1, False), step_average(7, True)) == (120, 1, 10)
+    assert (step_average(120, True), step_average(1, False), step_average(7, True)) == (120, OFF_S, 10)
+    assert step_average(OFF_S, False) == OFF_S and step_average(OFF_S, True) == 1
+    assert average_text(OFF_S) == "Disabled" and average_text(30) == "up to 30 s"
     marks = [Mark(h, h * 40e6) for h in (3, 9, 11)]
     assert (beside(marks, 9, True).harmonic, beside(marks, 9, False).harmonic) == (11, 3)
     assert beside(marks, 11, True) is None
