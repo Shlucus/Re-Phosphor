@@ -330,8 +330,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
 
     came = time.monotonic()
     paced = getattr(source, "realtime", False)
-    frame_s = cfg.h_total * cfg.v_total / cfg.pixel_clock_hz
     shown_at = time.monotonic()
+    draw_s = cfg.h_total * cfg.v_total / cfg.pixel_clock_hz    # one picture's work, measured
 
     def waiting() -> bool:
         """While no samples come. The picture that stays must not look as if it were live."""
@@ -397,8 +397,21 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                 due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
             if single and folder.frames:
                 look = getattr(sidebar, "look", None)
-                while folder.frames and alive:
-                    f = folder.frames.popleft()
+                todo = list(folder.frames)
+                folder.frames.clear()
+                if paced:
+                    # what this computer can draw in half the time the samples took, the newest
+                    # last: a slow one skips pictures instead of losing signal (uConsole: about 22 ms
+                    # a picture, every one of 60 a second lost 42 % of the signal)
+                    room = max(1, int(0.5 * took / max(draw_s, 1e-3)))
+                    if room < len(todo):
+                        todo = [todo[round(i)] for i in np.linspace(len(todo) - 1, 0, room)][::-1]
+                    # spread over what is left of this chunk's time, keeping a tenth spare
+                    step_s = max(0.0, 0.9 * took - (time.monotonic() - t0)) / len(todo)
+                for f in todo:
+                    if not alive:
+                        break
+                    t1 = time.monotonic()
                     if crop is not None:
                         y, x = crop.origin
                         last = active_view(finer(f, more), cfg.width, cfg.height, cfg.h_total,
@@ -406,13 +419,17 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                     else:
                         last = finer(f, more)
                     g = grey(look is not None and look.phase, new=True)
-                    if paced:                  # as the screen sent them, not in bursts of a chunk
-                        wait = shown_at + frame_s - time.monotonic()
+                    wait = 0.0
+                    if paced:                  # spread out, not in bursts of a chunk
+                        wait = shown_at + step_s - time.monotonic()
                         if wait > 0:
                             time.sleep(wait)
-                        shown_at = max(shown_at + frame_s, time.monotonic() - 2 * frame_s)
+                        shown_at = max(shown_at + step_s, time.monotonic() - 2 * step_s)
                     alive = all([s.show(g) for s in sinks]) and alive
                     frames += 1
+                    if paced:
+                        spent = time.monotonic() - t1 - max(0.0, wait)
+                        draw_s += (spent - draw_s) * 0.1
             busy += time.monotonic() - t0
             sys.stderr.write(f"\r[{signal_t:6.1f}s] {'locked   ' if folder.locked else 'searching'}  "
                              f"sure {100 * folder.quality:3.0f}%  averaging {folder.seconds:4.1f} s  "

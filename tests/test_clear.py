@@ -504,3 +504,25 @@ def test_single_frames_are_not_kept_unless_averaging_is_disabled():
                        log=lambda m: None)
     assert not folder.keep_frames and not folder.frames
     assert len(keep.frames) < 4 / 0.25 + 2
+
+
+def test_a_slow_window_skips_single_frames_instead_of_falling_behind():
+    """uConsole: drawing all 60 frames a second took a whole core and lost 42 % of the signal. A
+    window too slow for them all now gets fewer, spread out, the newest kept."""
+    import time
+
+    from rephos.live.sidebar import OFF_S
+
+    class Slow(Keep):
+        def show(self, g):
+            time.sleep(0.03)
+            return super().show(g)
+
+    class Live(Source):
+        realtime = True
+
+    keep = Slow()
+    run_clear(LiveConfig(rate_sps=FS), Live(leak(5, 10)), [keep], FREQ, max_s=OFF_S,
+              log=lambda m: None)
+    late = len(keep.frames)
+    assert 5 < late < 0.5 / 0.03 * 5 + 10           # some, but no more than half the time allows
