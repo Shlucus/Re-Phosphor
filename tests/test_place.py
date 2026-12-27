@@ -83,3 +83,12 @@ def test_a_line_a_few_frame_steps_beside_the_tone_is_not_taken_out():
     out = c.others(tone)
     assert any(abs(f - tone - 300e3 - 17) < 50 for f in out)
     assert not any(abs(f - tone - 3 * frame) < 50 for f in out)
+
+
+def test_after_a_changing_page_all_tone_steps_are_tried_again_at_once():
+    """Else the place stayed wrong until the next search over all of them, 10 looks later."""
+    f, r = finder("1280x720@60", 56), np.random.default_rng(4)
+    for _ in range(2):
+        f.look(r.normal(size=(750, 56)) + 1j * r.normal(size=(750, 56)))
+    m = raster("1280x720@60", 56, turns=3, at=(200, 20))
+    assert f.look(m) == (200, 20) and f.turns == 3
