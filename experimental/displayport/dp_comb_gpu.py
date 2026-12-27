@@ -13,11 +13,12 @@ def maps(iq, mode, fs, ppm, wide, slopes, group, ref, size, level, device):
     reset = RESET_LINES * mode.h_total / mode.pixel_clock * fs * (1 + np.mean(slopes) * 1e-6)
     blocks, places = int(reset // period), int(round(reset))
     groups, shifts = int((len(iq) - 3 * size) / reset) // group, 4 * wide + 1
-    source = np.zeros(places, np.int64)
+    source, known = np.zeros(places, np.int64), np.zeros(places, np.float32)
     for b in range(blocks):
         at = np.round(np.arange(size) + b * period).astype(int)
         source[at[at < places]] = (b * size + np.arange(size))[at < places]
-    source = torch.from_numpy(source).to(device)
+        known[at[at < places]] = 1
+    source, known = torch.from_numpy(source).to(device), torch.from_numpy(known).to(device)
     late = np.arange(group) - group / 2
     late = np.round(late * reset * (np.asarray(slopes)[:, None] - np.mean(slopes)) * 1e-6).astype(int)
     scale = torch.sqrt((blocks - torch.arange(blocks, device=device)) * float(group))[:, None]
@@ -46,7 +47,7 @@ def maps(iq, mode, fs, ppm, wide, slopes, group, ref, size, level, device):
                     )
                     total = (total / total.mean(2, keepdim=True) - 1) * group
                     total = total.flip(1).cumsum(1).flip(1) / scale
-                    line = total.flatten(1)[:, source]
+                    line = total.flatten(1)[:, source] * known
                     line = line + 0.5 * (line.roll(1, 1) + line.roll(-1, 1))
                     line = line * (level / line.std(1, keepdim=True)) + 100
                     out[j][where, g] = line.clamp(0, 255).to(torch.uint8)
