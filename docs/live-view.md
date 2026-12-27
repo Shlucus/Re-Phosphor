@@ -59,6 +59,7 @@ measured.
 | Measure all | | listen at every multiple once, which takes some seconds |
 | More screens / Find screens | | go on with the search for other screens / start a new one |
 | Save picture | | a `.png` in the current folder |
+| Stats bar | `s` | the thin bar on top, on or off (see below) |
 
 **Picture** is for how the picture is shown. It does not touch the reception:
 
@@ -82,6 +83,21 @@ The choice is remembered for the next start.
 | FoldNet | off | a trained network takes noise out of the averaged picture every few seconds, before it is drawn. Helps most on weak pictures; on very weak ones it can get letters wrong. Runs with NumPy alone (no PyTorch). Needs a model file at `~/.local/share/rephos/foldnet.npz` (or named in `REPHOS_FOLDNET`) |
 
 Slice joining starts by hand: press **Join now** on the Post tab, and it joins as soon as the screen is still. **Advanced settings** (next to it) holds the finer settings, changed as you tap and remembered: Mode (Manual, or Automatic to start by itself whenever the screen stays still), Listening time, Passes, Time between passes (Automatic only, greyed out in Manual), Average passes (On: the passes are averaged together before joining, so noisy ones add up to a clean picture), Wait for still screen, and Slice spacing (starts at 60 %, up to 70 %). Tap a name there for details; **Default** puts them all back. While it works, the button shows what it is doing (Waiting..., Joining 2 of 4, then Join more for further passes). A pass that is still too noisy after averaging is kept for the next one and the picture stays as it was (with Average passes off, it is skipped); keep the computer's graphics card idle while joining for the clearest result.
+
+## The stats bar
+
+The thin bar on top shows, once a second:
+
+| | |
+|---|---|
+| CPU | how busy the processor is, all cores and all programs together |
+| Memory | in use on the whole computer |
+| GPU | how busy the graphics are, all programs together. Raspberry Pi, AMD (Linux) and NVIDIA. Others show "not available" |
+| Detail | how free of noise the picture is: near 1 almost no noise is left, near 0 it is mostly noise |
+
+Detail is an estimate, which is why it has a "~". It can't see blur, and it doesn't say how close the
+picture is to the real screen: that would need the real screen to compare with. Slice joining and
+FoldNet don't change it. "-" means no picture is certain yet.
 
 Tab hides the strip, and `--no-sidebar` leaves it out.
 

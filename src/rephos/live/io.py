@@ -133,11 +133,14 @@ class TkSink:
         self.root.configure(background="black")
         self.size = (scale_w, scale_h)
         self.look = Look()
-        self.sidebar = None
+        self.sidebar = self.stats = None
         if sidebar:
             from rephos.live.sidebar import Sidebar
+            from rephos.live.stats import StatsBar
 
-            self.sidebar = Sidebar(tk, self.root, self.save, self.paint)
+            self.stats = StatsBar(tk, self.root)
+            self.sidebar = Sidebar(tk, self.root, self.save, self.paint, stats=self.stats.switch,
+                                   clean=self.stats.clear)
         self.label = tk.Label(self.root, background="black", borderwidth=0)
         self.label.pack(side="left", expand=True)
         self.alive = True
@@ -179,6 +182,8 @@ class TkSink:
                     lines.append(self._told.get())
                 if lines and self.start is not None:
                     self.start.add(lines)
+                if self.stats is not None and self.start is None:
+                    self.stats.tick()
                 self.root.update()
             except self._tk.TclError:
                 self.alive = False

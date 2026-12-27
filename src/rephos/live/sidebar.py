@@ -91,6 +91,7 @@ class Status:
     tone_hz: float                  # from the tuned frequency
     samples: np.ndarray = field(repr=False)     # the newest few, for the live graph
     picture: bool | None = None     # more than chance is inside the frame; None: not known yet
+    clean: float | None = None      # how free of noise it is, 0..1 (stats.estimate); None: not known
 
 
 @dataclass(frozen=True)
@@ -163,14 +164,18 @@ def _amount(v, st: Setting) -> str:
 
 class Sidebar:
     """Built by TkSink into its window. `save` is called for the picture button and returns what
-    to tell the user, `paint` when the picture is to look different."""
+    to tell the user, `paint` when the picture is to look different, `stats` when the bar on top is
+    to be shown or hidden, `clean` with how free of noise the picture is."""
 
     def __init__(self, tk, root, save: Callable[[], str],
                  paint: Callable[[Look], None] = lambda look: None,
-                 options: Options | None = None) -> None:
+                 options: Options | None = None,
+                 stats: Callable[[bool], None] = lambda on: None,
+                 clean: Callable[[float | None], None] = lambda share: None) -> None:
         from tkinter import font
 
         self.tk, self.root, self.paint = tk, root, paint
+        self.stats, self.clean = stats, clean
         small = font.nametofont("TkDefaultFont").copy()
         small.configure(size=8)
         big = small.copy()
@@ -247,6 +252,7 @@ class Sidebar:
                         ("i", lambda: self.show_as(invert=not self.look.invert)),
                         ("h", lambda: self.show_as(heat=not self.look.heat)),
                         ("p", lambda: self.show_as(phase=not self.look.phase)),
+                        ("s", self.switch_stats),
                         ("<Tab>", self.toggle)):
             root.bind(key, lambda _e, do=do: do())
         root.bind("<Button-1>", self._leave_field, add="+")
@@ -306,6 +312,18 @@ class Sidebar:
         row = self._row(page)
         self.search = self._button(row, "Find screens", lambda: self.ask("search"))
         self._button(row, "Save picture", lambda: self.answer(save()))
+        self.stats_shown = self._button(self._row(page, "Stats bar"), "", self.switch_stats)
+        self._show_stats()
+
+    def switch_stats(self) -> None:
+        self.options.set("stats", not self.options.stats)
+        self._show_stats()
+
+    def _show_stats(self) -> None:
+        on = self.options.stats
+        self._paint(self.stats_shown, chosen=on)
+        self.stats_shown.configure(text="On" if on else "Off")
+        self.stats(on)
 
     def _picture_page(self, page, _save) -> None:
         row = self._row(page, "Signal")
@@ -720,6 +738,7 @@ class Sidebar:
                 self._paint(b, on)
 
     def status(self, s: Status) -> None:
+        self.clean(s.clean)                      # the bar on top stays when the strip is hidden
         if not self.visible:
             return
         if time.monotonic() > self.held:
