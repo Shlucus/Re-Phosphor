@@ -35,7 +35,8 @@ Everything below will be the first release, 0.1.0.
 - A somewhat noisy joining pass counts for less instead of being skipped; only really bad ones are
   skipped, so a weaker signal still gets joined.
 - Joining passes on one page are averaged together before they are joined, so several noisy passes
-  make one clean picture instead of each being judged alone.
+  make one clean picture instead of each being judged alone "Average passes" in Advanced settings turns
+  this off.
 - Less work for the same picture: fewer passes over the averages, a cheaper window, and slices joined
   in less time and memory.
 - FoldNet in the live view runs with NumPy alone: it cleans the averaged picture every few seconds,
