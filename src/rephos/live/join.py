@@ -183,10 +183,16 @@ def spectrum(sl: Slice, rate: float, frame_hz: float, v_total: int, per_line: in
     order = np.argsort(k[keep])
     line = (near_line + k[keep])[order]
     s, s1, s2, f = s[keep][order], s1[keep][order], s2[keep][order], f[keep][order]
-    ok = on_line[keep][order]
-    agree = abs(np.vdot(s2[ok], s1[ok])) / np.sqrt(np.vdot(s1[ok], s1[ok]).real
-                                                    * np.vdot(s2[ok], s2[ok]).real + 1e-30)
-    return Spectrum(line, s, s1, s2, f, _trust(line, s1, s2, f, v_total, rate), float(agree), ppm)
+    return Spectrum(line, s, s1, s2, f, _trust(line, s1, s2, f, v_total, rate),
+                    _agree(line, s1, s2, v_total), ppm)
+
+
+def _agree(line: np.ndarray, s1: np.ndarray, s2: np.ndarray, v_total: int) -> float:
+    """How alike the two halves are on the lines of the line rate, where the picture is strongest:
+    0 for noise alone, near 1 for a clean slice."""
+    ok = np.abs((line + v_total // 2) % v_total - v_total // 2) <= 4
+    a, b = s1[ok], s2[ok]
+    return float(abs(np.vdot(b, a)) / np.sqrt(np.vdot(a, a).real * np.vdot(b, b).real + 1e-30))
 
 
 def _common(a: Spectrum, b: Spectrum) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -256,6 +262,76 @@ def join(spectra: list[Spectrum], v_total: int, per_line: int, rate: float, up: 
         np.maximum.at(trust, at, s.w)
     # each value as much as it can be trusted: what the halves don't agree on is noise
     return (ifft(num / np.maximum(den, 1e-9) * trust) * n).reshape(v_total, per_line * up)
+
+
+def _onto(ref: Spectrum, sl: Spectrum, per_frame: int) -> Spectrum:
+    """sl, heard at the same tuning as ref in another pass, moved onto it: a delay and a phase. The
+    gain stays: the radio's setting did not change between them."""
+    _, i, j = np.intersect1d(ref.line, sl.line, assume_unique=True, return_indices=True)
+    if len(i) < 16:
+        return sl
+    c0 = int(ref.line[0])
+    k = ref.line[i] - c0
+    x = ref.s[i] * np.conj(sl.s[j]) * np.sqrt(ref.w[i] * sl.w[j])
+    up = 4
+    spread = np.zeros(per_frame * up, np.complex128)
+    np.add.at(spread, k % (per_frame * up), x)
+    top = int(np.argmax(np.abs(fft(spread))))
+    t0 = (top if top < per_frame * up // 2 else top - per_frame * up) / up
+    tries = t0 + np.arange(-0.5, 0.501, 0.02)
+    fit = np.exp(-2j * np.pi * np.outer(tries, k) / per_frame) @ x
+    best = int(np.argmax(np.abs(fit)))
+    step = np.exp(1j * np.angle(fit[best]) + 2j * np.pi * (sl.line - c0) * tries[best] / per_frame)
+    return Spectrum(sl.line, sl.s * step, sl.s1 * step, sl.s2 * step, sl.f, sl.w, sl.agree, sl.ppm)
+
+
+class Pool:
+    """The slices of every pass on one still page, averaged before they are joined. One pass on a
+    weak signal is often too noisy to use; several, each moved onto those before and added up, are
+    clean enough (recorded at 1.5 ft, 7 runs of 4-6 passes: the headline matched the page 0.63
+    instead of 0.48 when each pass was joined on its own, better in all 7). A pass counts by how
+    clean each of its slices is, as heard: the halves are only averaged, never smoothed, so that
+    how alike they are still tells signal from noise."""
+
+    LEAST = 0.02                    # what even a slice of noise alone counts for
+
+    def __init__(self, v_total: int, per_line: int, rate: float) -> None:
+        self.v_total, self.rate = v_total, rate
+        self.per_frame = v_total * per_line
+        self.ref: list[Spectrum] = []           # the first pass: where the others are put
+        self.sums: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        self.now: list[Spectrum] = []           # the average so far
+        self.passes = 0
+
+    def add(self, spectra: list[Spectrum]) -> list[Spectrum]:
+        """Adds one pass (its slices in the order of the first) and gives every slice averaged over
+        all passes so far; agree of each tells how alike its averaged halves are."""
+        if self.passes and len(spectra) != len(self.ref):
+            raise ValueError("a pass must have as many slices as the first")
+        out = []
+        for n, sl in enumerate(spectra):
+            if self.passes:
+                sl = _onto(self.now[n], sl, self.per_frame)
+            w = max(Blend.worth(sl.agree), self.LEAST)
+            if not self.passes:
+                self.ref.append(sl)
+                self.sums.append((sl.s1 * w, sl.s2 * w, np.full(len(sl.line), w)))
+            else:
+                ref = self.ref[n]
+                _, i, j = np.intersect1d(ref.line, sl.line, assume_unique=True,
+                                         return_indices=True)
+                a, b, ws = self.sums[n]
+                a[i] += w * sl.s1[j]
+                b[i] += w * sl.s2[j]
+                ws[i] += w
+            ref, (a, b, ws) = self.ref[n], self.sums[n]
+            s1, s2 = a / ws, b / ws
+            out.append(Spectrum(ref.line, (s1 + s2) / 2, s1, s2, ref.f,
+                                _trust(ref.line, s1, s2, ref.f, self.v_total, self.rate),
+                                _agree(ref.line, s1, s2, self.v_total), ref.ppm))
+        self.now = out
+        self.passes += 1
+        return out
 
 
 def frame_rate(freq_hz: float, tone_hz: float, harmonic: int, h_total: int, v_total: int) -> float:
@@ -384,6 +460,7 @@ class Blend:
         self.weight = 0.0                       # what all rounds are worth together (see take())
         self.shape: tuple[int, int] | None = None
         self.ready: tuple | None = None         # see _outer()
+        self.pool: Pool | None = None           # the passes' slices, averaged (Post)
 
     def _outer(self, nl: int) -> tuple[np.ndarray, ...]:
         """What picture() needs of the rounds so far, the same for every live raster of nl values."""
@@ -415,13 +492,16 @@ class Blend:
         return None if found is None else self.take(*found)
 
     def take(self, moved: np.ndarray, alike: float, shape: tuple[int, int],
-             agree: float = 0.95) -> float:
+             agree: float = 0.95, alone: bool = False) -> float:
         """Adds a round that align() moved into place. agree: how alike the halves of its high slice
         were. A round counts by how clean it is: halves alike by a share a mean a signal to noise of
-        about a / (1 - a), so a noisy round counts for less instead of being lost."""
+        about a / (1 - a), so a noisy round counts for less instead of being lost. alone: the round
+        already holds all those before (Pool) and takes their place."""
         w = self.worth(agree)
-        self.sum = moved * w if self.sum is None else self.sum + moved * w
-        self.weight += w
+        if alone or self.sum is None:
+            self.sum, self.weight = moved * w, w
+        else:
+            self.sum, self.weight = self.sum + moved * w, self.weight + w
         self.rounds += 1
         self.shape, self.ready = shape, None
         return alike

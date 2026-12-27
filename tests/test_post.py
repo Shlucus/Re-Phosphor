@@ -658,3 +658,35 @@ def test_a_noisy_pass_counts_for_less_instead_of_being_lost() -> None:
         return float(np.abs(b.sum / (b.weight + b.DOUBT) - truth).mean())
     assert err(weighted) < err(even)
     assert join.Blend.worth(0.95) > 5 * join.Blend.worth(0.65)
+
+
+def test_noisy_passes_averaged_first_beat_each_pass_joined_on_its_own() -> None:
+    """Lucas: clean the passes up before they are joined. Each slice is averaged over the passes,
+    moved onto the first (another delay and phase every pass), before one join."""
+    rng = np.random.default_rng(3)
+    v, per = 20, 10
+    line = np.arange(-300, 300)
+    truth = (rng.standard_normal(len(line)) + 1j * rng.standard_normal(len(line))) / np.sqrt(2)
+
+    def heard(noise: float, delay: float, phase: float) -> join.Spectrum:
+        step = np.exp(1j * phase - 2j * np.pi * (line - line[0]) * delay / (v * per))
+        def half():
+            return (truth + noise * (rng.standard_normal(len(line))
+                                     + 1j * rng.standard_normal(len(line)))) * step
+        s1, s2 = half(), half()
+        a = join._agree(line, s1, s2, v)
+        return join.Spectrum(line, (s1 + s2) / 2, s1, s2, line * 1.0,
+                             join._trust(line, s1, s2, line * 1.0, v, 1e3), a)
+
+    pool = join.Pool(v, per, 1e3)
+    passes = [heard(1.5, d, p) for d, p in ((0, 0), (1.3, 2.0), (-2.6, -1.0), (0.4, 0.5))]
+    for p in passes:
+        out = pool.add([p])[0]
+    def err(s):
+        return float(np.abs(s.s - truth).mean())
+    assert pool.passes == 4
+    assert out.agree > passes[0].agree + 0.2         # averaged halves agree far better
+    assert err(out) < 0.7 * min(err(join._onto(passes[0], p, v * per)) for p in passes)
+    noise = [join._agree(line, *np.exp(2j * np.pi * rng.random((2, len(line)))), v)
+             for _ in range(5)]
+    assert out.agree > post.AGREE > max(noise)       # noise alone stays below the limit
