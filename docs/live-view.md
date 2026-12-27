@@ -84,6 +84,8 @@ The choice is remembered for the next start.
 
 Slice joining starts by hand: press **Join now** on the Post tab, and it joins as soon as the screen is still. **Advanced settings** (next to it) holds the finer settings, changed as you tap and remembered: Mode (Manual, or Automatic to start by itself whenever the screen stays still), Listening time, Passes, Time between passes (Automatic only, greyed out in Manual), Average passes (On: the passes are averaged together before joining, so noisy ones add up to a clean picture), Wait for still screen, and Slice spacing (starts at 60 %, up to 70 %). Tap a name there for details; **Default** puts them all back. While it works, the button shows what it is doing (Waiting..., Joining 2 of 4, then Join more for further passes). A pass that is still too noisy after averaging is kept for the next one and the picture stays as it was (with Average passes off, it is skipped); keep the computer's graphics card idle while joining for the clearest result.
 
+Tab hides the strip, and `--no-sidebar` leaves it out.
+
 ## The stats bar
 
 The thin bar on top shows, once a second:
@@ -98,8 +100,6 @@ The thin bar on top shows, once a second:
 Detail is an estimate, which is why it has a "~". It can't see blur, and it doesn't say how close the
 picture is to the real screen: that would need the real screen to compare with. Slice joining and
 FoldNet don't change it. "-" means no picture is certain yet.
-
-Tab hides the strip, and `--no-sidebar` leaves it out.
 
 <img src="images/live-window-phase.png" width="783" alt="The live window with the phase view on: bright letters on a black page">
 
