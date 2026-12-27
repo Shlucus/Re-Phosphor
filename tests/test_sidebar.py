@@ -551,3 +551,24 @@ def test_quick_clicks_add_up_and_show_at_once(window) -> None:
     bar.tuned(tuning(gain_db=36.0))
     bar.tuned(tuning(gain_db=10.0))                  # the program's own choice
     assert shown() == "10 dB"
+
+
+def test_a_band_that_fails_leaves_the_window_open(monkeypatch) -> None:
+    """uConsole: a band switch whose harmonic fell outside the received band ended the program."""
+    from rephos.live import auto
+
+    room = Room([("800x600@60", -12.0, ROOM)], high_hz=290e6)
+    strip = Strip([Request("harmonic", 7), Request("harmonic", 3)])
+    real, calls, said = auto.run_clear, [], []
+
+    def failing(cfg, source, sinks, freq_hz, **k):
+        calls.append(freq_hz)
+        if len(calls) == 2:
+            raise ValueError("no harmonic of the pixel clock inside the received band")
+        return real(cfg, source, sinks, freq_hz, **k)
+
+    monkeypatch.setattr(auto, "run_clear", failing)
+    run_auto(Finder(room, ONE), [Window(strip)], LiveConfig(), log=said.append)
+    assert not strip.wishes and len(calls) >= 3          # still open, and the next click works
+    assert any("back to the last one that worked" in m for m in said)
+    assert strip.told[-1].harmonic == 3
