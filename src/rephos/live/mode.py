@@ -8,6 +8,7 @@ of fs / line_rate bins, and the crop keeps width/h_total by height/v_total of it
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 CLEAR = 0.8             # detail x seconds of averaging at which big text reads well
 
@@ -62,6 +63,60 @@ COMMON_MODES: dict[str, Timing] = {
     "2560x1440@60": Timing(2560, 1440, 2720, 1481, 59.951),
     "3840x2160@30": Timing(3840, 2160, 4400, 2250, 30.0),
 }
+
+
+class Porches(NamedTuple):
+    """Where the syncs sit in the blanking, in pixels and lines after the picture. The back porches
+    are what is left of the blanking."""
+    h_front: int
+    h_sync: int
+    v_front: int
+    v_sync: int
+
+
+# VESA DMT / CEA-861, for the modes above. A twin at 1000/1001 has the same ones
+PORCHES: dict[str, Porches] = {
+    "640x480@60": Porches(16, 96, 10, 2),
+    "640x480@75": Porches(16, 64, 1, 3),
+    "720x480@60": Porches(16, 62, 9, 6),
+    "720x576@50": Porches(12, 64, 5, 5),
+    "800x600@56": Porches(24, 72, 1, 2),
+    "800x600@60": Porches(40, 128, 1, 4),
+    "800x600@72": Porches(56, 120, 37, 6),
+    "800x600@75": Porches(16, 80, 1, 3),
+    "1024x768@60": Porches(24, 136, 3, 6),
+    "1024x768@70": Porches(24, 136, 3, 6),
+    "1024x768@75": Porches(16, 96, 1, 3),
+    "1280x720@50": Porches(440, 40, 5, 5),
+    "1280x720@60": Porches(110, 40, 5, 5),
+    "1280x800@60": Porches(72, 128, 3, 6),
+    "1280x960@60": Porches(96, 112, 1, 3),
+    "1280x1024@60": Porches(48, 112, 1, 3),
+    "1280x1024@75": Porches(16, 144, 1, 3),
+    "1366x768@60": Porches(70, 143, 3, 3),
+    "1440x900@60": Porches(80, 152, 3, 6),
+    "1600x900@60": Porches(24, 80, 1, 3),
+    "1600x1200@60": Porches(64, 192, 1, 3),
+    "1680x1050@60": Porches(104, 176, 3, 6),
+    "1920x1080@24": Porches(638, 44, 4, 5),
+    "1920x1080@25": Porches(528, 44, 4, 5),
+    "1920x1080@30": Porches(88, 44, 4, 5),
+    "1920x1080@50": Porches(528, 44, 4, 5),
+    "1920x1080@60": Porches(88, 44, 4, 5),
+    "1920x1200@60": Porches(48, 32, 3, 6),
+    "2560x1440@60": Porches(48, 32, 3, 5),
+    "3840x2160@30": Porches(176, 88, 8, 10),
+}
+
+
+def porches(width: int, height: int, h_total: int, v_total: int, refresh_hz: float
+            ) -> Porches | None:
+    """The syncs' places for a known mode (or its 1000/1001 twin), else None."""
+    for name, t in COMMON_MODES.items():
+        if (t.width, t.height, t.h_total, t.v_total) == (width, height, h_total, v_total) and \
+                abs(refresh_hz / t.refresh_hz - 1) < 0.01 and name in PORCHES:
+            return PORCHES[name]
+    return None
 
 
 def lookup(name: str) -> Timing:

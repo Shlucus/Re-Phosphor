@@ -27,6 +27,7 @@ from rephos.live.folder import (
     search_line_rate,
     to_gray8,
 )
+from rephos.live.mode import porches
 from rephos.live.phase import PhaseView
 from rephos.live.post import Post
 from rephos.live.scan import proven
@@ -228,6 +229,13 @@ def run_live(cfg: LiveConfig, source, sinks: list, max_seconds: float | None = N
     return folder
 
 
+def mode_porches(cfg: LiveConfig) -> tuple:
+    """(mode, porches) for BlankingFinder, or nothing for a mode whose syncs are not known."""
+    mode = cfg.width, cfg.height, cfg.h_total, cfg.v_total
+    p = porches(*mode, cfg.pixel_clock_hz / (cfg.h_total * cfg.v_total))
+    return (mode, p) if p else ()
+
+
 def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float = 30.0,
               max_seconds: float | None = None, log=None, stop=None,
               start: tuple[float, np.ndarray] | None = None) -> ClearFolder | None:
@@ -284,6 +292,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     for x in heard:                   # what the tone was found in counts for the picture too
         folder.push(notch.clean(x))
     h_blank = 1 - cfg.width / cfg.h_total
+    place = mode_porches(cfg)      # where the syncs sit, for a known mode: the cut needs no guess
     more = min(FINER, math.ceil(cfg.h_total / folder.nc / 4))
     crop, crop_locked = None, False
     signal_t = due = due_crop = sum(map(len, heard)) / cfg.rate_sps
@@ -430,7 +439,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
             if img is not None and single:          # only where the page sits, and the sidebar
                 if crop is None or signal_t >= due_crop:
-                    crop = crop or BlankingFinder(img.shape, h_blank, cfg.v_total - cfg.height)
+                    crop = crop or BlankingFinder(img.shape, h_blank, cfg.v_total - cfg.height, *place)
                     crop.look(img)
                     due_crop = signal_t + cfg.crop_every_s
                 img = None
@@ -441,7 +450,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                 if cfg.crop:
                     if crop is None or not folder.locked or not crop_locked or signal_t >= due_crop:
                         if not crop_locked:        # before the lock every raster may start elsewhere
-                            crop = BlankingFinder(img.shape, h_blank, cfg.v_total - cfg.height)
+                            crop = BlankingFinder(img.shape, h_blank, cfg.v_total - cfg.height, *place)
                             crop_locked = folder.locked
                         crop.look(img)
                         due_crop = signal_t + cfg.crop_every_s
