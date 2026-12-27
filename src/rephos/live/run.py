@@ -330,6 +330,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
 
     came = time.monotonic()
     paced = getattr(source, "realtime", False)
+    frame_s = cfg.h_total * cfg.v_total / cfg.pixel_clock_hz
+    shown_at = time.monotonic()
 
     def waiting() -> bool:
         """While no samples come. The picture that stays must not look as if it were live."""
@@ -344,6 +346,11 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     try:
         for pieces, took, gone in _ahead(ridden(), lambda: folder.locked, waiting):
             t0 = came = time.monotonic()
+            # Average Disabled: every frame on its own, as a single-frame viewer shows it
+            single = folder.locked and folder.max_n < 1
+            folder.keep_frames = single
+            if not single:
+                folder.frames.clear()
             folder.take(pieces)
             signal_t += took
             # as a share of the last ten seconds. What was missed before the first piece is no loss
@@ -384,9 +391,28 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                         due_detail = signal_t + DETAIL_S
                         folder.look(lambda r, at=crop.origin: active_view(
                             r, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at))
-                alive = all([s.show(g) for s in sinks]) and alive
-                frames += 1
+                if not single:
+                    alive = all([s.show(g) for s in sinks]) and alive
+                    frames += 1
                 due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
+            if single and folder.frames:
+                look = getattr(sidebar, "look", None)
+                while folder.frames and alive:
+                    f = folder.frames.popleft()
+                    if crop is not None:
+                        y, x = crop.origin
+                        last = active_view(finer(f, more), cfg.width, cfg.height, cfg.h_total,
+                                           cfg.v_total, origin=(y, x * more - more // 2))
+                    else:
+                        last = finer(f, more)
+                    g = grey(look is not None and look.phase, new=True)
+                    if paced:                  # as the screen sent them, not in bursts of a chunk
+                        wait = shown_at + frame_s - time.monotonic()
+                        if wait > 0:
+                            time.sleep(wait)
+                        shown_at = max(shown_at + frame_s, time.monotonic() - 2 * frame_s)
+                    alive = all([s.show(g) for s in sinks]) and alive
+                    frames += 1
             busy += time.monotonic() - t0
             sys.stderr.write(f"\r[{signal_t:6.1f}s] {'locked   ' if folder.locked else 'searching'}  "
                              f"sure {100 * folder.quality:3.0f}%  averaging {folder.seconds:4.1f} s  "

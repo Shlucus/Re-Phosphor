@@ -39,6 +39,7 @@ Everything below will be the first release, 0.1.0.
   this off.
 - Average goes down to Disabled: every update of the picture is shown on its own, with no averaging,
   for a fully live picture when the signal is strong enough.
+- With Average on Disabled, every frame the screen sends is shown on its own, up to 60 a second.
 - Less work for the same picture: fewer passes over the averages, a cheaper window, and slices joined
   in less time and memory.
 - FoldNet in the live view runs with NumPy alone: it cleans the averaged picture every few seconds,
