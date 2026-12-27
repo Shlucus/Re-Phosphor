@@ -13,7 +13,7 @@ from collections.abc import Callable
 import numpy as np
 
 from rephos.live.folder import active_view
-from rephos.live.join import Blend, Hopper, frame_rate, join, spectrum
+from rephos.live.join import Blend, Hopper, Pool, frame_rate, join, spectrum
 
 AGAIN_S = 10.0              # after the page changed, before the next round
 QUIET_S = 6.0               # after the radio came back: the tuner settles, its tone looks weaker
@@ -37,10 +37,11 @@ SAME_PAGE = 0.7             # detail this alike to when joining began: still the
 SLIP_S = 3.0                # after lost samples were put right, only a lost average means a new page
 MOSTLY = 0.3                # ... or this much of it at once: a new page (the average starts over)
 REDRAW_S = 1.0              # the joined picture follows the live one this often
-AGREE = 0.6                 # how alike the two halves of the high slice must be for a pass to count
-                            # at all (live, good passes 0.87-0.98; lost samples or a busy graphics
-                            # card nearby 0.39-0.57). Above it a pass counts by how clean it is
-                            # (Blend.take): 0.8 used to throw every pass away on a weaker signal
+AGREE = 0.4                 # how alike the two halves of the high slice must be, averaged over every
+                            # pass so far (Pool), for the joined picture to be shown: noise alone
+                            # averaged the same way reached 0.27 (28 tries); live at 1.5 ft 0.51-0.89.
+                            # A pass on its own was once judged instead: 0.8, then 0.6, threw most
+                            # passes away on a weaker signal
 
 
 def _low_priority() -> None:
@@ -251,7 +252,7 @@ class Post:
                 frame_hz = frame_rate(self.freq, tone_hz, self.harmonic, self.cfg.h_total,
                                       self.cfg.v_total)
                 n, blend = self.started, self.blend
-                self.joiner.run(lambda: (n, blend, *self._join(slices, frame_hz)))
+                self.joiner.run(lambda: (n, blend, *self._join(blend, slices, frame_hz)))
             else:
                 self.skipped += 1
                 if self.started:
@@ -265,7 +266,7 @@ class Post:
             n, _, frame, agree = done
             if agree < AGREE:
                 self.skipped += 1
-                self.say(f"joining pass {n} skipped: too noisy ({agree:.2f})")
+                self.say(f"joining pass {n}: still too noisy ({agree:.2f}), kept for the next one")
             else:
                 self.pending = frame
                 self.pending_agree = agree
@@ -286,7 +287,7 @@ class Post:
                     self.skipped += 1
                     self.say("slice joining: the slices did not fit, live picture kept")
                 else:
-                    self.blend.take(*done[1], agree=self.aligned_agree)
+                    self.blend.take(*done[1], agree=self.aligned_agree, alone=True)
                     self.drawn_at = -1e9
                     n = self.blend.rounds
                     self.say(f"sharper picture: {n} pass{'es' if n > 1 else ''} joined")
@@ -317,18 +318,21 @@ class Post:
             return "Join more"
         return ""
 
-    def _join(self, slices, frame_hz: float) -> tuple[np.ndarray | None, float]:
-        """The joined frame, and how alike the high slice's halves were; no frame when they were
-        too far apart to be worth joining."""
+    def _join(self, blend: Blend, slices, frame_hz: float) -> tuple[np.ndarray | None, float]:
+        """The pass added to the page's others (blend.pool), all of them joined, and how alike the
+        high slice's halves were averaged over them; no frame while that is too little to show."""
         cfg = self.cfg
         per_line = max(8, round(cfg.rate_sps / cfg.nominal_line_rate))
         first = spectrum(slices[0], cfg.rate_sps, frame_hz, cfg.v_total, per_line)
         rest = [spectrum(s, cfg.rate_sps, frame_hz, cfg.v_total, per_line, ppm=first.ppm)
                 for s in slices[1:]]
-        agree = rest[-1].agree
+        if blend.pool is None:
+            blend.pool = Pool(cfg.v_total, per_line, cfg.rate_sps)
+        pooled = blend.pool.add([first, *rest])
+        agree = pooled[-1].agree
         if agree < AGREE:
             return None, agree
-        return join([first, *rest], cfg.v_total, per_line, cfg.rate_sps), agree
+        return join(pooled, cfg.v_total, per_line, cfg.rate_sps), agree
 
     @property
     def joining(self) -> bool:
