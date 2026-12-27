@@ -159,6 +159,7 @@ def search(
     best = (0.0,)
     for a in range(0, len(slopes), together):
         some = slopes[a : a + together]
+        stored = x = None  # frees the last maps first
         if gpu:
             import dp_comb_gpu
 
