@@ -330,7 +330,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
 
     came = time.monotonic()
     paced = getattr(source, "realtime", False)
-    drawn = time.monotonic()
+    drawn = pace = time.monotonic()
     draw_s = cfg.h_total * cfg.v_total / cfg.pixel_clock_hz    # one picture's work, measured
 
     def waiting() -> bool:
@@ -383,20 +383,24 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             if single and paced and pieces:
                 # one frame at a time, drawn between them, so that the work of the beats beneath is
                 # spread out too: taking a whole chunk first left a gap four times a second
-                per = 0.9 * took / len(pieces)
-                for i, p in enumerate(pieces):
+                per = took / len(pieces)
+                for p in pieces:
                     folder.take([p])
-                    if folder.frames and alive and \
-                            time.monotonic() - drawn >= max(per, 2 * draw_s):
+                    if folder.frames and alive and time.monotonic() - drawn >= max(per, draw_s):
                         f = folder.frames[-1]       # the newest: one that waited is old news
                         folder.frames.clear()
                         t1 = time.monotonic()
                         alive = draw(f) and alive
-                        drawn = time.monotonic()
+                        drawn = pace = time.monotonic()
                         draw_s += (drawn - t1 - draw_s) * 0.1
-                    wait = t0 + (i + 1) * per - time.monotonic()
+                    # on a clock that runs on from piece to piece, so that waiting never makes it
+                    # fall behind (restarted at every chunk, it lost 15 % of the signal)
+                    pace += per
+                    wait = pace - time.monotonic()
                     if wait > 0:                    # as the screen sent them, not in bursts
                         time.sleep(wait)
+                    else:
+                        pace = max(pace, time.monotonic() - 2 * per)   # behind: owe no more
                 folder.frames.clear()
             else:
                 folder.take(pieces)

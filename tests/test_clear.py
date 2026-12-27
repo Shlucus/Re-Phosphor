@@ -525,7 +525,7 @@ def test_a_slow_window_skips_single_frames_instead_of_falling_behind():
     run_clear(LiveConfig(rate_sps=FS), Live(leak(5, 10)), [keep], FREQ, max_s=OFF_S,
               log=lambda m: None)
     late = len(keep.frames)
-    assert 5 < late < 0.5 / 0.03 * 5 + 10           # some, but no more than half the time allows
+    assert 5 < late < 5 / 0.03 + 10                  # some, but no more than the time allows
 
 
 def test_single_frames_come_evenly_not_in_bursts(monkeypatch):
