@@ -62,6 +62,8 @@ class ClearFolder:
         self.detail = self.looked_s = 0.0       # what look() found, and in how much signal
         self.looks = 0
         self.follow = True             # follow what moves and changes; off: one long average
+        self.keep_frames = False       # also keep every frame on its own (Average Disabled)
+        self.frames: deque[np.ndarray] = deque(maxlen=64)
 
     @property
     def seconds(self) -> float:
@@ -190,6 +192,8 @@ class ClearFolder:
         if turn:
             y *= np.complex64(cmath.exp(-1j * turn))
         self.held.append(y)
+        if self.keep_frames and lock:
+            self.frames.append(y)          # one frame, turned like the rest: shown as it is
         if len(self.held) == beat:
             mean, loud, middle = self._halves()
             self._listen(loud)

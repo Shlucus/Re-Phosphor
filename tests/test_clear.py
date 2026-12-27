@@ -492,3 +492,15 @@ def test_averaging_disabled_shows_each_update_alone():
     assert folder.max_n < 1
     assert float(folder.known.max()) * folder.usual * folder.beat_s <= 1.01 * folder.beat_s
     assert match(keep.frames[-2], late) > 0.5
+    # every frame of the screen once locked, about 60 a second, not one picture each 0.25 s
+    one = keep.frames[-1].shape
+    assert len(keep.frames) > 45 * 2 and all(f.shape == one for f in keep.frames[-30:])
+    assert not folder.frames                         # none left behind
+
+
+def test_single_frames_are_not_kept_unless_averaging_is_disabled():
+    keep = Keep()
+    folder = run_clear(LiveConfig(rate_sps=FS), Source(leak(4, 10)), [keep], FREQ,
+                       log=lambda m: None)
+    assert not folder.keep_frames and not folder.frames
+    assert len(keep.frames) < 4 / 0.25 + 2
