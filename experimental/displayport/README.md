@@ -18,6 +18,20 @@ must look like noise. If it doesn't, don't trust the picture.
 - The page must stand still while recording. A longer recording gives a cleaner picture.
 - `--blocks 16` or more helps to lock on to weak signals.
 
-Not supported yet: spread-spectrum link clocks, DisplayPort 2.x, compressed video (DSC) and HDCP.
+## No picture? Look for the link first
+
+```bash
+cd experimental/displayport
+python dp_find.py --help                                          # quick look at every link speed
+python dp_deep.py recording.cu8 --fs 2.5e6 --freq 350e6           # weak link, adds up the whole recording
+python dp_comb.py recording.cu8 --fs 2.5e6 --freq 350e6           # weak link with a spread clock
+```
+
+`dp_deep.py` and `dp_comb.py` only know the default mode and link. They print a signal and a control
+score: a real link scores 8 or more while its control stays near 5 to 6. `dp_comb.py` is slow;
+`--gpu cuda` runs it on a graphics card and needs torch. If the link uses a spread clock, add `--spread`
+to `dp_decode.py`. That needs a stronger signal than a steady clock does.
+
+Not supported yet: DisplayPort 2.x, compressed video (DSC) and HDCP.
 
 Tests: `python -m pytest experimental/displayport`
