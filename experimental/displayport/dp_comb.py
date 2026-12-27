@@ -107,17 +107,20 @@ def maps(iq, mode, fs, freq, ppm, wide, slopes, group, pool, wrong=False, scratc
     return out, group * reset
 
 
-def teeth(stored, step, bin_hz, reach, rates, fine, pool):
-    """Best (sigma, swing rate, middle tooth in bins, place, extra spacing in ppm)."""
-    n = stored.shape[1]
-    middle = stored.shape[0] // 2
-    combs = []
+def combs_for(shifts, bin_hz, reach, rates):
+    """(swing rate, middle tooth, rows of the map with a tooth) for every comb to try."""
+    middle, combs = shifts // 2, []
     for rate in rates:
         k = np.arange(-int(reach / rate + 0.5), int(reach / rate + 0.5) + 1)
         for mid in range(-int(rate / bin_hz / 2) - 1, int(rate / bin_hz / 2) + 2):
             rows = middle + np.round(mid + k * rate / bin_hz).astype(int)
-            rows = rows[(rows >= 0) & (rows < len(stored))]
-            combs.append((rate, mid, rows))
+            combs.append((rate, mid, rows[(rows >= 0) & (rows < shifts)]))
+    return combs
+
+
+def teeth(stored, step, combs, fine, pool):
+    """Best (sigma, swing rate, middle tooth in bins, place, extra spacing in ppm)."""
+    n = stored.shape[1]
 
     def track(p):
         total = np.zeros((stored.shape[0], stored.shape[2]), np.uint16)
@@ -137,7 +140,18 @@ def teeth(stored, step, bin_hz, reach, rates, fine, pool):
 
 
 def search(
-    iq, mode, fs, freq, pool, ppm=-2500.0, slopes=(0.0,), group=75, wrong=False, together=3, scratch=None
+    iq,
+    mode,
+    fs,
+    freq,
+    pool,
+    ppm=-2500.0,
+    slopes=(0.0,),
+    group=75,
+    wrong=False,
+    together=3,
+    scratch=None,
+    gpu=None,
 ):
     iq, fs = fit_rate(iq, mode, fs, ppm)
     depth, line_hz = 0.005, mode.symbol_rate * (1 + ppm * 1e-6) / PERIOD
@@ -145,12 +159,23 @@ def search(
     best = (0.0,)
     for a in range(0, len(slopes), together):
         some = slopes[a : a + together]
-        stored, step = maps(iq, mode, fs, freq, ppm, wide, some, group, pool, wrong, scratch)
+        if gpu:
+            import dp_comb_gpu
+
+            ref = lines(mode, freq, ppm, SIZE + wide)
+            ref = ref if wrong else np.conj(ref)
+            stored, step = dp_comb_gpu.maps(iq, mode, fs, ppm, wide, some, group, ref, SIZE, LEVEL, gpu)
+        else:
+            stored, step = maps(iq, mode, fs, freq, ppm, wide, some, group, pool, wrong, scratch)
         for x, slope in zip(stored, some, strict=True):
             fine = np.arange(-0.5, 0.501, min(0.5, 2.4e6 / (x.shape[1] * step)))
             fine += slope - np.mean(some)
-            rates = np.arange(29.6e3, 33.6e3, 90)
-            z = teeth(x, step, line_hz / 2, depth / 2 * freq, rates, fine, pool)
+            combs = combs_for(len(x), line_hz / 2, depth / 2 * freq, np.arange(29.6e3, 33.6e3, 90))
+            z = (
+                dp_comb_gpu.teeth(x, step, combs, fine, gpu)
+                if gpu
+                else teeth(x, step, combs, fine, pool)
+            )
             best = max(best, (*z[:4], z[4] + float(np.mean(some))))
     return best
 
@@ -168,6 +193,7 @@ def main() -> None:
     ap.add_argument("--reach", type=int, default=3, help="search this many ppm either side of it")
     ap.add_argument("--together", type=int, default=3, help="spacings per pass, about 1 GB each")
     ap.add_argument("--scratch", type=Path, help="keep the maps in this folder, not in memory")
+    ap.add_argument("--gpu", help="run on this torch device, for example cuda")
     ap.add_argument("--raw", action="store_true", help="don't flatten the spectrum first")
     ap.add_argument("--workers", type=int, default=4)
     a = ap.parse_args()
@@ -189,6 +215,7 @@ def main() -> None:
                 wrong=wrong,
                 together=a.together,
                 scratch=a.scratch,
+                gpu=a.gpu,
             )
             slopes = np.array([round(p)])  # one spacing is enough for the control
             print(
