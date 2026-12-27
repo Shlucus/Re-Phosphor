@@ -54,7 +54,7 @@ measured.
 | Screen | | step through the screens that were found, or type a number and Enter in the terminal |
 | Band | Up, Down | next multiple of the pixel clock |
 | Gain | `+`, `-` | of the radio |
-| Average | `[`, `]` | longest averaging: longer is cleaner, shorter follows faint changes sooner |
+| Average | `[`, `]` | longest averaging: longer is cleaner, shorter follows faint changes sooner; Disabled (below 1 s) shows every update on its own, as live as it gets, but only a strong signal reads that way |
 | Automatic | `a` | back to picking band and gain by itself, after you set one by hand |
 | Measure all | | listen at every multiple once, which takes some seconds |
 | More screens / Find screens | | go on with the search for other screens / start a new one |

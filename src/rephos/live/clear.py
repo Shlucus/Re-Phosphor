@@ -248,7 +248,12 @@ class ClearFolder:
             elif not self.all_calm:            # just turned off: all of it counts as still again
                 self.calm[:] = 1
                 self.all_calm, self.layer = True, None
-        var = self._count(b, w, self.max_n / self.usual)
+        if self.max_n < 1:                 # averaging turned off: each update is its own beat alone
+            self.sum[:] = 0
+            self.known[:] = 0
+            var = self._count(b, w, np.inf)
+        else:
+            var = self._count(b, w, self.max_n / self.usual)
         self.ring.append((b, w))
         self.beats += 1
         # one more beat adds next to nothing to a still picture
