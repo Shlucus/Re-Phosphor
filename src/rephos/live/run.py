@@ -7,6 +7,7 @@ import queue
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -30,7 +31,8 @@ from rephos.live.phase import PhaseView
 from rephos.live.post import Post
 from rephos.live.scan import proven
 from rephos.live.sidebar import BINS, PIECES, Status
-from rephos.live.still import BlankingFinder, CarrierFinder, Notch
+from rephos.live.stats import alike, estimate
+from rephos.live.still import BlankingFinder, CarrierFinder, Notch, inside
 
 FINER = 4                       # bins shown for each bin of the raster, at most: 4 pixels each is enough
 DETAIL_S = 1.5                  # between two looks at how clear the picture is
@@ -273,7 +275,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     folder = ClearFolder(cfg.rate_sps, freq_hz, tone, finder.harmonic, cfg.h_total, cfg.v_total,
                          max_s)
     say = getattr(sidebar, "answer", None) or (lambda text: text and log(text))
-    post = Post(cfg, source, freq_hz, finder.harmonic, getattr(sidebar, "options", None), say)
+    options = getattr(sidebar, "options", None)
+    post = Post(cfg, source, freq_hz, finder.harmonic, options, say)
     folder.follow = post.on("follow")
     if post.hopper is None and post.on("join"):
         log("slice joining is on, but needs a radio that can retune without stopping "
@@ -333,6 +336,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     drawn = time.monotonic()
     sched = None
     draw_s = cfg.h_total * cfg.v_total / cfg.pixel_clock_hz    # one picture's work, measured
+    singles: deque[np.ndarray] = deque(maxlen=2)               # the last frames shown on their own
+    single_clean = None               # how free of noise those are
 
     def waiting() -> bool:
         """While no samples come. The picture that stays must not look as if it were live."""
@@ -347,6 +352,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     def draw(f: np.ndarray) -> bool:
         """One frame on its own in the window, cut and drawn like the averaged picture."""
         nonlocal last, g, frames
+        singles.append(f)
         if crop is not None:
             y, x = crop.origin
             last = active_view(finer(f, more), cfg.width, cfg.height, cfg.h_total, cfg.v_total,
@@ -359,18 +365,29 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         return all([s.show(g) for s in sinks])
 
     def status() -> None:
-        nonlocal due_detail
+        nonlocal due_detail, single_clean
         if sidebar is None:
             return
+        detail = proven(folder.detail, folder.looked_s) if folder.looks else None
+        if not detail or not folder.locked:
+            clean = None
+        elif folder.max_n < 1:
+            clean = single_clean
+        else:
+            clean = estimate(detail, folder.seconds)
         sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost, cfg.rate_sps,
-                              tone, newest, proven(folder.detail, folder.looked_s) > 0
-                              if folder.looks else None))
+                              tone, newest, None if detail is None else detail > 0, clean))
         if hasattr(sidebar, "joining"):
             sidebar.joining(post.progress)
         if crop is not None and crop_locked and signal_t >= due_detail:
             due_detail = signal_t + DETAIL_S
-            folder.look(lambda r, at=crop.origin: active_view(
-                r, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at))
+
+            def cut(r: np.ndarray, at=crop.origin) -> np.ndarray:
+                return active_view(r, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at)
+
+            folder.look(cut)
+            if folder.max_n < 1 and len(singles) == 2 and options is not None and options.stats:
+                single_clean = alike(*(inside(cut(np.abs(f))) for f in singles)) or None
 
     try:
         for pieces, took, gone in _ahead(ridden(), lambda: folder.locked, waiting):

@@ -66,6 +66,7 @@ OPTIONS = (
              "can get letters wrong."),
 )
 BY_KEY = {o.key: o for o in OPTIONS}
+SHOWN = {"stats": True}         # parts of the window that can be hidden, as they start the first time
 
 
 @dataclass(frozen=True)
@@ -135,12 +136,14 @@ class Options:
 
     def __init__(self, where: Path | None = None, remember: bool = True) -> None:
         self.where, self.remember = where or path(), remember
-        self.values = {o.key: o.on for o in OPTIONS} | {s.key: s.start for s in SETTINGS}
+        self.values = {o.key: o.on for o in OPTIONS} | SHOWN | \
+            {s.key: s.start for s in SETTINGS}
         self.asked: set[str] = set()           # buttons pressed, until the live view takes them
         if remember:
             try:
                 saved = json.loads(self.where.read_text())
-                self.values.update({k: bool(v) for k, v in saved.items() if k in BY_KEY})
+                self.values.update({k: bool(v) for k, v in saved.items()
+                                    if k in BY_KEY or k in SHOWN})
                 self.values.update({k: SETTING[k].fit(v) for k, v in saved.items() if k in SETTING})
             except (OSError, ValueError, AttributeError):
                 pass
