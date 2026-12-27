@@ -330,7 +330,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
 
     came = time.monotonic()
     paced = getattr(source, "realtime", False)
-    shown_at = time.monotonic()
+    drawn = time.monotonic()
     draw_s = cfg.h_total * cfg.v_total / cfg.pixel_clock_hz    # one picture's work, measured
 
     def waiting() -> bool:
@@ -343,23 +343,79 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                 sidebar.say("nothing comes from the radio")
         return alive_now()
 
+    def draw(f: np.ndarray) -> bool:
+        """One frame on its own in the window, cut and drawn like the averaged picture."""
+        nonlocal last, g, frames
+        if crop is not None:
+            y, x = crop.origin
+            last = active_view(finer(f, more), cfg.width, cfg.height, cfg.h_total, cfg.v_total,
+                               origin=(y, x * more - more // 2))
+        else:
+            last = finer(f, more)
+        look = getattr(sidebar, "look", None)
+        g = grey(look is not None and look.phase, new=True)
+        frames += 1
+        return all([s.show(g) for s in sinks])
+
+    def status() -> None:
+        nonlocal due_detail
+        if sidebar is None:
+            return
+        sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost, cfg.rate_sps,
+                              tone, newest, proven(folder.detail, folder.looked_s) > 0
+                              if folder.looks else None))
+        if hasattr(sidebar, "joining"):
+            sidebar.joining(post.progress)
+        if crop is not None and crop_locked and signal_t >= due_detail:
+            due_detail = signal_t + DETAIL_S
+            folder.look(lambda r, at=crop.origin: active_view(
+                r, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at))
+
     try:
         for pieces, took, gone in _ahead(ridden(), lambda: folder.locked, waiting):
             t0 = came = time.monotonic()
+            alive = True
             # Average Disabled: every frame on its own, as a single-frame viewer shows it
             single = folder.locked and folder.max_n < 1
             folder.keep_frames = single
             if not single:
                 folder.frames.clear()
-            folder.take(pieces)
+            if single and paced and pieces:
+                # one frame at a time, drawn between them, so that the work of the beats beneath is
+                # spread out too: taking a whole chunk first left a gap four times a second
+                per = 0.9 * took / len(pieces)
+                for i, p in enumerate(pieces):
+                    folder.take([p])
+                    if folder.frames and alive and \
+                            time.monotonic() - drawn >= max(per, 2 * draw_s):
+                        f = folder.frames[-1]       # the newest: one that waited is old news
+                        folder.frames.clear()
+                        t1 = time.monotonic()
+                        alive = draw(f) and alive
+                        drawn = time.monotonic()
+                        draw_s += (drawn - t1 - draw_s) * 0.1
+                    wait = t0 + (i + 1) * per - time.monotonic()
+                    if wait > 0:                    # as the screen sent them, not in bursts
+                        time.sleep(wait)
+                folder.frames.clear()
+            else:
+                folder.take(pieces)
             signal_t += took
             # as a share of the last ten seconds. What was missed before the first piece is no loss
             lost += (gone / took - lost) * min(1.0, took / 10) if frames else 0.0
-            alive = alive_now()
+            alive = alive_now() and alive
             look = getattr(sidebar, "look", None)
             post.tick(folder, signal_t, folder.start.rider.tone if folder.locked else tone,
                       look is not None and look.phase)
             img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
+            if img is not None and single:          # only where the page sits, and the sidebar
+                if crop is None or signal_t >= due_crop:
+                    crop = crop or BlankingFinder(img.shape, h_blank, cfg.v_total - cfg.height)
+                    crop.look(img)
+                    due_crop = signal_t + cfg.crop_every_s
+                img = None
+                status()
+                due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
             if img is not None:
                 shown, before = post.clean(img, signal_t), last
                 if cfg.crop:
@@ -380,56 +436,12 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                         s.redraw = grey
                 if g is None or last is not before:       # a joined one stays for a while
                     g = grey(look is not None and look.phase, new=True)
-                if sidebar is not None:
-                    sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost,
-                                          cfg.rate_sps, tone, newest,
-                                          proven(folder.detail, folder.looked_s) > 0 if folder.looks
-                                          else None))
-                    if hasattr(sidebar, "joining"):
-                        sidebar.joining(post.progress)
-                    if crop_locked and signal_t >= due_detail:
-                        due_detail = signal_t + DETAIL_S
-                        folder.look(lambda r, at=crop.origin: active_view(
-                            r, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at))
-                if not single:
-                    alive = all([s.show(g) for s in sinks]) and alive
-                    frames += 1
+                status()
+                alive = all([s.show(g) for s in sinks]) and alive
+                frames += 1
                 due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
-            if single and folder.frames:
-                look = getattr(sidebar, "look", None)
-                todo = list(folder.frames)
-                folder.frames.clear()
-                if paced:
-                    # what this computer can draw in half the time the samples took, the newest
-                    # last: a slow one skips pictures instead of losing signal (uConsole: about 22 ms
-                    # a picture, every one of 60 a second lost 42 % of the signal)
-                    room = max(1, int(0.5 * took / max(draw_s, 1e-3)))
-                    if room < len(todo):
-                        todo = [todo[round(i)] for i in np.linspace(len(todo) - 1, 0, room)][::-1]
-                    # spread over what is left of this chunk's time, keeping a tenth spare
-                    step_s = max(0.0, 0.9 * took - (time.monotonic() - t0)) / len(todo)
-                for f in todo:
-                    if not alive:
-                        break
-                    t1 = time.monotonic()
-                    if crop is not None:
-                        y, x = crop.origin
-                        last = active_view(finer(f, more), cfg.width, cfg.height, cfg.h_total,
-                                           cfg.v_total, origin=(y, x * more - more // 2))
-                    else:
-                        last = finer(f, more)
-                    g = grey(look is not None and look.phase, new=True)
-                    wait = 0.0
-                    if paced:                  # spread out, not in bursts of a chunk
-                        wait = shown_at + step_s - time.monotonic()
-                        if wait > 0:
-                            time.sleep(wait)
-                        shown_at = max(shown_at + step_s, time.monotonic() - 2 * step_s)
-                    alive = all([s.show(g) for s in sinks]) and alive
-                    frames += 1
-                    if paced:
-                        spent = time.monotonic() - t1 - max(0.0, wait)
-                        draw_s += (spent - draw_s) * 0.1
+            while single and folder.frames and alive:     # read flat out: every one
+                alive = draw(folder.frames.popleft()) and alive
             busy += time.monotonic() - t0
             sys.stderr.write(f"\r[{signal_t:6.1f}s] {'locked   ' if folder.locked else 'searching'}  "
                              f"sure {100 * folder.quality:3.0f}%  averaging {folder.seconds:4.1f} s  "

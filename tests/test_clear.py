@@ -526,3 +526,37 @@ def test_a_slow_window_skips_single_frames_instead_of_falling_behind():
               log=lambda m: None)
     late = len(keep.frames)
     assert 5 < late < 0.5 / 0.03 * 5 + 10           # some, but no more than half the time allows
+
+
+def test_single_frames_come_evenly_not_in_bursts(monkeypatch):
+    """uConsole: a whole chunk's work came first, then its pictures, so they came in bursts with a
+    pause four times a second. Frames are now taken and drawn one at a time."""
+    import time
+
+    from rephos.live.sidebar import OFF_S
+
+    class Timed(Keep):
+        def __init__(self):
+            super().__init__()
+            self.at = []
+
+        def show(self, g):
+            self.at.append(time.monotonic())
+            return super().show(g)
+
+    class Live(Source):
+        realtime = True
+
+    beat = clear.ClearFolder._beat
+
+    def slow(self, *a, **k):                           # a beat's work as long as on a uConsole
+        time.sleep(0.04)
+        return beat(self, *a, **k)
+
+    monkeypatch.setattr(clear.ClearFolder, "_beat", slow)
+    keep = Timed()
+    run_clear(LiveConfig(rate_sps=FS), Live(leak(5, 10)), [keep], FREQ, max_s=OFF_S,
+              log=lambda m: None)
+    gaps = np.diff(keep.at[len(keep.at) // 2:])         # once it runs steadily
+    assert len(gaps) > 20
+    assert gaps.max() < 0.09, gaps.max()               # a chunk of 0.25 s held 0.1 s of beats
