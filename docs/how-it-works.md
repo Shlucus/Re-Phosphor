@@ -73,6 +73,25 @@ By default the picture shows the strength of the wave at every spot. Two colors 
 still differ in phase, and then text disappears into its page. The phase view finds the most common value
 on the screen, takes it as the background, and shows how far every spot is from it.
 
+## 6. Keep the window smooth
+
+The live view is a chain of four stages, each in a file of its own in `src/rephos/live/`, and each only
+knows what the one before it hands over:
+
+| Stage | File | Hands over |
+|---|---|---|
+| Listen: decode, take out other tones, follow the clock | `hear.py` | short stretches of samples that stand still |
+| Average | `clear.py` | a new average every six frames of the screen, ten a second at 60 Hz |
+| Draw: find the page, fill in between samples, colors | `draw.py` | a finished picture |
+| Show | `show.py` | |
+
+They run side by side on several cores (`lanes.py`), and `run.py` connects them. The window has its own
+thread and never waits for the others. If drawing is too slow for every picture, the ones that a newer
+one has overtaken are left out, so the view never falls behind the screen.
+
+While slice joining listens beside the band, the picture has to stand still: one radio can only listen in
+one place.
+
 ## The pictures in the README
 
 They come from real recordings of one monitor at 800x600, made with an RTL-SDR about 2 ft from the cable

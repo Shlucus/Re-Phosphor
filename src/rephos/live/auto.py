@@ -20,7 +20,7 @@ import numpy as np
 
 from rephos.live.mode import Timing
 from rephos.live.radio import RadioStopped
-from rephos.live.run import LiveConfig, run_clear, sidebar_of
+from rephos.live.run import LiveConfig, run_clear
 from rephos.live.scan import (
     BESIDE,
     FAINT,
@@ -32,6 +32,7 @@ from rephos.live.scan import (
     multiples,
     proven,
 )
+from rephos.live.show import sidebar_of
 from rephos.live.sidebar import Mark, Request, Tuning
 
 FOLLOW_PPM = 100.0              # the most the screens' clock may move at once when followed

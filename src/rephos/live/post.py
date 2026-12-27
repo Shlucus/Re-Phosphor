@@ -36,7 +36,6 @@ DOUBT_S = 3.0               # after the page looked changed, before it is compar
 SAME_PAGE = 0.7             # detail this alike to when joining began: still the same page
 SLIP_S = 3.0                # after lost samples were put right, only a lost average means a new page
 MOSTLY = 0.3                # ... or this much of it at once: a new page (the average starts over)
-REDRAW_S = 1.0              # the joined picture follows the live one this often
 AGREE = 0.4                 # how alike the two halves of the high slice must be, averaged over every
                             # pass so far (Pool), for the joined picture to be shown: noise alone
                             # averaged the same way reached 0.27 (28 tries); live at 1.5 ft 0.51-0.89
@@ -53,9 +52,11 @@ def _low_priority() -> None:
 
 
 class Worker:
-    """One job at a time on its own thread; the newest result waits to be taken."""
+    """One job at a time on its own thread; the newest result waits to be taken. inline: at once, in
+    run() itself, so that a signal read faster than it was sent gives the same on every computer."""
 
-    def __init__(self) -> None:
+    def __init__(self, inline: bool = False) -> None:
+        self.inline = inline
         self.thread: threading.Thread | None = None
         self.result = None
         self.error: BaseException | None = None
@@ -66,12 +67,16 @@ class Worker:
 
     def run(self, job: Callable[[], object]) -> None:
         def work() -> None:
-            _low_priority()
+            if not self.inline:
+                _low_priority()
             try:
                 self.result = job()
             except Exception as e:      # shown to the user, the live view goes on
                 self.error = e
 
+        if self.inline:
+            work()
+            return
         self.thread = threading.Thread(target=work, daemon=True)
         self.thread.start()
 
@@ -91,7 +96,8 @@ class Post:
         self.source = source
         self.hopper = self._hopper() if getattr(source, "can_hop", False) else None
         self.rounds = 0                             # asked for on this page: by Join now, or auto
-        self.joiner, self.aligner, self.cleaner = Worker(), Worker(), Worker()
+        flat_out = not getattr(source, "realtime", False)
+        self.joiner, self.aligner, self.cleaner = Worker(flat_out), Worker(flat_out), Worker()
         self.aligning = False
         self.blend = Blend()
         self.started = 0                            # rounds begun on this page
@@ -103,9 +109,6 @@ class Post:
         self.seconds_before = 0.0                   # how long the average was at the last tick
         self.slips, self.slip_t, self.slip_seconds = 0, -1e9, 0.0   # last lost samples, and then
         self.waiting_at: float | None = None        # since when Join now waits for it
-        self.joined: np.ndarray | None = None       # the joined raster, on top of the live one
-        self.cut: tuple | None = None               # where it was cut out, and that
-        self.drawn_at = -1e9
         self.pending: np.ndarray | None = None      # joined, waiting for the page to settle again
         self.pending_agree = self.aligned_agree = 1.0   # how clean that pass was
         self.next_round = 0.0
@@ -143,7 +146,7 @@ class Post:
         folder.follow = self.on("follow")
         # FoldNet's noise is only worth finding on a picture that stays as it is for a while
         self.still = folder.locked and _calm(folder) and folder.resets <= CHANGED
-        if folder.locked:              # how much of each bin of the average is still noise
+        if folder.locked and self.on("foldnet"):    # how much of each bin of the average is still noise
             n2 = float(np.mean(1 / np.maximum(folder.known, 1e-30)))
             self.noise_share = n2 / (n2 + folder.contrast + 1e-30)
         if self.hopper is None:
@@ -209,7 +212,7 @@ class Post:
                     self.say("joining starts as soon as the screen is still...")
         if not manual:
             self.rounds = max(self.rounds, rounds)
-        if not self.hopper.busy and (float(self.on("join_listen_s")),
+        if not self.hopper.asked and (float(self.on("join_listen_s")),
                                      float(self.on("join_step"))) != self.plan_of:
             self.hopper = self._hopper()                # times changed in Advanced settings
         busy = self.pending is not None or self.aligning or not self.joiner.idle
@@ -222,7 +225,7 @@ class Post:
             self.hopper.stop()
             self.pending = None
             return
-        waiting = self.started < self.rounds and not self.hopper.busy and self.joiner.idle \
+        waiting = self.started < self.rounds and not self.hopper.asked and self.joiner.idle \
             and self.pending is None and not self.aligning and self.why != ""
         if not waiting or not manual:
             self.waiting_at = None
@@ -235,7 +238,7 @@ class Post:
                                    "closer to the cable",
                       "Screen moving": "joining stopped: the screen kept moving; it needs a still "
                                        "page"}[self.why])
-        if still and self.started < self.rounds and not self.hopper.busy and self.joiner.idle \
+        if still and self.started < self.rounds and not self.hopper.asked and self.joiner.idle \
                 and not self.aligning \
                 and self.pending is None and self.hopper.slices is None \
                 and signal_t >= self.next_round:
@@ -291,25 +294,23 @@ class Post:
                 else:
                     self.blend.take(*done[1], agree=self.aligned_agree,
                                     alone=self.blend.pool is not None)
-                    self.drawn_at = -1e9
                     n = self.blend.rounds
                     self.say(f"sharper picture: {n} pass{'es' if n > 1 else ''} joined")
 
     def _forget(self) -> None:
-        self.blend, self.joined, self.pending, self.started = Blend(), None, None, 0
+        self.blend, self.pending, self.started = Blend(), None, 0
         self.page = self.doubt_at = None
         self.skipped = 0
         self.rounds = 0                         # a new page: Join now is asked for again
         if self.hopper is not None:
             self.hopper.stop()                  # what it hears now is from the old page
-        self.drawn_at = -1e9
 
     @property
     def progress(self) -> str:
         """What joining is doing, shown on the Join now button: "" when nothing was asked for."""
         if self.hopper is None or not self.on("join"):
             return ""
-        working = self.hopper.busy or self.hopper.slices is not None or not self.joiner.idle \
+        working = self.hopper.asked or self.hopper.slices is not None or not self.joiner.idle \
             or self.pending is not None or self.aligning
         if self.started < self.rounds or working:
             if not working and self.why:
@@ -352,20 +353,17 @@ class Post:
     def joining(self) -> bool:
         return self.blend.rounds > 0
 
-    def view(self, img: np.ndarray, origin: tuple[int, int], signal_t: float) -> np.ndarray:
+    def detail(self, img: np.ndarray, origin: tuple[int, int]) -> np.ndarray | None:
         """The live raster img with the joined detail, cut out like the live one (origin: in bins of
-        img). The very same array until it is drawn again."""
-        cfg = self.cfg
-        if self.joined is None or signal_t - self.drawn_at >= REDRAW_S:
-            self.joined, self.cut = self.blend.picture(img), None
-            self.drawn_at = signal_t
-        k = self.joined.shape[1] / img.shape[1]
+        img). None while nothing is joined. Runs on the drawing thread, beside tick()."""
+        cfg, blend = self.cfg, self.blend
+        if not blend.rounds:
+            return None
+        joined = blend.picture(img)
+        k = joined.shape[1] / img.shape[1]
         # as the live view does it with finer(): bin x is at x * k, the cut starts half a bin early
         at = origin[0], int(round(origin[1] * k)) - int(k) // 2
-        if self.cut is None or self.cut[0] != at:
-            self.cut = at, active_view(self.joined, cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                                       origin=at)
-        return self.cut[1]
+        return active_view(joined, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at)
 
     def clean(self, img: np.ndarray, signal_t: float) -> np.ndarray:
         """img with FoldNet's cleaning, once there is one. FoldNet runs on its own thread every few

@@ -10,7 +10,7 @@ import pytest
 
 from rephos.live import LiveConfig, clear, run_clear, still
 from rephos.live.folder import cu8_to_complex, finer
-from rephos.live.run import _ahead
+from rephos.live.lanes import ahead
 from rephos.live.still import CarrierFinder, Rider, find_steady_blanking
 
 FS, FREQ, H = 1.0e6, 280.2e6, 7
@@ -345,7 +345,7 @@ def test_samples_can_stay_as_the_radio_sent_them() -> None:
 
 
 def test_ahead_keeps_order_passes_errors_and_stops():
-    assert list(_ahead(iter(range(20)), lambda: True)) == list(range(20))
+    assert list(ahead(iter(range(20)), lambda: True)) == list(range(20))
 
     def broken():
         yield 1
@@ -353,11 +353,11 @@ def test_ahead_keeps_order_passes_errors_and_stops():
         raise OSError("radio gone")
 
     with pytest.raises(OSError, match="radio gone"):
-        list(_ahead(broken(), lambda: True))
+        list(ahead(broken(), lambda: True))
     before = threading.active_count()
-    ahead = _ahead(iter(range(1000)), lambda: True)
-    assert [next(ahead) for _ in range(3)] == [0, 1, 2]
-    ahead.close()
+    items = ahead(iter(range(1000)), lambda: True)
+    assert [next(items) for _ in range(3)] == [0, 1, 2]
+    items.close()
     assert threading.active_count() == before
 
 

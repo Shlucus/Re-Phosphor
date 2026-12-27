@@ -2,42 +2,35 @@
 
 from __future__ import annotations
 
-import math
-import queue
 import sys
-import threading
 import time
-from collections import deque
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 
 from rephos.live.clear import ClearFolder
+from rephos.live.draw import Drawer
 from rephos.live.folder import (
     CropLock,
     LiveFolder,
     active_view,
     cu8_envelope,
-    cu8_to_complex,
     deinterfere,
     ets_factor,
     find_blanking,
-    finer,
     refine_line_rate,
     search_line_rate,
     to_gray8,
 )
-from rephos.live.phase import PhaseView
+from rephos.live.hear import Hearing
+from rephos.live.lanes import WAIT_S, Bell, Lane, ahead
 from rephos.live.post import Post
-from rephos.live.scan import proven
-from rephos.live.sidebar import BINS, PIECES, Status
-from rephos.live.stats import alike, estimate
-from rephos.live.still import BlankingFinder, CarrierFinder, Notch, inside
+from rephos.live.show import SILENT_S, Playout, Report, Sinks
 
-FINER = 4                       # bins shown for each bin of the raster, at most: 4 pixels each is enough
-DETAIL_S = 1.5                  # between two looks at how clear the picture is
-WAIT_S = 0.015                  # between two looks at what the user does
-SILENT_S = 1.0                  # a live radio never pauses this long: say so
+PIECE_S = 0.05                  # of signal taken at a time when every picture is wanted at once: with
+                                # longer pieces the pictures would come late and in bursts
+AHEAD_S = 0.75                  # of signal that may wait, ready, for a picture that is late
 
 
 @dataclass
@@ -50,7 +43,7 @@ class LiveConfig:
     v_total: int = 628
     memory_s: float = 0.5           # averaging memory with adaptive off
     max_memory_s: float = 3.0       # adaptive: longest average where the screen stays still
-    refresh_s: float = 0.25
+    refresh_s: float = 0.25         # between two pictures. 0: every new one, as soon as it is there
     chunk_s: float = 0.25          # never longer than refresh_s (see run_live)
     crop_every_s: float = 1.0
     acquire_s: float = 3.0
@@ -234,300 +227,126 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     """The live view for close and far, still and moving: see rephos.live.clear. It needs to know
     where the radio is tuned. stop: optional callable (folder) -> bool, asked after every
     chunk, picture or not; the source is left open, so another run can carry on with it.
-    start: (tone, samples) just heard at this frequency, to begin with instead of a new search."""
+    start: (tone, samples) just heard at this frequency, to begin with instead of a new search.
+
+    Four stages, each in a module of its own and each beside the others on its own thread:
+
+        Hearing.stretches  ->  ClearFolder.take  ->  Drawer.draw  ->  Sinks.show
+        bytes to signal        signal to raster      raster to grey   grey to the window
+
+    This thread is the window's. It hands the work on, and looks after the window while it waits. The
+    stages never meet: what one gives to the next is not changed any more after that."""
     log = log or (lambda m: print(m, flush=True))
-    finder = CarrierFinder(cfg.rate_sps, freq_hz, cfg.pixel_clock_hz, cfg.h_total, cfg.v_total)
-    chunk_s = min(cfg.chunk_s, cfg.refresh_s) if cfg.refresh_s > 0 else cfg.chunk_s
-    chunks = source.chunks(2 * int(round(cfg.rate_sps * chunk_s)))
-    sidebar = sidebar_of(sinks)
-    newest = np.zeros(0, np.complex64)      # samples for the sidebar's live graph
-    block, heard = [], []
-    need = max(1, round(1.0 / chunk_s))
-    tone = score = 0.0
-    if start is not None:
-        tone, heard = start[0], [start[1]]
-        finder.push(start[1])
-    for b in chunks if start is None else ():
-        if getattr(source, "last_gap_bytes", 0):
-            block, heard = [], []     # a look at the spectrum needs unbroken samples
-        block.append(cu8_to_complex(b))
-        if not all([not hasattr(s, "poll") or s.poll() for s in sinks]):
-            return None                   # window closed
-        if len(block) >= need:
-            heard += block
-            finder.push(np.concatenate(block))
-            block = []
-            tone, score = finder.find()
-            if score >= 18 or finder.count >= cfg.acquire_s:
-                break
-    if finder.power is None:
-        log("no samples from source")
+    paced = getattr(source, "realtime", False)
+    piece_s = min(cfg.chunk_s, cfg.refresh_s) if cfg.refresh_s > 0 else PIECE_S
+    out = Sinks(sinks)
+    hearing = Hearing(cfg, source, freq_hz, piece_s, log)
+    if not hearing.search(start, out.poll):
         return None
-    clock = (freq_hz + tone) / finder.harmonic
-    log(f"tone at {(freq_hz + tone) / 1e6:.6f} MHz, {finder.harmonic} x the pixel clock "
-        f"({(clock / cfg.pixel_clock_hz - 1) * 1e6:+.1f} ppm)"
-        + (f", stands out {score:.0f}x" if start is None else ""))
-    if start is None and score < 12:
-        log("WARNING: no clear leak here. Check the frequency, the antenna and the screen mode.")
-    notch = Notch(cfg.rate_sps, finder.others(tone))
-    if notch.tones:
-        log(f"taking out {len(notch.tones)} strong tone(s) of other devices")
-    folder = ClearFolder(cfg.rate_sps, freq_hz, tone, finder.harmonic, cfg.h_total, cfg.v_total,
-                         max_s)
-    say = getattr(sidebar, "answer", None) or (lambda text: text and log(text))
-    options = getattr(sidebar, "options", None)
-    post = Post(cfg, source, freq_hz, finder.harmonic, options, say)
+    del start
+    folder = ClearFolder(cfg.rate_sps, freq_hz, hearing.tone, hearing.harmonic, cfg.h_total,
+                         cfg.v_total, max_s)
+    say = getattr(out.sidebar, "answer", None) or (lambda text: text and log(text))
+    post = Post(cfg, source, freq_hz, hearing.harmonic, getattr(out.sidebar, "options", None), say)
     folder.follow = post.on("follow")
     if post.hopper is None and post.on("join"):
         log("slice joining is on, but needs a radio that can retune without stopping "
             "(rtl_tcp, SoapySDR): not with this one")
-    for x in heard:                   # what the tone was found in counts for the picture too
-        folder.push(notch.clean(x))
-    h_blank = 1 - cfg.width / cfg.h_total
-    more = min(FINER, math.ceil(cfg.h_total / folder.nc / 4))
-    crop, crop_locked = None, False
-    signal_t = due = due_crop = sum(map(len, heard)) / cfg.rate_sps
-    del finder, start, heard, block   # a second and more of samples
-    busy, frames, wall = 0.0, 0, time.monotonic()
-    lost, due_detail = 0.0, 0.0
-    phases, last = None, None         # only while they are asked for; the picture on show
-    g = None                          # ... and in greys
-
-    def grey(phase: bool, new: bool = False) -> np.ndarray:
-        nonlocal phases
-        if not phase:
-            phases = None
-            return to_gray8(np.abs(last))
-        if phases is None or new:
-            phases = phases or PhaseView()
-            phases.follow(last)
-        return phases.draw(last)
-
-    def ridden():
-        """Everything up to the picture: read, decode, take out other devices, follow the tone.
-        Samples heard beside the band for slice joining are left out of the picture."""
-        nonlocal newest
-        at, away = 0, False
-        for b in chunks:
-            gap = getattr(source, "last_gap_bytes", 0)
-            if gap:
-                folder.skip(gap // 2)
-            at += gap // 2
-            mine = post.route(b, at, gap // 2)
-            at += len(b) // 2
-            took = (len(b) + gap) / (2 * cfg.rate_sps)
-            if not mine:
-                folder.skip(len(b) // 2)
-                away = True
-                yield [], took, gap / (2 * cfg.rate_sps)
-                continue
-            if away:                      # back from beside the band
-                folder.expect_slip()
-                away = False
-            if sidebar is not None:
-                newest = cu8_to_complex(b[:2 * PIECES * BINS])
-            yield folder.ride(notch.raw(b)), took, gap / (2 * cfg.rate_sps)
-
-    def alive_now() -> bool:
-        return all([not hasattr(s, "poll") or s.poll() for s in sinks])
-
+    signal_t = due = hearing.begin(folder)
+    drawer = Drawer(cfg, folder.nc, post.detail, out.fits)
+    out.on_redraw(drawer.redraw)
+    report, playout = Report(out, cfg.rate_sps, hearing.tone), Playout(paced)
+    bell = Bell()
+    folding, drawing = Lane(bell, inline=not paced), Lane(bell, inline=not paced)
+    raster: tuple[np.ndarray, float] | None = None      # the newest picture not drawn yet, and when
+    seen = -1                               # the folder's picture that was drawn last
     came = time.monotonic()
-    paced = getattr(source, "realtime", False)
-    drawn = time.monotonic()
-    sched = None
-    draw_s = cfg.h_total * cfg.v_total / cfg.pixel_clock_hz    # one picture's work, measured
-    singles: deque[np.ndarray] = deque(maxlen=2)               # the last frames shown on their own
-    single_clean = None               # how free of noise those are
 
-    def waiting() -> bool:
-        """While no samples come. The picture that stays must not look as if it were live."""
+    def show() -> bool:
+        """Puts what is drawn on the window, starts on what comes next, and lets the window answer."""
+        nonlocal raster
+        while True:
+            alive, now = True, time.monotonic()
+            done = drawing.take()
+            if done is not None and (done.phase == out.phase or not paced):   # else drawn anew since
+                alive = out.show(done)
+            if not drawing.idle:
+                break
+            frame = playout.next(now)
+            if frame is not None:
+                report.singles.append(frame[0])
+            elif raster is not None:
+                frame, raster = raster, None
+            else:
+                break
+            drawing.run(partial(drawer.draw, *frame, out.phase))
+            if not alive:
+                return False
+        return alive and out.poll()
+
+    def meanwhile() -> bool:
         if paced and time.monotonic() - came > SILENT_S:
-            for s in sinks:
-                if hasattr(s, "note"):
-                    s.note("nothing comes from the radio")
-            if sidebar is not None:
-                sidebar.say("nothing comes from the radio")
-        return alive_now()
+            out.silent()
+        return show()
 
-    def draw(f: np.ndarray) -> bool:
-        """One frame on its own in the window, cut and drawn like the averaged picture."""
-        nonlocal last, g, frames
-        singles.append(f)
-        if crop is not None:
-            y, x = crop.origin
-            last = active_view(finer(f, more), cfg.width, cfg.height, cfg.h_total, cfg.v_total,
-                               origin=(y, x * more - more // 2))
-        else:
-            last = finer(f, more)
-        look = getattr(sidebar, "look", None)
-        g = grey(look is not None and look.phase, new=True)
-        frames += 1
-        return all([s.show(g) for s in sinks])
+    def fold(pieces: list, measure: bool) -> None:
+        folder.take(pieces)
+        if measure:
+            report.measure(folder, drawer.cut)
 
-    def status() -> None:
-        nonlocal due_detail, single_clean
-        if sidebar is None:
-            return
-        detail = proven(folder.detail, folder.looked_s) if folder.looks else None
-        if not detail or not folder.locked:
-            clean = None
-        elif folder.max_n < 1:
-            clean = single_clean
-        else:
-            clean = estimate(detail, folder.seconds)
-        sidebar.status(Status(folder.locked, folder.quality, folder.seconds, lost, cfg.rate_sps,
-                              tone, newest, None if detail is None else detail > 0, clean))
-        if hasattr(sidebar, "joining"):
-            sidebar.joining(post.progress)
-        if crop is not None and crop_locked and signal_t >= due_detail:
-            due_detail = signal_t + DETAIL_S
-
-            def cut(r: np.ndarray, at=crop.origin) -> np.ndarray:
-                return active_view(r, cfg.width, cfg.height, cfg.h_total, cfg.v_total, origin=at)
-
-            folder.look(cut)
-            if folder.max_n < 1 and len(singles) == 2 and options is not None and options.stats:
-                single_clean = alike(*(inside(cut(np.abs(f))) for f in singles)) or None
+    def finish(lane: Lane) -> bool:
+        """The window answers until the lane is done. False: it was closed."""
+        alive = True
+        while not lane.idle and alive:
+            alive = show()
+            if not lane.idle:
+                bell.wait(playout.wait_s(time.monotonic(), WAIT_S))
+        lane.take()
+        return alive
 
     try:
-        for pieces, took, gone in _ahead(ridden(), lambda: folder.locked, waiting):
-            t0 = came = time.monotonic()
-            alive = True
-            # Average Disabled: every frame on its own, as a single-frame viewer shows it
-            single = folder.locked and folder.max_n < 1
+        stretches = ahead(hearing.stretches(folder, post.route), lambda: folder.locked, meanwhile,
+                          depth=max(3, round(AHEAD_S / piece_s)), bell=bell,
+                          wait_s=lambda: playout.wait_s(time.monotonic(), WAIT_S))
+        for heard in stretches:
+            came = time.monotonic()
+            single = folder.locked and folder.max_n < 1     # Average Disabled: every frame alone
             folder.keep_frames = single
-            if not single:
-                folder.frames.clear()
-            if single and paced and pieces:
-                # one frame at a time, drawn between them, so that the work of the beats beneath is
-                # spread out too: taking a whole chunk first left a gap four times a second
-                # on a clock that runs on from chunk to chunk, a tenth spare to catch up with. What
-                # was lost is no time to fill, or every loss would slow the next chunk down
-                per = 0.9 * (took - gone) / len(pieces)
-                sched = t0 if sched is None else max(t0 - 1.0, min(t0, sched + took))
-                for i, p in enumerate(pieces):
-                    folder.take([p])
-                    if folder.frames and alive and time.monotonic() - drawn >= max(per, draw_s):
-                        f = folder.frames[-1]       # the newest: one that waited is old news
-                        folder.frames.clear()
-                        t1 = time.monotonic()
-                        alive = draw(f) and alive
-                        drawn = time.monotonic()
-                        draw_s += (drawn - t1 - draw_s) * 0.1
-                    wait = sched + (i + 1) * per - time.monotonic()
-                    if wait > 0:                    # as the screen sent them, not in bursts
-                        time.sleep(wait)
-                folder.frames.clear()
+            folding.run(partial(fold, heard.pieces, drawer.placed and report.detail_due(signal_t)))
+            alive = finish(folding)
+            before, signal_t = signal_t, signal_t + heard.took
+            report.heard(heard.took, heard.gone)
+            post.tick(folder, signal_t, folder.start.rider.tone if folder.locked else hearing.tone,
+                      out.phase)
+            if single:
+                raster = None
+                playout.add(list(folder.frames), before + heard.gone, signal_t, time.monotonic())
             else:
-                folder.take(pieces)
-            signal_t += took
-            # as a share of the last ten seconds. What was missed before the first piece is no loss
-            lost += (gone / took - lost) * min(1.0, took / 10) if frames else 0.0
-            alive = alive_now() and alive
-            look = getattr(sidebar, "look", None)
-            post.tick(folder, signal_t, folder.start.rider.tone if folder.locked else tone,
-                      look is not None and look.phase)
-            img = folder.picture() if signal_t >= due - 0.5 * chunk_s else None
-            if img is not None and single:          # only where the page sits, and the sidebar
-                if crop is None or signal_t >= due_crop:
-                    crop = crop or BlankingFinder(img.shape, h_blank, cfg.v_total - cfg.height)
-                    crop.look(img)
-                    due_crop = signal_t + cfg.crop_every_s
-                img = None
-                status()
-                due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
-            if img is not None:
-                shown, before = post.clean(img, signal_t), last
-                if cfg.crop:
-                    if crop is None or not folder.locked or not crop_locked or signal_t >= due_crop:
-                        if not crop_locked:        # before the lock every raster may start elsewhere
-                            crop = BlankingFinder(img.shape, h_blank, cfg.v_total - cfg.height)
-                            crop_locked = folder.locked
-                        crop.look(img)
-                        due_crop = signal_t + cfg.crop_every_s
-                    y, x = crop.origin
-                    last = post.view(shown, crop.origin, signal_t) if post.joining else \
-                        active_view(finer(shown, more), cfg.width, cfg.height, cfg.h_total,
-                                    cfg.v_total, origin=(y, x * more - more // 2))
-                else:
-                    last = finer(shown, more)
-                for s in sinks:
-                    if hasattr(s, "redraw"):
-                        s.redraw = grey
-                if g is None or last is not before:       # a joined one stays for a while
-                    g = grey(look is not None and look.phase, new=True)
-                status()
-                alive = all([s.show(g) for s in sinks]) and alive
-                frames += 1
-                due = max(due + cfg.refresh_s, signal_t - 0.5 * chunk_s)
-            while single and folder.frames and alive:     # read flat out: every one
-                alive = draw(folder.frames.popleft()) and alive
-            busy += time.monotonic() - t0
-            sys.stderr.write(f"\r[{signal_t:6.1f}s] {'locked   ' if folder.locked else 'searching'}  "
-                             f"sure {100 * folder.quality:3.0f}%  averaging {folder.seconds:4.1f} s  "
-                             f"dropped {getattr(source, 'dropped_s', 0.0):.1f}s  "
-                             f"cpu {100 * busy / max(time.monotonic() - wall, 1e-9):4.0f}%  "
-                             f"views {frames}   ")
-            sys.stderr.flush()
+                playout.clear()
+            folder.frames.clear()
+            # by the clock, the same picture again if there is no other; or whenever there is a new one
+            if signal_t >= due - 0.5 * piece_s if cfg.refresh_s > 0 else folder.pictures != seen:
+                img = folder.picture()
+                if img is not None:
+                    seen = folder.pictures
+                    due = max(due + cfg.refresh_s, signal_t - 0.5 * piece_s)
+                    drawer.watch(img, folder.locked, signal_t)
+                    if not single:
+                        raster = post.clean(img, signal_t), signal_t
+            alive = alive and show()
+            report.busy += time.monotonic() - came
+            report.tell(signal_t, folder, hearing.sample, post.progress,
+                        getattr(source, "dropped_s", 0.0))
             if not alive or (max_seconds is not None and signal_t >= max_seconds):
                 break
             if stop is not None and stop(folder):
                 break
     finally:
         post.close()
+        folding.close()
+        drawing.close()
     sys.stderr.write("\n")
     return folder
-
-
-def sidebar_of(sinks: list):
-    """The sidebar of the first window that has one."""
-    return next((s.sidebar for s in sinks if getattr(s, "sidebar", None) is not None), None)
-
-
-def _ahead(items, ready, meanwhile=None, depth: int = 3):
-    """The same items, made on a second thread: one at a time, and from when ready() says so up to
-    `depth` ahead, so that two cores share the work. What is left of those when the caller stops is
-    lost. meanwhile: called all the time while there is nothing to do yet, so that a window answers at
-    once; ends it all by returning False."""
-    made: queue.SimpleQueue = queue.SimpleQueue()
-    wanted, done, end = threading.Semaphore(1), threading.Event(), object()
-
-    def work() -> None:
-        try:
-            for _ in iter(wanted.acquire, None):
-                if done.is_set():
-                    return
-                item = next(items, end)
-                made.put((item, None))
-                if item is end:
-                    return
-        except BaseException as e:      # raised again where the items are used
-            made.put((end, e))
-
-    worker = threading.Thread(target=work, daemon=True)
-    worker.start()
-    alone = False
-    try:
-        while True:
-            try:
-                item, error = made.get(timeout=None if meanwhile is None else WAIT_S)
-            except queue.Empty:
-                if not meanwhile():
-                    return
-                continue
-            if error is not None:
-                raise error
-            if item is end:
-                return
-            yield item
-            wanted.release()
-            if not alone and ready():
-                alone = True
-                wanted.release(depth)
-    finally:
-        done.set()
-        wanted.release()
-        worker.join(2)
 
 
 def _stretch(g: np.ndarray, shape: tuple[int, int]) -> np.ndarray:

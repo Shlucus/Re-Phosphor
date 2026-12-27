@@ -64,13 +64,17 @@ class ClearFolder:
         self.follow = True             # follow what moves and changes; off: one long average
         self.keep_frames = False       # also keep every frame on its own (Average Disabled)
         self.frames: deque[np.ndarray] = deque(maxlen=64)
+        self._seconds = self._quality = (-1, 0.0)       # beat that it was worked out at, and that
+        self.pictures = 0              # goes up whenever picture() has a new one
 
     @property
     def seconds(self) -> float:
         """How long the picture has been averaged where it stood still."""
         if not self.locked:
             return self.start.seconds
-        return float(np.median(self.known[::4])) * self.usual * self.beat_s
+        if self._seconds[0] != self.beats:      # asked for several times between two beats
+            self._seconds = self.beats, float(np.median(self.known[::4])) * self.usual * self.beat_s
+        return self._seconds[1]
 
     @property
     def quality(self) -> float:
@@ -78,8 +82,10 @@ class ClearFolder:
         are; then the share of its detail that is not noise, seen over areas as high as wide."""
         if not self.locked:
             return self.start.agreement() if self.start.half else 0.0
-        detail = self.contrast
-        return detail / (detail + float(np.mean(1 / self.known)) / 12)
+        if self._quality[0] != self.beats:
+            detail = self.contrast
+            self._quality = self.beats, detail / (detail + float(np.mean(1 / self.known)) / 12)
+        return self._quality[1]
 
     def look(self, view: Callable[[np.ndarray], np.ndarray]) -> None:
         """Measures how clear the picture is, as scan.measure does, in the last few beats. The halves
@@ -170,6 +176,7 @@ class ClearFolder:
             s.take(p)
             if s.fresh >= 20 and s.fresh % 10 == 0:
                 s.solve()
+                self.pictures += 1
                 if s.agreement() > 0.6:
                     self._begin()
                     self.at = p.at + len(p.y)
@@ -260,10 +267,8 @@ class ClearFolder:
             var = self._count(b, w, self.max_n / self.usual)
         self.ring.append((b, w))
         self.beats += 1
-        # one more beat adds next to nothing to a still picture
-        if self._settled() and self.beats % 2:
-            return
         self.shown = clean(self.mean, var)
+        self.pictures += 1
         self.contrast = float(np.var(self.shown))
         self.ref = self.shown if self.all_calm else self.shown * self.calm
         # one beat brings a strong picture back, a faint one loses half a minute of averaging
