@@ -551,16 +551,38 @@ def test_slices_as_the_radio_sent_them_join_the_same(monkeypatch) -> None:
         assert np.mean(np.abs(out[0] - other)) < 1e-3 * np.mean(np.abs(other))
 
 
-def test_a_joined_picture_is_cut_out_once() -> None:
+def test_the_joined_picture_follows_every_live_one() -> None:
+    """It was drawn anew once a second only, so with slices joined the live view went from four
+    pictures a second to one."""
     from rephos.live.post import Post
 
     post = Post(CFG, None, 100e6, 1, None, lambda text: None)
-    live = np.ones((VT, 20), np.complex64)
+    rng = np.random.default_rng(2)
+    live = (rng.standard_normal((VT, 20)) + 1j * rng.standard_normal((VT, 20))).astype(np.complex64)
+    assert post.detail(live, (2, 3)) is None                  # nothing joined yet
     post.blend.take(np.ones(4 * live.size, complex), 1.0, (VT, 80))
-    first = post.view(live, (2, 3), 0.0)
-    assert post.view(live, (2, 3), 0.5) is first              # nothing new to draw
-    assert post.view(live, (2, 4), 0.5) is not first
-    assert post.view(live, (2, 3), 5.0) is not first
+    first = post.detail(live, (2, 3))
+    assert first.dtype == np.complex64 and first.shape == (HG, W)
+    assert (post.detail(live, (2, 3)) == first).all()
+    assert (post.detail(2 * live, (2, 3)) != first).any()
+    assert (post.detail(live, (2, 4)) != first).any()
+
+
+def test_a_pass_asked_for_counts_before_the_radio_begins_it() -> None:
+    """Samples already waiting were looked at first, and each started and lost another pass."""
+    radio = Wide()
+    radio.tune(CENTRE, 0.0)
+    hopper = join.Hopper(radio, CENTRE, FS, listen_s=1.0)
+    assert not hopper.asked
+    hopper.begin()
+    assert hopper.asked and not hopper.busy
+    hopper.route(bytes(2000), 0)
+    assert hopper.asked and hopper.busy
+
+    bar = Bar(join_rounds=3, join_listen_s=2.0)
+    bar.options.ask("join")
+    run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=60.0, log=lambda m: None)
+    assert len(radio.hops) == 9                         # below, above and back, for every pass
 
 
 def test_one_noisy_spot_does_not_count_as_a_moving_screen() -> None:

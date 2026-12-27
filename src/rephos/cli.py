@@ -306,6 +306,14 @@ def _start(window, args, problem: str = ""):
         return finder
 
 
+def _every(args, files: bool) -> float:
+    """Seconds between two pictures. 0: each as soon as it is there, which is for eyes, not for files:
+    a video needs a steady rate, and nobody needs a .png written ten times a second."""
+    if args.every:
+        return args.every
+    return 0.25 if files or args.no_window or args.viewer != "tk" else 0.0
+
+
 def _live_auto(args) -> int:
     from importlib import import_module
     from threading import Thread
@@ -317,6 +325,7 @@ def _live_auto(args) -> int:
     if args.screen is not None and args.screen < 1:
         raise ValueError("--screen counts from 1")
     finder, sinks, problem = None, [], ""
+    every = _every(args, bool(args.png or args.mp4))
     try:
         vw, vh = args.view_width, round(args.view_width * 9 / 16)
         if not args.no_window:
@@ -329,7 +338,7 @@ def _live_auto(args) -> int:
         if args.png:
             sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
         if args.mp4:
-            sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
+            sinks.append(Mp4Sink(args.mp4, fps=1.0 / every, scale_w=vw, scale_h=vh))
         while True:
             finder = _start(sinks[0], args, problem) if asks else _finder(args)
             if finder is None:
@@ -337,7 +346,7 @@ def _live_auto(args) -> int:
             from rephos.live.auto import run_auto
             from rephos.live.run import LiveConfig
 
-            base = LiveConfig(refresh_s=args.every, crop=not args.no_crop)
+            base = LiveConfig(refresh_s=every, crop=not args.no_crop)
             try:
                 run_auto(finder, sinks, base, max_s=args.max_memory, max_seconds=args.seconds,
                          pick=args.screen, everything=args.all, first=not args.full_search)
@@ -382,15 +391,16 @@ def cmd_live(args) -> int:
         raise ValueError("say what the target is sending: --mode WxH@HZ (e.g. 1920x1080@60), "
                          f"or all of --width --height --h-total --v-total --refresh "
                          f"(missing {', '.join(missing)})")
+    # adding up in step needs the tuned frequency; the restore model was taught on strengths
+    envelope = args.envelope or bool(args.restore) or args.freq is None
+    every = _every(args, bool(args.png or args.mp4 or envelope))
     px = args.pixel_clock or t["h_total"] * t["v_total"] * refresh
     cfg = LiveConfig(rate_sps=args.rate, pixel_clock_hz=px, width=t["width"],
                      height=t["height"], h_total=t["h_total"], v_total=t["v_total"],
                      memory_s=args.memory, max_memory_s=args.max_memory or 3.0,
-                     refresh_s=args.every, crop=not args.no_crop,
+                     refresh_s=every, crop=not args.no_crop,
                      adaptive=not args.no_adaptive, smooth_rows=args.smooth, ets=args.ets,
                      fold_budget=args.fold_budget, deinterfere=args.deinterfere)
-    # adding up in step needs the tuned frequency; the restore model was taught on strengths
-    envelope = args.envelope or bool(args.restore) or args.freq is None
     if args.file and args.freq is None and not (args.envelope or args.restore):
         print("note: say with --freq what the recording was tuned to, and weak leaks show too")
 
@@ -414,10 +424,10 @@ def cmd_live(args) -> int:
     if args.png:
         sinks.append(PngSink(args.png, scale_w=vw, scale_h=vh))
     if args.mp4:
-        sinks.append(Mp4Sink(args.mp4, fps=1.0 / args.every, scale_w=vw, scale_h=vh))
+        sinks.append(Mp4Sink(args.mp4, fps=1.0 / every, scale_w=vw, scale_h=vh))
     print(f"live: {cfg.width}x{cfg.height} ({cfg.h_total}x{cfg.v_total}) "
           f"px clock {px / 1e6:.4f} MHz, {args.rate / 1e6:.3f} MS/s, "
-          f"view every {cfg.refresh_s:g} s. Ctrl+C to stop.")
+          f"{f'view every {every:g} s' if every else 'every new view'}. Ctrl+C to stop.")
     try:
         if envelope:
             source = open_source(args.freq, args.gain)
@@ -611,7 +621,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "for a faint picture, with --envelope 3). Longer = cleaner "
                          "still test screens, but a change too faint to detect can linger "
                          "this long")
-    sp.add_argument("--every", type=float, default=0.25, help="view refresh (s)")
+    sp.add_argument("--every", type=float,
+                    help="seconds between two pictures (default: every new one in the window, 0.25 "
+                         "for files and --envelope)")
     sp.add_argument("--no-adaptive", action="store_true",
                     help="with --envelope: one --memory average everywhere (default: average "
                          "still areas for as long as they stay still, follow changed areas at once)")

@@ -13,6 +13,7 @@ Everything here is done on samples that were already heard: Spectrum per slice, 
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -357,6 +358,11 @@ class Hopper:
         self.busy = False
         self.slices: list[Slice] | None = None        # one round, until taken
 
+    @property
+    def asked(self) -> bool:
+        """A round is on, or begins with the next piece of samples."""
+        return self.wanted or self.busy
+
     def begin(self) -> None:
         if not self.busy:
             self.wanted = True
@@ -372,7 +378,7 @@ class Hopper:
         if not self.busy:
             if not self.wanted:
                 return True
-            self.wanted, self.busy, self.stopping = False, True, False
+            self.busy, self.wanted, self.stopping = True, False, False      # asked all along
             self.part, self.wait, self.done, self.keep, self.since = 0, 0, [], [], at
         if gap and self.part < len(self.plan):
             self.stopping = True                         # a slice must be unbroken
@@ -460,6 +466,7 @@ class Blend:
         self.weight = 0.0                       # what all rounds are worth together (see take())
         self.shape: tuple[int, int] | None = None
         self.ready: tuple | None = None         # see _outer()
+        self.lock = threading.Lock()            # pictures are drawn on another thread than take()'s
         self.pool: Pool | None = None           # the passes' slices, averaged (Post)
 
     def _outer(self, nl: int) -> tuple[np.ndarray, ...]:
@@ -473,8 +480,10 @@ class Blend:
             v = self.shape[0]
             joined = self.sum / (self.weight + self.DOUBT) * (np.abs((lines + v // 2) % v - v // 2)
                                                <= self.ROWS * v)
-            self.ready = (nl, joined * (1 - w), inside, lines[inside].astype(np.int64) % nl,
-                          joined[inside], w[inside])
+            # in single precision, as the raster is: a picture is needed ten times a second
+            self.ready = (nl, (joined * (1 - w)).astype(np.complex64), inside,
+                          lines[inside].astype(np.int64) % nl, joined[inside].astype(np.complex64),
+                          w[inside].astype(np.float32), self.shape)
         return self.ready[1:]
 
     @staticmethod
@@ -498,12 +507,13 @@ class Blend:
         about a / (1 - a), so a noisy round counts for less instead of being lost. alone: the round
         already holds all those before (Pool) and takes their place."""
         w = self.worth(agree)
-        if alone or self.sum is None:
-            self.sum, self.weight = moved * w, w
-        else:
-            self.sum, self.weight = self.sum + moved * w, self.weight + w
-        self.rounds += 1
-        self.shape, self.ready = shape, None
+        with self.lock:
+            if alone or self.sum is None:
+                self.sum, self.weight = moved * w, w
+            else:
+                self.sum, self.weight = self.sum + moved * w, self.weight + w
+            self.shape, self.ready = shape, None
+            self.rounds += 1
         return alike
 
     def align(self, frame: np.ndarray, live: np.ndarray
@@ -555,10 +565,13 @@ class Blend:
 
     def picture(self, live: np.ndarray) -> np.ndarray:
         """The live raster as fine as the joined frames, with what only they heard added."""
-        outer, inside, at, joined, w = self._outer(live.size)
-        L = np.fft.fft(live.ravel())[at]
+        with self.lock:
+            outer, inside, at, joined, w, shape = self._outer(live.size)
+        L = fft(live.ravel())[at]
         # the live phase may have turned a little since: put the joined part back onto it
-        turn = np.vdot(joined, L)
-        out = outer * (turn / abs(turn) if abs(turn) > 0 else 1.0)
-        out[inside] += L * w
-        return (np.fft.ifft(out) * (out.size / live.size)).astype(np.complex64).reshape(self.shape)
+        turn = complex(np.vdot(joined, L))
+        out = outer * np.complex64(turn / abs(turn) if abs(turn) > 0 else 1.0)
+        L *= w
+        out[inside] += L
+        out *= np.float32(1 / live.size)
+        return ifft(out, norm="forward", overwrite_x=True).reshape(shape)

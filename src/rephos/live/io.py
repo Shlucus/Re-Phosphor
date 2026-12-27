@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -113,6 +114,14 @@ class FileSource:
         pass
 
 
+class Fitted(NamedTuple):
+    """A picture as large as the window wants it, grey and in the colours of the look."""
+
+    picture: object             # both PIL images
+    look: Look
+    painted: object
+
+
 class TkSink:
     """Window via Tk (ships with Python). Call poll() often so the window stays responsive."""
 
@@ -192,12 +201,20 @@ class TkSink:
             raise KeyboardInterrupt
         return self.alive
 
-    def show(self, frame: np.ndarray) -> bool:
+    def fit(self, frame: np.ndarray) -> Fitted:
+        """The slow half of show(): touches nothing of the window, so any thread may do it."""
+        look, picture = self.look, self._fit(frame)
+        return Fitted(picture, look, look.paint(picture))
+
+    def show(self, frame: np.ndarray, fitted: Fitted | None = None) -> bool:
+        """fitted: what fit() made of it, if somebody did that already."""
         if not self.alive:
             return False
         if frame is not self._frame:             # the same one again is on the window already
-            self._picture = self._fit(frame)
-            self._put()
+            fitted = fitted or self.fit(frame)
+            self._picture = fitted.picture
+            # the user may have changed the colours since
+            self._put(fitted.painted if fitted.look == self.look else None)
             self._frame = frame
         self._note.place_forget()
         if self.start is not None:
@@ -221,11 +238,11 @@ class TkSink:
         at = ((np.arange(w) + 0.5) * (bins / w)).astype(np.intp)
         return Image.fromarray(np.take(frame.astype(np.uint8, copy=False), at, axis=1), mode="L")
 
-    def _put(self) -> None:
-        """The picture on the window, in the colours asked for."""
+    def _put(self, painted=None) -> None:
+        """The picture on the window, in the colours asked for. painted: it has them already."""
         from PIL import ImageTk
 
-        im = self.look.paint(self._picture)
+        im = painted or self.look.paint(self._picture)
         photo = self._photos.get(im.mode)
         if photo is None or (photo.width(), photo.height()) != im.size:
             # Tk has less work with a grey one. A new one makes it lay the window out again

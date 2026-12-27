@@ -127,6 +127,7 @@ FoldNet don't change it. "-" means no picture is certain yet.
 | `--freq 320.2e6 --mode 800x600@60` | no search: stay on this frequency |
 | `--file rec.cu8 --freq ... --mode ...` | replay an `rtl_sdr` recording |
 | `--max-memory 60` | longest average in seconds |
+| `--every 0.5` | seconds between two pictures. Without it the window shows every new one, about ten a second, or every frame of the screen with Average on Disabled |
 | `--mp4 out.mp4` | save the view as a video (needs `ffmpeg`) |
 
 With `--freq` only the band in use is measured, and with a recording only the averaging can be changed.

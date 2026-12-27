@@ -44,6 +44,11 @@ Everything below will be the first release, 0.1.0.
   of noise the picture is. A button on the Live tab or the `s` key turns it on and off.
 - Less work for the same picture: fewer passes over the averages, a cheaper window, and slices joined
   in less time and memory.
+- The window shows every new picture as soon as it is there: ten a second instead of four, and also with
+  slice joining, which brought it down to one a second. `--every` sets a fixed pace instead.
+- Listening, averaging, drawing and the window each run on their own, so a click is answered while the
+  rest is busy.
+- Slice joining no longer loses passes that were asked for just before the radio began the one before.
 - FoldNet in the live view runs with NumPy alone: it cleans the averaged picture every few seconds,
   before it is drawn. Off at first; needs a model file.
 - Calculates the values between two samples, so the picture has no blocks.
