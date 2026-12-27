@@ -253,7 +253,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         log("slice joining is on, but needs a radio that can retune without stopping "
             "(rtl_tcp, SoapySDR): not with this one")
     signal_t = due = hearing.begin(folder)
-    drawer = Drawer(cfg, folder.nc, post.detail, out.fits)
+    drawer = Drawer(cfg, folder.nc, post.detail, out.fits, inline=not paced)
     out.on_redraw(drawer.redraw)
     report, playout = Report(out, cfg.rate_sps, hearing.tone), Playout(paced)
     bell = Bell()
@@ -284,6 +284,11 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
                 return False
         return alive and out.poll()
 
+    def pause() -> float:
+        """Until there may be something to do. A frame that is due while another is drawn has to wait for
+        the bell: asking again and again would take the time from the threads that work."""
+        return playout.wait_s(time.monotonic(), WAIT_S) if drawing.idle else WAIT_S
+
     def meanwhile() -> bool:
         if paced and time.monotonic() - came > SILENT_S:
             out.silent()
@@ -300,14 +305,14 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         while not lane.idle and alive:
             alive = show()
             if not lane.idle:
-                bell.wait(playout.wait_s(time.monotonic(), WAIT_S))
+                bell.wait(pause())
         lane.take()
         return alive
 
     try:
         stretches = ahead(hearing.stretches(folder, post.route), lambda: folder.locked, meanwhile,
                           depth=max(3, round(AHEAD_S / piece_s)), bell=bell,
-                          wait_s=lambda: playout.wait_s(time.monotonic(), WAIT_S))
+                          wait_s=pause)
         for heard in stretches:
             came = time.monotonic()
             single = folder.locked and folder.max_n < 1     # Average Disabled: every frame alone
@@ -345,6 +350,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
         post.close()
         folding.close()
         drawing.close()
+        drawer.close()
     sys.stderr.write("\n")
     return folder
 

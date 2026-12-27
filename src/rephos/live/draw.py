@@ -9,16 +9,26 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable
+from functools import partial
 from typing import NamedTuple
 
 import numpy as np
 
 from rephos.live.folder import active_view, finer, to_gray8
+from rephos.live.lanes import Bell, Lane
+from rephos.live.mode import porches
 from rephos.live.phase import PhaseView
 from rephos.live.still import BlankingFinder
 
 FOLLOW_S = 0.24                 # the phase view looks for the background again this often
 FINER = 4                       # bins shown for each bin of the raster, at most: 4 pixels each is enough
+
+
+def mode_porches(cfg) -> tuple:
+    """(mode, porches) for BlankingFinder, or nothing for a mode whose syncs are not known."""
+    mode = cfg.width, cfg.height, cfg.h_total, cfg.v_total
+    p = porches(*mode, cfg.pixel_clock_hz / (cfg.h_total * cfg.v_total))
+    return (mode, p) if p else ()
 
 
 class Drawn(NamedTuple):
@@ -29,13 +39,15 @@ class Drawn(NamedTuple):
 
 class Drawer:
     """detail: (raster, origin) -> the page with finer detail, or None when there is none to add.
-    fits: for each sink (grey picture) -> that picture made ready for it, or None."""
+    fits: for each sink (grey picture) -> that picture made ready for it, or None.
+    inline: nothing beside the caller's thread, for the same pictures on every computer."""
 
     def __init__(self, cfg, bins: int, detail: Callable = lambda raster, origin: None,
-                 fits: list[Callable | None] = ()) -> None:
+                 fits: list[Callable | None] = (), inline: bool = False) -> None:
         self.cfg, self.detail, self.fits = cfg, detail, fits
         self.more = min(FINER, math.ceil(cfg.h_total / bins / 4))
         self.finder: BlankingFinder | None = None
+        self.looking = Lane(Bell(), inline)     # the finder's, once there is a place to go on with
         self.placed = False                     # found on a locked raster: it stays where it is
         self.due = 0.0
         self.watched: tuple[np.ndarray, bool, float] | None = None      # for the next look at it
@@ -61,16 +73,23 @@ class Drawer:
 
     def _place(self, raster: np.ndarray, locked: bool, t: float) -> None:
         """Looks where the page sits: about once a second, and all the time before the lock, when every
-        raster may start elsewhere."""
+        raster may start elsewhere. The later looks only confirm the place or correct it, and one
+        can take as long as several pictures: those don't wait for it."""
         cfg = self.cfg
         if not cfg.crop or (self.placed and locked and t < self.due):
             return
         if not self.placed:
             self.finder = BlankingFinder(raster.shape, 1 - cfg.width / cfg.h_total,
-                                         cfg.v_total - cfg.height)
+                                         cfg.v_total - cfg.height, *mode_porches(cfg))
+            self.finder.look(raster)
             self.placed = locked
-        self.finder.look(raster)
+        elif self.looking.idle:
+            self.looking.take()                 # raises what went wrong in the last one
+            self.looking.run(partial(self.finder.look, raster))
         self.due = t + cfg.crop_every_s
+
+    def close(self) -> None:
+        self.looking.close()
 
     def draw(self, raster: np.ndarray, t: float, phase: bool) -> Drawn:
         """A raster, averaged or one frame alone, as it goes to the window. t: when it was sent."""

@@ -95,6 +95,42 @@ def test_the_window_answers_while_the_averages_are_slow(monkeypatch) -> None:
     assert np.percentile(gaps, 95) < 0.05, gaps.max()   # one thread for all: 0.1 s
 
 
+class OnTime(Live):
+    """Samples come when a radio would have sent them."""
+
+    def chunks(self, nbytes):
+        began = time.monotonic()
+        for i, b in enumerate(super().chunks(nbytes)):
+            time.sleep(max(0.0, began + (i + 1) * nbytes / 2 / FS - time.monotonic()))
+            yield b
+
+
+def test_the_window_rests_while_a_late_frame_is_drawn() -> None:
+    """It asked without a pause whether the drawing was done, which held up all the other threads: a
+    slow drawing then cost half a second of signal."""
+    class Slow(Timed):
+        def fit(self, grey):
+            time.sleep(0.05)                            # three frames long
+            return grey
+
+        def show(self, g, fitted=None):
+            return super().show(g)
+
+    asked, wait_s = [], Playout.wait_s
+
+    def count(self, now, most):
+        asked.append(now)
+        return wait_s(self, now, most)
+
+    keep = Slow()
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(Playout, "wait_s", count)
+        run_clear(LiveConfig(rate_sps=FS), OnTime(leak(4, 10)), [keep], FREQ, max_s=0.05,
+                  log=lambda m: None)
+    assert len(keep.at) > 20
+    assert len(asked) < 4 * 400, len(asked)             # it was tens of thousands
+
+
 @pytest.mark.parametrize("words, files, want", [
     ([], False, 0.0), ([], True, 0.25), (["--no-window"], False, 0.25), (["--every", "1"], False, 1.0),
     (["--every", "0.5"], True, 0.5)])
