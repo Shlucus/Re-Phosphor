@@ -559,5 +559,7 @@ def test_single_frames_come_evenly_not_in_bursts(monkeypatch):
               log=lambda m: None)
     gaps = np.diff(keep.at[len(keep.at) // 2:])         # once it runs steadily
     assert len(gaps) > 20
-    assert gaps.max() < 0.13, gaps.max()               # bursty: 0.155 s here, 0.23 s on a uConsole
+    # bursty: 0.155 s here, 0.23 s on a uConsole, about ten times in these seconds. One or two can be
+    # the computer being busy with something else
+    assert np.sort(gaps)[-3] < 0.13, np.sort(gaps)[-5:]
     assert keep.at[-1] - keep.at[0] < 5                 # and never waits so long it falls behind

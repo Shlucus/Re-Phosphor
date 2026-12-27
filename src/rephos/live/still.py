@@ -727,10 +727,10 @@ class BlankingFinder:
         p = self.placer.find(raster, range(-6, 7) if wide else
                              range(self.turns - 1, self.turns + 2))
         self.looks += 1
-        if p.sure < self.SURE and self.origin is not None:
-            return self.origin              # a changing page or too faint: no place is surely right
-        if p.sure < self.SURE:
+        if p.sure < self.SURE:              # a changing page or too faint: no place is surely right
             self.looks = 0                  # the next look searches all turns again
+            if self.origin is not None:
+                return self.origin
         self.turns = p.turns
         y, x = p.row, round(p.bin) % raster.shape[1]
         near = max(2, raster.shape[0] // 300), max(1, round(0.02 * raster.shape[1]))
