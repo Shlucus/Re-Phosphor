@@ -555,10 +555,9 @@ def test_single_frames_come_evenly_not_in_bursts(monkeypatch):
 
     monkeypatch.setattr(clear.ClearFolder, "_beat", slow)
     keep = Timed()
-    start = time.monotonic()
     run_clear(LiveConfig(rate_sps=FS), Live(leak(5, 10)), [keep], FREQ, max_s=OFF_S,
               log=lambda m: None)
     gaps = np.diff(keep.at[len(keep.at) // 2:])         # once it runs steadily
     assert len(gaps) > 20
     assert gaps.max() < 0.13, gaps.max()               # bursty: 0.155 s here, 0.23 s on a uConsole
-    assert time.monotonic() - start < 5 * 1.15          # and never waits so long it falls behind
+    assert keep.at[-1] - keep.at[0] < 5                 # and never waits so long it falls behind
