@@ -111,6 +111,10 @@ SETTINGS = (
     Setting("join_between_s", "join", "Time between passes", 15.0,
             "Automatic mode only: how long to wait between two passes.", low=0.0, high=120.0,
             step=5.0, unit="s", only="join_mode=Automatic"),
+    Setting("join_average", "join", "Average passes", "On",
+            "On: the passes are averaged together before joining, so noisy passes add up to a "
+            "clean picture. Off: each pass is joined on its own and very noisy ones are skipped.",
+            choices=("On", "Off")),
     Setting("join_still_s", "join", "Wait for still screen", 8.0,
             "How long the screen must stay still before joining starts.", low=2.0, high=30.0,
             step=1.0, unit="s"),

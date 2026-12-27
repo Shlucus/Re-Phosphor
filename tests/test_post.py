@@ -644,7 +644,7 @@ def test_joining_ends_only_when_the_page_looks_different() -> None:
 def test_a_noisy_pass_counts_for_less_instead_of_being_lost() -> None:
     """Lucas: every pass was skipped as too noisy on a weaker signal. Passes now count by how clean
     their high slice was; only really bad ones (lost samples, a busy graphics card) are skipped."""
-    assert post.AGREE <= 0.6
+    assert post.ALONE <= 0.6
     rng = np.random.default_rng(6)
     truth = rng.standard_normal(400) + 1j * rng.standard_normal(400)
     clean = truth + 0.1 * rng.standard_normal(400)
@@ -690,3 +690,18 @@ def test_noisy_passes_averaged_first_beat_each_pass_joined_on_its_own() -> None:
     noise = [join._agree(line, *np.exp(2j * np.pi * rng.random((2, len(line)))), v)
              for _ in range(5)]
     assert out.agree > post.AGREE > max(noise)       # noise alone stays below the limit
+
+
+def test_averaging_can_be_turned_off_in_advanced_settings(monkeypatch) -> None:
+    """Lucas: averaging as a choice in Advanced settings; on unless turned off. Off, each pass is
+    joined on its own as before, and a pass too noisy alone is skipped."""
+    from rephos.live.options import SETTING
+    assert SETTING["join_average"].start == "On"
+    assert SETTING["join_average"].choices == ("On", "Off")
+    monkeypatch.setattr(post, "ALONE", 1.01)          # no pass alone is clean enough
+    bar = Bar(join_rounds=2, join_listen_s=2.0, join_average="Off")
+    bar.options.ask("join")
+    radio = Wide()
+    radio.tune(CENTRE, 0.0)
+    run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=40.0, log=lambda m: None)
+    assert sum("skipped: too noisy" in t for t in bar.said) == 2, bar.said

@@ -39,9 +39,10 @@ MOSTLY = 0.3                # ... or this much of it at once: a new page (the av
 REDRAW_S = 1.0              # the joined picture follows the live one this often
 AGREE = 0.4                 # how alike the two halves of the high slice must be, averaged over every
                             # pass so far (Pool), for the joined picture to be shown: noise alone
-                            # averaged the same way reached 0.27 (28 tries); live at 1.5 ft 0.51-0.89.
-                            # A pass on its own was once judged instead: 0.8, then 0.6, threw most
-                            # passes away on a weaker signal
+                            # averaged the same way reached 0.27 (28 tries); live at 1.5 ft 0.51-0.89
+ALONE = 0.6                 # the same for one pass on its own, when passes are not averaged (live,
+                            # good passes 0.87-0.98; lost samples or a busy graphics card 0.39-0.57);
+                            # above it a pass counts by how clean it is (Blend.take)
 
 
 def _low_priority() -> None:
@@ -264,9 +265,10 @@ class Post:
         done = self.joiner.take()
         if done is not None and done[1] is self.blend:          # not from a page since changed
             n, _, frame, agree = done
-            if agree < AGREE:
+            if agree < self.least:
                 self.skipped += 1
-                self.say(f"joining pass {n}: still too noisy ({agree:.2f}), kept for the next one")
+                self.say(f"joining pass {n}: still too noisy ({agree:.2f}), kept for the next one"
+                         if self.averaging else f"joining pass {n} skipped: too noisy ({agree:.2f})")
             else:
                 self.pending = frame
                 self.pending_agree = agree
@@ -287,7 +289,8 @@ class Post:
                     self.skipped += 1
                     self.say("slice joining: the slices did not fit, live picture kept")
                 else:
-                    self.blend.take(*done[1], agree=self.aligned_agree, alone=True)
+                    self.blend.take(*done[1], agree=self.aligned_agree,
+                                    alone=self.blend.pool is not None)
                     self.drawn_at = -1e9
                     n = self.blend.rounds
                     self.say(f"sharper picture: {n} pass{'es' if n > 1 else ''} joined")
@@ -326,13 +329,24 @@ class Post:
         first = spectrum(slices[0], cfg.rate_sps, frame_hz, cfg.v_total, per_line)
         rest = [spectrum(s, cfg.rate_sps, frame_hz, cfg.v_total, per_line, ppm=first.ppm)
                 for s in slices[1:]]
-        if blend.pool is None:
-            blend.pool = Pool(cfg.v_total, per_line, cfg.rate_sps)
-        pooled = blend.pool.add([first, *rest])
-        agree = pooled[-1].agree
-        if agree < AGREE:
+        spectra = [first, *rest]
+        if self.averaging:
+            if blend.pool is None:
+                blend.pool = Pool(cfg.v_total, per_line, cfg.rate_sps)
+            spectra = blend.pool.add(spectra)
+        agree = spectra[-1].agree
+        if agree < self.least:
             return None, agree
-        return join(pooled, cfg.v_total, per_line, cfg.rate_sps), agree
+        return join(spectra, cfg.v_total, per_line, cfg.rate_sps), agree
+
+    @property
+    def averaging(self) -> bool:
+        return self.on("join_average") != "Off"
+
+    @property
+    def least(self) -> float:
+        """How alike the high slice's halves must be for a joined frame to be shown."""
+        return AGREE if self.averaging else ALONE
 
     @property
     def joining(self) -> bool:
