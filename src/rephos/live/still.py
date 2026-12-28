@@ -20,7 +20,7 @@ from __future__ import annotations
 import itertools
 import warnings
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -573,6 +573,24 @@ def _along(a: np.ndarray, n: int, axis: int) -> np.ndarray:
     return total[(*at, slice(n, n + size))] - total[(*at, slice(0, size))]
 
 
+def _down(a: np.ndarray, spans: tuple) -> list[np.ndarray]:
+    """For each (rows, n): the sum of the n rows from each of those on, wrapping around."""
+    size, few = len(a), len(spans[0][0]) < len(a) // 16
+    if few:                                     # from one to the next, only the ends change
+        out = []
+        for rows, n in spans:
+            sums = [a.take(np.arange(rows[0], rows[0] + n), 0, mode="wrap").sum(0)]
+            for y in rows[:-1]:
+                sums.append(sums[-1] - a[y % size] + a[(y + n) % size])
+            out.append(np.array(sums))
+        return out
+    total = np.zeros((size + 1, *a.shape[1:]), a.dtype)
+    np.cumsum(a, 0, out=total[1:])
+    # past the last row it goes on at the first
+    return [total[(rows % size + n) % size] - total[rows % size]
+            + total[-1] * ((rows % size + n) // size)[:, None] for rows, n in spans]
+
+
 def _windows(a: np.ndarray, rows: int, cols: int) -> np.ndarray:
     """Sum of the rows x cols window that starts at each place, wrapping around."""
     return _along(_along(a, rows, 0), cols, 1)
@@ -639,6 +657,8 @@ class PlaceFinder:
     bin by bin, and only the best one is placed between bins."""
 
     FINER = 4                # places tried per bin, for the place itself
+    NEAR = 4                 # rows above and below the rough place, where it is looked for
+    SKIP = 4                 # every so many rows are enough to tell the turns that are surely wrong
 
     def __init__(self, width: int, height: int, h_total: int, v_total: int, p: Porches,
                  bins: int) -> None:
@@ -649,7 +669,12 @@ class PlaceFinder:
     def find(self, raster: np.ndarray, turns: range = range(-6, 7)) -> Place:
         """raster: complex, v_total rows of bins, averaged on the tone. turns: those tried."""
         line = raster.ravel().astype(np.complex64)
-        coarse = self._costs(line.reshape(raster.shape), turns, 1)
+        m = line.reshape(raster.shape)
+        everywhere = np.arange(len(m))
+        if len(turns) > 3:                      # all roughly, and the two that are left exactly
+            rough = self._costs(m, turns, 1, everywhere[::self.SKIP])
+            turns = sorted(rough, key=lambda k: rough[k].min())[:2]
+        coarse = self._costs(m, turns, 1, everywhere)
         order = sorted(coarse, key=lambda k: coarse[k].min())
         k = order[0]
         least, usual = float(coarse[k].min()), float(np.median(coarse[k]))
@@ -659,41 +684,44 @@ class PlaceFinder:
         if self.found is not None and (k, x) == self.found[:2] and abs(y - self.found[2]) <= 1:
             return self.found[3]._replace(sure=sure)    # as before: no need to look between the bins,
         at = k, x, y                                    # which takes longest
-        fine = _finer(line.reshape(raster.shape), self.FINER)
-        cost = self._costs(fine, range(k, k + 1), self.FINER)[k]
+        rows = np.arange(y - self.NEAR, y + self.NEAR + 1) % len(m)
+        cost = self._costs(_finer(m, self.FINER), [k], self.FINER, rows)[k]
         y, x = np.unravel_index(int(cost.argmin()), cost.shape)
-        place = Place(int(y), float(x) / self.FINER, k, sure)
+        place = Place(int(rows[y]), float(x) / self.FINER, k, sure)
         self.found = *at, place
         return place
 
-    def _costs(self, m: np.ndarray, turns: range, finer: int) -> dict[int, np.ndarray]:
-        """Log likelihood, negative, of the picture starting at each row and column, per turn.
-        Undoing a turn changes the phases, never the power, so what needs only the power is done once.
-        All areas are rows by columns, so running sums do."""
+    def _costs(self, m: np.ndarray, turns: Iterable[int], finer: int, rows: np.ndarray
+               ) -> dict[int, np.ndarray]:
+        """Log likelihood, negative, of the picture starting at each of these rows and each column, per
+        turn. Undoing a turn changes the phases, never the power, so what needs only the power is done
+        once. All areas are rows by columns, so running sums do."""
         areas, height = self.areas[finer], self.mode[1]
         first_v, n_v = height + self.porches.v_front, self.porches.v_sync
         (edge, wide), (left, narrow) = areas.edge, areas.inside
 
-        def around(columns: np.ndarray) -> np.ndarray:
-            """Sum of what is not surely blanking. columns: running sums over height + 2 rows."""
-            return np.roll(_along(columns, wide, 1), (1, -edge), (0, 1))
+        def around(tall: np.ndarray) -> np.ndarray:
+            """Sum of what is not surely blanking."""
+            return np.roll(_along(tall, wide, 1), -edge, 1)
 
+        # with a row more above and below, those are half picture
+        spans = (rows - 1, height + 2), (rows, height)
         power = m.real ** 2 + m.imag ** 2
-        tall, short = _along(power, height + 2, 0), _along(power, height, 0)
+        tall, short = _down(power, spans)
         in_blank = power.sum() - around(tall)
         in_page = np.roll(_along(short, narrow, 1), -left, 1)
         out = {}
         for k in turns:
             y = m if k == 0 else (m.ravel() * (areas.ramp if k > 0 else
                                                np.conj(areas.ramp)) ** abs(k)).reshape(m.shape)
-            tall, short = _along(y, height + 2, 0), _along(y, height, 0)
-            rows = y.sum(1)
-            stripe = ifft(fft(y.sum(0)) * np.conj(fft(areas.hsync)))[None]
+            tall, short = _down(y, spans)
+            across = y.sum(1)
+            stripe = ifft(fft(y.sum(0)) * np.conj(fft(areas.hsync)))[None].astype(np.complex64)
             for x in areas.both:                 # on the picture's rows that column is not blanking
-                stripe = stripe - areas.hsync[x] * np.roll(tall, (1, -x), (0, 1))
-            band = np.roll(_along(rows, n_v, 0), -first_v)[:, None]
-            c = rows.sum() - around(tall), stripe, band
-            explained = np.zeros(m.shape, np.float32)
+                stripe = stripe - np.float32(areas.hsync[x]) * np.roll(tall, -x, 1)
+            band = _along(across, n_v, 0)[(rows + first_v) % len(m)][:, None]
+            c = across.sum() - around(tall), stripe, band
+            explained = np.zeros(tall.shape, np.float32)
             for a in range(3):                  # c* inverse c, which is symmetric
                 left_c = sum(float((1 + (a != b)) * areas.inverse[a, b]) * c[b] for b in range(a, 3))
                 explained += c[a].real * left_c.real + c[a].imag * left_c.imag
