@@ -107,8 +107,13 @@ def test_the_exact_place_is_only_looked_for_when_the_rough_one_moves(monkeypatch
 
 
 @pytest.mark.parametrize("name,bins", [("800x600@60", 66), ("1920x1080@60", 37)])
-def test_running_sums_give_what_the_areas_themselves_do(name, bins):
+@pytest.mark.parametrize("in_c", [True, False])
+def test_running_sums_give_what_the_areas_themselves_do(name, bins, in_c, monkeypatch):
     """The cost of one place, added up value by value."""
+    if in_c and still.compiled is None:
+        pytest.skip("no C part here")
+    if not in_c:
+        monkeypatch.setattr(still, "compiled", None)
     t, p = COMMON_MODES[name], PORCHES[name]
     f = still.PlaceFinder(t.width, t.height, t.h_total, t.v_total, p, bins)
     m, a = raster(name, bins, at=(50, 7)).astype(np.complex64), f.areas[1]
@@ -127,3 +132,27 @@ def test_running_sums_give_what_the_areas_themselves_do(name, bins):
         rest = (np.abs(at) ** 2 * blank).sum() - np.real(np.conj(c) @ a.inverse @ c)
         want = blank.sum() * np.log(rest / blank.sum()) + page.size * np.log(page.var())
         assert cost[y, x] == pytest.approx(want, rel=2e-3)
+
+
+@pytest.mark.parametrize("name,bins", [("800x600@60", 66), ("1920x1080@60", 37)])
+def test_places_are_the_same_in_c_and_in_numpy(name, bins, monkeypatch):
+    if still.compiled is None:
+        pytest.skip("no C part here")
+    t = COMMON_MODES[name]
+    f = still.PlaceFinder(t.width, t.height, t.h_total, t.v_total, PORCHES[name], bins)
+    m = raster(name, bins, turns=2, at=(t.v_total - 3, bins - 2)).astype(np.complex64)
+
+    def run():
+        f.found = None
+        rows = np.arange(t.v_total)
+        near = np.arange(-4, 5) % t.v_total
+        return (f._costs(m, [0, 2, -5], 1, rows), f._costs(m, [1], 1, rows[::4]),
+                f._costs(still._finer(m, 4), [2], 4, near)), f.find(m)
+
+    fast, place = run()
+    monkeypatch.setattr(still, "compiled", None)
+    slow, same = run()
+    assert place[:3] == same[:3] and place.sure == pytest.approx(same.sure, abs=1e-3)
+    for a, b in zip(fast, slow, strict=True):
+        for k in a:
+            assert np.abs(a[k] - b[k]).max() < 2e-4 * np.ptp(b[k])

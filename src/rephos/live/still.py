@@ -31,7 +31,7 @@ from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, unifor
 from rephos.live.folder import cu8_to_complex
 from rephos.live.mode import Porches
 
-C_VERSION = 8
+C_VERSION = 9
 try:
     from rephos.live import _clear as compiled
     if getattr(compiled, "VERSION", 0) != C_VERSION:
@@ -635,7 +635,7 @@ def _areas(mode: tuple, p: Porches, bins: int, finer: int) -> _Areas:
     active = columns(0, width)
     # a row and a column beyond the picture's edges are half picture and count for neither
     edge, inside = _run(active >= 0.02), _run(active > 0.98)
-    hsync = columns(width + p.h_front, width + p.h_front + p.h_sync)
+    hsync = columns(width + p.h_front, width + p.h_front + p.h_sync).copy()
     both = np.flatnonzero((active >= 0.02) & (hsync > 0))   # columns with some of each
     blank = np.ones((v_total, n))
     blank[np.ix_(np.arange(-1, height + 1), active >= 0.02)] = 0
@@ -691,11 +691,22 @@ class PlaceFinder:
         self.found = *at, place
         return place
 
+    def _cost(self, m: np.ndarray, k: int, finer: int, rows: np.ndarray) -> np.ndarray:
+        """_costs() of one turn in C: a uConsole's cache is too small for whole pictures of sums."""
+        a, height, out = self.areas[finer], self.mode[1], np.empty((len(rows), m.shape[1]))
+        compiled.places(np.ascontiguousarray(m, np.complex64), out, a.hsync, a.inverse, *m.shape, k,
+                        int(rows[0]), int(rows[1] - rows[0]) % len(m), height,
+                        height + self.porches.v_front, self.porches.v_sync, *a.edge, *a.inside,
+                        a.blank_n, a.picture_n)
+        return out
+
     def _costs(self, m: np.ndarray, turns: Iterable[int], finer: int, rows: np.ndarray
                ) -> dict[int, np.ndarray]:
         """Log likelihood, negative, of the picture starting at each of these rows and each column, per
         turn. Undoing a turn changes the phases, never the power, so what needs only the power is done
-        once. All areas are rows by columns, so running sums do."""
+        once. All areas are rows by columns, so running sums do. rows: evenly spaced."""
+        if compiled is not None:
+            return {k: self._cost(m, k, finer, rows) for k in turns}
         areas, height = self.areas[finer], self.mode[1]
         first_v, n_v = height + self.porches.v_front, self.porches.v_sync
         (edge, wide), (left, narrow) = areas.edge, areas.inside
