@@ -959,7 +959,139 @@ static PyObject *comb(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* adds rows [from, from + n) of three pictures, times `by`, to the running sum of each */
+static void sum_rows(const float *ONLY x, double *ONLY sum, N h, N w, N from, N n, double by) {
+    N r, c;
+    for (r = from; r < from + n; r++) {
+        const float *p = x + wrap(r, h) * 3 * w;
+        for (c = 0; c < 3 * w; c++) sum[c] += by * p[c];
+    }
+}
+
+/* out[c]: sum of the n bins from c + first on; line: 2 w + 1 doubles */
+static void sum_bins(const double *ONLY x, double *ONLY out, N w, N first, N n, double *ONLY line) {
+    N c;
+    line[0] = 0;
+    for (c = 0; c < 2 * w; c++) line[c + 1] = line[c] + x[c < w ? c : c - w];
+    first = wrap(first, w);
+    for (c = 0; c < w; c++) {
+        N at = c + first < w ? c + first : c + first - w;
+        out[c] = line[at + n] - line[at];
+    }
+}
+
+/* places(x, out, hsync, inverse, rows, bins, turns, first, step, height, vsync row, vsync rows, edge,
+ * wide, left, narrow, blank, picture): PlaceFinder._costs for one turn, row by row, so that all it needs
+ * at a time stays in the cache. x: complex64; out: float64, one row for each start first + i step;
+ * hsync: float64, a value a bin; inverse: float64, 3 x 3; blank, picture: how many places those have */
+static PyObject *places(PyObject *self, PyObject *args) {
+    Py_buffer x, out, hsync, inverse;
+    N h, w, first, step, height, v_row, v_rows, edge, wide, left, narrow, r, c, i, count;
+    double turns, blank_n, page_n;
+    float *turned = NULL;
+    double *work = NULL;
+    N *both = NULL, shared = 0;
+    int ok = 0;
+    if (!PyArg_ParseTuple(args, "y*w*y*y*nndnnnnnnnnndd", &x, &out, &hsync, &inverse, &h, &w, &turns,
+                          &first, &step, &height, &v_row, &v_rows, &edge, &wide, &left, &narrow, &blank_n,
+                          &page_n))
+        return NULL;
+    count = h > 0 && w > 0 ? out.len / (N)(w * sizeof(double)) : 0;
+    if (h < 1 || w < 1 || x.len != h * w * 8 || out.len != count * w * (N)sizeof(double) || count < 1
+        || hsync.len != w * (N)sizeof(double) || inverse.len != 9 * (N)sizeof(double) || step < 1
+        || height < 1 || height + 2 > h || v_rows < 0 || v_rows > h || wide < 0 || wide > w || narrow < 0
+        || narrow > w)
+        PyErr_SetString(PyExc_ValueError, "places: sizes do not fit");
+    else if (!(turned = malloc(3 * h * w * sizeof *turned))
+             || !(work = calloc(20 * w + 1 + 2 * h, sizeof *work)) || !(both = malloc(w * sizeof *both)))
+        PyErr_NoMemory();
+    else {
+        const float *ONLY in = x.buf;
+        const double *ONLY sync = hsync.buf, *ONLY v = inverse.buf;
+        double *ONLY o = out.buf;
+        double *tall = work, *page = tall + 3 * w, *some = page + 3 * w, *line = some + 6 * w;
+        double *down = line + 2 * w + 1, *stripe = down + 2 * w, *bins = stripe + 2 * w;
+        double *across = bins + 2 * w;
+        double all_re = 0, all_im = 0, power = 0, by = -6.283185307179586 * turns / (double)(h * w);
+        ok = 1;
+        Py_BEGIN_ALLOW_THREADS
+        for (c = 0; c < w; c++) { bins[2 * c] = cos(by * c); bins[2 * c + 1] = sin(by * c); }
+        for (r = 0; r < h; r++) {           /* real, imaginary and power, a row of each */
+            const float *ONLY p = in + r * 2 * w;
+            float *ONLY re = turned + r * 3 * w, *ONLY im = re + w, *ONLY pw = im + w;
+            double co = cos(by * w * r), si = sin(by * w * r), sum_re = 0, sum_im = 0;
+            for (c = 0; c < w; c++) {
+                float a = (float)(co * bins[2 * c] - si * bins[2 * c + 1]);
+                float b = (float)(co * bins[2 * c + 1] + si * bins[2 * c]);
+                float u = p[2 * c], z = p[2 * c + 1];
+                re[c] = u * a - z * b;
+                im[c] = u * b + z * a;
+                pw[c] = u * u + z * z;
+            }
+            for (c = 0; c < w; c++) {
+                sum_re += re[c]; sum_im += im[c]; power += pw[c];
+                down[c] += re[c]; down[w + c] += im[c];
+            }
+            across[2 * r] = sum_re; across[2 * r + 1] = sum_im;
+            all_re += sum_re; all_im += sum_im;
+        }
+        for (i = 0; i < w; i++)
+            if (sync[i] > 0)
+                for (c = 0; c < w; c++) {
+                    N at = c + i < w ? c + i : c + i - w;
+                    stripe[c] += sync[i] * down[at]; stripe[w + c] += sync[i] * down[w + at];
+                }
+        for (r = 0; r < wide; r++)          /* in the picture's rows these bins are not all blanking */
+            if (sync[wrap(edge + r, w)] > 0) both[shared++] = wrap(edge + r, w);
+        sum_rows(turned, tall, h, w, first - 1, height + 2, 1);
+        sum_rows(turned, page, h, w, first, height, 1);
+        for (i = 0; i < count; i++, o += w) {
+            double band_re = 0, band_im = 0;
+            N row = first + i * step;
+            if (i) {                        /* from one start to the next only the ends change */
+                sum_rows(turned, tall, h, w, row - step - 1, step, -1);
+                sum_rows(turned, tall, h, w, row - step + height + 1, step, 1);
+                sum_rows(turned, page, h, w, row - step, step, -1);
+                sum_rows(turned, page, h, w, row - step + height, step, 1);
+            }
+            for (r = 0; r < v_rows; r++) {
+                N at = wrap(row + v_row + r, h);
+                band_re += across[2 * at]; band_im += across[2 * at + 1];
+            }
+            for (r = 0; r < 3; r++) {
+                sum_bins(tall + r * w, some + r * w, w, edge, wide, line);
+                sum_bins(page + r * w, some + (3 + r) * w, w, left, narrow, line);
+            }
+            for (c = 0; c < w; c++) {
+                double a_re = all_re - some[c], a_im = all_im - some[w + c], b_re = stripe[c],
+                       b_im = stripe[w + c], told, rest, in_page;
+                for (r = 0; r < shared; r++) {
+                    N at = c + both[r] < w ? c + both[r] : c + both[r] - w;
+                    b_re -= sync[both[r]] * tall[at]; b_im -= sync[both[r]] * tall[w + at];
+                }
+                told = v[0] * (a_re * a_re + a_im * a_im) + v[4] * (b_re * b_re + b_im * b_im)
+                       + v[8] * (band_re * band_re + band_im * band_im)
+                       + 2 * (v[1] * (a_re * b_re + a_im * b_im) + v[2] * (a_re * band_re + a_im * band_im)
+                              + v[5] * (b_re * band_re + b_im * band_im));
+                rest = power - some[2 * w + c] - told;
+                in_page = some[5 * w + c]
+                          - (some[3 * w + c] * some[3 * w + c] + some[4 * w + c] * some[4 * w + c]) / page_n;
+                o[c] = blank_n * log((rest > 1e-12 ? rest : 1e-12) / blank_n)
+                       + page_n * log((in_page > 1e-12 ? in_page : 1e-12) / page_n);
+            }
+        }
+        Py_END_ALLOW_THREADS
+    }
+    free(turned); free(work); free(both);
+    PyBuffer_Release(&x); PyBuffer_Release(&out); PyBuffer_Release(&hsync); PyBuffer_Release(&inverse);
+    if (!ok) return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
+    {"places", places, METH_VARARGS, "places(x, out, hsync, inverse, rows, bins, turns, first, step, "
+                                     "height, vsync row, vsync rows, edge, wide, left, narrow, blank, "
+                                     "picture)"},
     {"between", between, METH_VARARGS, "between(x, out, taps, count)"},
     {"energies", energies, METH_VARARGS, "energies(x, out, slope, rows, bins, tile)"},
     {"lean", lean, METH_VARARGS, "lean(total, x, by)"},
@@ -984,6 +1116,6 @@ static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_clear", NULL, -1, m
 PyMODINIT_FUNC PyInit__clear(void) {
     PyObject *m = PyModule_Create(&module);
     /* raise it together with C_VERSION in still.py when a function here changes how it is called */
-    if (m && PyModule_AddIntConstant(m, "VERSION", 8) < 0) { Py_DECREF(m); return NULL; }
+    if (m && PyModule_AddIntConstant(m, "VERSION", 9) < 0) { Py_DECREF(m); return NULL; }
     return m;
 }
