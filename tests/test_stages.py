@@ -73,6 +73,26 @@ def test_playout_spreads_a_burst_and_leaves_out_what_is_overtaken() -> None:
     assert [flat_out.next(5.0)[0] for _ in frames] == frames
 
 
+def test_drawing_rests_while_the_averages_are_late() -> None:
+    """uConsole: drawing 24 frames a second cost 1.5 % of the signal. A frame less is hardly seen."""
+    p, frame = Playout(paced=True), np.zeros(1)
+
+    def shown(begin: float, late: float) -> int:
+        n = 0
+        for i in range(60):                             # one second of signal
+            sent = begin + i / 60
+            p.add([frame], sent, sent + 1 / 60, sent + late)
+            n += p.next(sent + late) is not None
+        return n
+
+    assert shown(0.0, 0.02) == 60
+    assert 8 <= shown(1.0, 0.3) <= 12 and p.late        # some, so that the view never stands still
+    p.add([frame], 2.0, 2.0, 2.3)
+    assert p.wait_s(p.last, most=1.0) == pytest.approx(Playout.REST_S)
+    p.clear()
+    assert shown(2.0, 0.02) > 50 and not p.late
+
+
 def test_every_new_picture_is_shown_at_once() -> None:
     """The averages change ten times a second. A fixed 0.25 s showed four of those."""
     keep = Timed()
