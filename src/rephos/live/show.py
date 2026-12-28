@@ -73,14 +73,22 @@ class Sinks:
 class Playout:
     """Single frames, each shown when its turn comes. The radio hands them over a few at a time; shown
     like that they would come in bursts. So each waits as long after it was sent as the latest ones
-    did, and where drawing is too slow for all of them, those overtaken by a newer one are left out."""
+    did, and where drawing is too slow for all of them, those overtaken by a newer one are left out.
+    Where all the work together is too much for the computer, drawing takes a rest: a picture less is
+    hardly seen, but signal that is lost is missing from the average too."""
 
     CATCH_UP = 0.1              # how much faster than sent they may go after a hold-up
+    LATE_S = 0.1                # later than usual by this much, and the averages come first ...
+    REST_S = 0.1                # ... with a frame only this often until they are on time again
+    DRIFT = 1e-3                # how fast what is usual may grow: the two clocks are not quite alike
 
     def __init__(self, paced: bool) -> None:
         self.paced = paced      # else every frame is shown, as fast as it goes
         self.waiting: deque[tuple[float, np.ndarray]] = deque()
         self.behind: float | None = None        # from sent to shown, on two different clocks
+        self.usual: float | None = None         # from sent to averaged, at its best
+        self.late = False
+        self.last = 0.0                         # when a frame was handed out
 
     def add(self, frames: list[np.ndarray], since: float, until: float, now: float) -> None:
         """frames: sent evenly between these two moments of the signal."""
@@ -90,27 +98,36 @@ class Playout:
         late = now - since
         self.behind = late if self.behind is None else \
             max(late, self.behind - self.CATCH_UP * (until - since))
+        self.usual = late if self.usual is None else \
+            min(late, self.usual + self.DRIFT * (until - since))
+        self.late = late - self.usual > self.LATE_S
         self.waiting += [(since + i * each, f) for i, f in enumerate(frames)]
 
     def next(self, now: float) -> tuple[np.ndarray, float] | None:
         """The newest frame whose turn it is, and when it was sent."""
         out = None
+        if self.paced and self.late and now - self.last < self.REST_S:
+            return None
         while self.waiting and (not self.paced or self.waiting[0][0] + self.behind <= now):
             sent, frame = self.waiting.popleft()
             out = frame, sent
             if not self.paced:
                 break
+        if out is not None:
+            self.last = now
         return out
 
     def wait_s(self, now: float, most: float) -> float:
         """Until the next one is due."""
         if not self.waiting:
             return most
-        return min(most, max(0.0, self.waiting[0][0] + self.behind - now))
+        due = self.waiting[0][0] + self.behind
+        return min(most, max(0.0, (max(due, self.last + self.REST_S) if self.late else due) - now))
 
     def clear(self) -> None:
         self.waiting.clear()
-        self.behind = None
+        self.behind = self.usual = None
+        self.late = False
 
 
 class Report:

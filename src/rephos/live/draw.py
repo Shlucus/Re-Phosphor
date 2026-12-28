@@ -47,6 +47,8 @@ class Drawer:
         self.cfg, self.detail, self.fits = cfg, detail, fits
         self.more = min(FINER, math.ceil(cfg.h_total / bins / 4))
         self.finder: BlankingFinder | None = None
+        if cfg.crop:
+            self._new_finder(bins)              # what it works out once, before the first picture waits
         self.looking = Lane(Bell(), inline)     # the finder's, once there is a place to go on with
         self.placed = False                     # found on a locked raster: it stays where it is
         self.due = 0.0
@@ -71,6 +73,11 @@ class Drawer:
         drawn. Costs nothing here: may be called for every one."""
         self.watched = raster, locked, t
 
+    def _new_finder(self, bins: int) -> BlankingFinder:
+        cfg = self.cfg
+        return BlankingFinder((cfg.v_total, bins), 1 - cfg.width / cfg.h_total,
+                              cfg.v_total - cfg.height, *mode_porches(cfg))
+
     def _place(self, raster: np.ndarray, locked: bool, t: float) -> None:
         """Looks where the page sits: about once a second, and all the time before the lock, when every
         raster may start elsewhere. The later looks only confirm the place or correct it, and one
@@ -79,8 +86,7 @@ class Drawer:
         if not cfg.crop or (self.placed and locked and t < self.due):
             return
         if not self.placed:
-            self.finder = BlankingFinder(raster.shape, 1 - cfg.width / cfg.h_total,
-                                         cfg.v_total - cfg.height, *mode_porches(cfg))
+            self.finder = self._new_finder(raster.shape[1])
             self.finder.look(raster)
             self.placed = locked
         elif self.looking.idle:

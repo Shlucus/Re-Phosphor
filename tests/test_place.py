@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from rephos.live import still
 from rephos.live.mode import COMMON_MODES, PORCHES
 from rephos.live.still import BlankingFinder, CarrierFinder
 
@@ -92,3 +93,37 @@ def test_after_a_changing_page_all_tone_steps_are_tried_again_at_once():
         f.look(r.normal(size=(750, 56)) + 1j * r.normal(size=(750, 56)))
     m = raster("1280x720@60", 56, turns=3, at=(200, 20))
     assert f.look(m) == (200, 20) and f.turns == 3
+
+
+def test_the_exact_place_is_only_looked_for_when_the_rough_one_moves(monkeypatch):
+    """A look took 20 times as long as before, once a second: on a uConsole it cost signal."""
+    f, finer, exact = finder("1280x720@60", 56), still._finer, []
+    monkeypatch.setattr(still, "_finer", lambda *a: exact.append(1) or finer(*a))
+    for seed in range(4):
+        assert f.look(raster("1280x720@60", 56, at=(100, 10), seed=seed)) == (100, 10)
+    assert len(exact) == 1
+    assert f.look(raster("1280x720@60", 56, at=(300, 30))) == (300, 30)
+    assert len(exact) == 2
+
+
+@pytest.mark.parametrize("name,bins", [("800x600@60", 66), ("1920x1080@60", 37)])
+def test_running_sums_give_what_the_areas_themselves_do(name, bins):
+    """The cost of one place, added up value by value."""
+    t, p = COMMON_MODES[name], PORCHES[name]
+    f = still.PlaceFinder(t.width, t.height, t.h_total, t.v_total, p, bins)
+    m, a = raster(name, bins, at=(50, 7)).astype(np.complex64), f.areas[1]
+    cost = f._costs(m, range(1), 1)[0]
+    on = np.zeros(bins, bool), np.zeros(bins, bool)
+    for which, (first, n) in zip(on, (a.edge, a.inside), strict=True):
+        which[np.arange(first, first + n) % bins] = True
+    blank = np.ones((t.v_total, bins))
+    blank[np.ix_(np.arange(-1, t.height + 1), on[0])] = 0
+    vsync = np.zeros((t.v_total, 1))
+    vsync[t.height + p.v_front:t.height + p.v_front + p.v_sync] = 1
+    for y, x in ((50, 7), (50, 8), (0, 0), (t.v_total - 1, bins - 1)):
+        at = np.roll(m, (-y, -x), (0, 1))
+        page = at[:t.height, on[1]]
+        c = np.array([(at * area).sum() for area in (blank, blank * a.hsync, blank * vsync)])
+        rest = (np.abs(at) ** 2 * blank).sum() - np.real(np.conj(c) @ a.inverse @ c)
+        want = blank.sum() * np.log(rest / blank.sum()) + page.size * np.log(page.var())
+        assert cost[y, x] == pytest.approx(want, rel=2e-3)
