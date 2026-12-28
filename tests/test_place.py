@@ -112,7 +112,7 @@ def test_running_sums_give_what_the_areas_themselves_do(name, bins):
     t, p = COMMON_MODES[name], PORCHES[name]
     f = still.PlaceFinder(t.width, t.height, t.h_total, t.v_total, p, bins)
     m, a = raster(name, bins, at=(50, 7)).astype(np.complex64), f.areas[1]
-    cost = f._costs(m, range(1), 1)[0]
+    cost = f._costs(m, [0], 1, np.arange(t.v_total))[0]
     on = np.zeros(bins, bool), np.zeros(bins, bool)
     for which, (first, n) in zip(on, (a.edge, a.inside), strict=True):
         which[np.arange(first, first + n) % bins] = True
