@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -367,6 +368,18 @@ def _live_auto(args) -> int:
     return 0
 
 
+def _named_radio(args) -> str | None:
+    """For --freq: the radio asked for, or the first one found. None: an RTL-SDR read by rtl_sdr."""
+    from rephos.live.radio import find_radios
+
+    if args.radio in (None, "auto"):
+        if shutil.which("rtl_sdr"):
+            return None
+        found = find_radios()
+        return found[0].which if found else None
+    return args.radio
+
+
 def cmd_live(args) -> int:
     if args.freq is None and not args.file:
         if args.restore or args.envelope:
@@ -377,8 +390,10 @@ def cmd_live(args) -> int:
     from rephos.live.auto import run_fixed
     from rephos.live.io import FfplaySink, FileSource, Mp4Sink, PngSink, RtlSdrSource, TkSink
     from rephos.live.mode import lookup
+    from rephos.live.radio import open_radio, rate_of
 
-    args.rate = args.rate or 2.5e6
+    which = None if args.file else _named_radio(args)
+    args.rate = args.rate or rate_of(which or "rtl")
     args.gain = 40.0 if args.gain is None else args.gain
     # the target's timing: a named mode, with any explicit value overriding it
     base = lookup(args.mode) if args.mode else None
@@ -407,7 +422,15 @@ def cmd_live(args) -> int:
     def open_source(freq_hz, gain_db):
         if args.file:
             return FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
-        return RtlSdrSource(freq_hz, args.rate, gain_db, device=args.device, ppm=args.ppm)
+        if which is None:
+            return RtlSdrSource(freq_hz, args.rate, gain_db, device=args.device, ppm=args.ppm)
+        radio = open_radio(which, args.rate, device=args.device, ppm=args.ppm)
+        try:
+            radio.tune(freq_hz, gain_db)
+        except BaseException:
+            radio.close()
+            raise
+        return radio
 
     # square screen pixels: the window keeps the screen's (or the whole raster's) shape
     vh = round(args.view_width * (cfg.height / cfg.width if cfg.crop else cfg.v_total / cfg.h_total))
