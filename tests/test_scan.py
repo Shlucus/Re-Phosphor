@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import socket
+import subprocess
+import sys
 import threading
 import time
 
@@ -12,7 +14,7 @@ import pytest
 from rephos.live import auto
 from rephos.live.folder import cu8_to_complex
 from rephos.live.mode import cvt_reduced, known_timings, lookup
-from rephos.live.radio import HackRfRadio, Radio, Recordings, RtlTcpRadio, open_radio
+from rephos.live.radio import HackRfRadio, Radio, Recordings, RtlTcpRadio, _NamedPipe, open_radio
 from rephos.live.scan import Finder, Screen, Sighting, multiples, plan, reach
 
 FS = 2.5e6
@@ -594,3 +596,41 @@ def test_hackrf_gain_goes_to_the_first_stage_first() -> None:
 def test_unknown_radio_is_named() -> None:
     with pytest.raises(ValueError, match="unknown radio"):
         open_radio("toaster")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows pipes")
+def test_windows_pipe_keeps_every_byte() -> None:
+    pipe = _NamedPipe()
+    code = "import sys; open(sys.argv[1], 'wb').write(bytes(range(256)) * 4096 * 8)"
+    proc = subprocess.Popen([sys.executable, "-c", code, pipe.path])
+    assert pipe.wait(proc)
+    got = b""
+    while b := pipe.read(300_000):
+        got += b
+    pipe.close()
+    proc.wait()
+    assert got == bytes(range(256)) * 4096 * 8
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows pipes")
+def test_windows_pipe_notices_a_program_that_ends_without_writing() -> None:
+    pipe = _NamedPipe()
+    proc = subprocess.Popen([sys.executable, "-c", ""])
+    assert not pipe.wait(proc) and pipe.read(10) == b""
+    pipe.close()
+
+
+def test_a_fixed_frequency_uses_the_radio_asked_for(monkeypatch) -> None:
+    from types import SimpleNamespace as Args
+
+    from rephos import cli
+    from rephos.live import radio
+
+    monkeypatch.setattr(radio, "find_radios", lambda: [radio.Found("hackrf", "HackRF One")])
+    monkeypatch.setattr(cli.shutil, "which", lambda exe: None)
+    assert cli._named_radio(Args(radio=None)) == "hackrf"
+    assert cli._named_radio(Args(radio="rtl:1")) == "rtl:1"
+    monkeypatch.setattr(cli.shutil, "which", lambda exe: exe)
+    assert cli._named_radio(Args(radio=None)) is None           # rtl_sdr reads it, as ever
+    assert cli._named_radio(Args(radio="hackrf")) == "hackrf"
+    assert radio.rate_of("hackrf") == 4e6 and radio.rate_of("rtl:0") == 2.5e6

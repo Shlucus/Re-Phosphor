@@ -12,13 +12,16 @@ dropped here and counted, so whoever folds them can step over the hole.
 
 from __future__ import annotations
 
+import itertools
 import math
+import os
 import queue
 import re
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -235,6 +238,42 @@ class RtlTcpRadio(Radio):
         _stop(self.proc)
 
 
+class _NamedPipe:
+    """For Windows: a program told to write to `path` writes here. Its standard output is no good for
+    samples: hackrf_transfer leaves it in text mode, where a 13 is slipped in before every 10, and
+    it only holds a few kB, too little for 16 MS/s and up."""
+
+    HOLDS = 4 << 20
+    _made = itertools.count()
+
+    def __init__(self) -> None:
+        import _winapi
+
+        self._api = _winapi
+        self.path = rf"\\.\pipe\rephos-{os.getpid()}-{next(self._made)}"
+        self._h = _winapi.CreateNamedPipe(
+            self.path, _winapi.PIPE_ACCESS_INBOUND | _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE
+            | _winapi.FILE_FLAG_OVERLAPPED, _winapi.PIPE_WAIT, 1, 0, self.HOLDS, 0, 0)
+        self._opened = _winapi.ConnectNamedPipe(self._h, overlapped=True)
+
+    def wait(self, proc: subprocess.Popen) -> bool:
+        """Until the program opened the pipe. False: it ended without."""
+        events = [self._opened.event, int(proc._handle)]
+        return self._api.WaitForMultipleObjects(events, False, self._api.INFINITE) == 0
+
+    def read(self, n: int) -> bytes:
+        try:
+            job, _ = self._api.ReadFile(self._h, n, overlapped=True)
+            job.GetOverlappedResult(True)
+        except OSError:                          # the program ended
+            return b""
+        return job.getbuffer() or b""
+
+    def close(self) -> None:
+        self._opened.cancel()
+        self._api.CloseHandle(self._h)
+
+
 class HackRfRadio(Radio):
     low_hz, high_hz = 1e6, 6000e6
     max_gain_db = 80.0
@@ -268,17 +307,32 @@ class HackRfRadio(Radio):
         self._halt()
         self.freq_hz, self.gain_db = float(freq_hz), float(gain_db)
         first, last = self.gains(gain_db)
-        self.proc = subprocess.Popen(
-            [self.exe, "-r", "-", "-f", str(int(freq_hz)), "-s", str(int(self.rate_sps)),
-             "-l", str(first), "-g", str(last), "-a", "0"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
-        out = self.proc.stdout
+        pipe = _NamedPipe() if sys.platform == "win32" else None
+        try:
+            proc = self.proc = subprocess.Popen(
+                [self.exe, "-r", pipe.path if pipe else "-", "-f", str(int(freq_hz)),
+                 "-s", str(int(self.rate_sps)), "-l", str(first), "-g", str(last), "-a", "0"],
+                stdout=subprocess.DEVNULL if pipe else subprocess.PIPE, stderr=subprocess.DEVNULL,
+                bufsize=0)
+        except BaseException:
+            if pipe:
+                pipe.close()
+            raise
+        out = pipe or proc.stdout
 
         def read(n: int) -> bytes:               # signed to unsigned: turn the top bit
             return (np.frombuffer(_exactly(out.read, n), np.uint8) ^ 0x80).tobytes()
 
-        self._reader = threading.Thread(target=self._pump, daemon=True,
-                                        args=(read, self._run, 2 * int(self.settle_s * self.rate_sps)))
+        def pump(run: int, skip: int) -> None:
+            try:
+                if pipe:
+                    pipe.wait(proc)              # when it ended instead, read() says so
+                self._pump(read, run, skip)
+            finally:
+                out.close()
+
+        self._reader = threading.Thread(target=pump, daemon=True,
+                                        args=(self._run, 2 * int(self.settle_s * self.rate_sps)))
         self._reader.start()
 
     def close(self) -> None:
@@ -435,6 +489,13 @@ def find_radios() -> list[Found]:
     return out
 
 
+RATE_SPS = {"hackrf": 4e6}             # when none is given; every other radio 2.5e6
+
+
+def rate_of(which: str) -> float:
+    return RATE_SPS.get(which.partition(":")[0], 2.5e6)
+
+
 def open_radio(which: str = "auto", rate_sps: float | None = None, device: int = 0,
                ppm: int = 0) -> Radio:
     """which: auto, rtl, rtl:NUMBER, rtl_tcp://host:port, hackrf, soapy or soapy:driver=..."""
@@ -442,7 +503,7 @@ def open_radio(which: str = "auto", rate_sps: float | None = None, device: int =
     if kind == "rtl_tcp":
         return RtlTcpRadio(rate_sps or 2.5e6, address=rest.lstrip("/"), ppm=ppm)
     makers = {"rtl": lambda: RtlTcpRadio(rate_sps or 2.5e6, device=int(rest or device), ppm=ppm),
-              "hackrf": lambda: HackRfRadio(rate_sps or 4e6),
+              "hackrf": lambda: HackRfRadio(rate_sps or rate_of("hackrf")),
               "soapy": lambda: SoapyRadio(rate_sps or 2.5e6, rest)}
     if kind in makers:
         return makers[kind]()
