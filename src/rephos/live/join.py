@@ -26,7 +26,7 @@ ROW = 1000              # samples turned by the same phase
 PIECE_S = 0.5           # the tone's phase is followed piece by piece, it wanders a little
 MISS_LINES = 8          # how many frame-rate lines a tuning may miss the frequency asked for by
 SHIFT_BINS = 12         # how far slices of one stream may sit apart in time, in bins
-EDGE = 0.47             # of the sample rate: past this, a slice's own filter takes over
+EDGE = 0.47             # of the sample rate: past this, a slice's own filter takes over (Radio.edge)
 RAMP = 0.08             # of the sample rate: weights fade out over this towards the edge
 
 
@@ -59,7 +59,8 @@ def _complex(x: np.ndarray) -> np.ndarray:
     return x if np.iscomplexobj(x) else cu8_to_complex(x.ravel())
 
 
-def _offset(x: np.ndarray, rate: float, freq_hz: float, frame_hz: float, v_total: int) -> float:
+def _offset(x: np.ndarray, rate: float, freq_hz: float, frame_hz: float, v_total: int,
+            edge: float) -> float:
     """How far (Hz) the comb sits from where the tuning says, within half a frame rate: the offset
     that puts the most power on the lines of the line rate and their frame-rate neighbours. Which
     line is which is told later (_label)."""
@@ -72,8 +73,8 @@ def _offset(x: np.ndarray, rate: float, freq_hz: float, frame_hz: float, v_total
 
     d = rate / n
     line_hz = frame_hz * v_total
-    lines = np.arange(np.ceil((freq_hz - EDGE * rate) / line_hz),
-                      np.floor((freq_hz + EDGE * rate) / line_hz) + 1) * line_hz - freq_hz
+    lines = np.arange(np.ceil((freq_hz - edge * rate) / line_hz),
+                      np.floor((freq_hz + edge * rate) / line_hz) + 1) * line_hz - freq_hz
     near = (lines[:, None] + np.arange(-3, 4)[None] * frame_hz).ravel()
     span = int(3000 / d)
     centre = np.round(lines / d).astype(np.int64)
@@ -133,7 +134,7 @@ def _trust(line: np.ndarray, s1: np.ndarray, s2: np.ndarray, f: np.ndarray, v_to
 
 
 def spectrum(sl: Slice, rate: float, frame_hz: float, v_total: int, per_line: int,
-             ppm: float | None = None) -> Spectrum:
+             ppm: float | None = None, edge: float = EDGE) -> Spectrum:
     """The slice's average frame, as values on the comb. frame_hz: the screen's frame rate as this
     radio measures it (its tone over the number of frame-rate lines below it), so that it fits the
     radio's own sample clock; per_line: values per line of the raster (about rate / line rate).
@@ -143,7 +144,7 @@ def spectrum(sl: Slice, rate: float, frame_hz: float, v_total: int, per_line: in
     p = rate / frame_hz                              # samples per frame
     near_line = round(sl.freq_hz / frame_hz)
     car = near_line * frame_hz - sl.freq_hz          # puts the comb on whole values
-    car += _offset(sl.x, rate, sl.freq_hz, frame_hz, v_total)
+    car += _offset(sl.x, rate, sl.freq_hz, frame_hz, v_total, edge)
     n = int(PIECE_S * rate)
     z = np.array([fft(_frame(sl.x[b:b + n], sl.at + b, car / rate, p, m_all).astype(np.complex128))
                   for b in range(0, len(sl.x) - n + 1, n)])
@@ -151,7 +152,7 @@ def spectrum(sl: Slice, rate: float, frame_hz: float, v_total: int, per_line: in
     f = k * frame_hz
     # a tuning misses by a few lines of the comb (tuner steps): the strongest lines are those of the
     # line rate, every v_total-th one, which tells which line is which
-    inside = np.abs(f) < EDGE * rate
+    inside = np.abs(f) < edge * rate
     power = (np.abs(z) ** 2).mean(0)
     power = np.minimum(power, np.percentile(power[inside], 99.9))
     near_line -= max(range(-MISS_LINES, MISS_LINES + 1), key=lambda g: float(
@@ -180,10 +181,9 @@ def spectrum(sl: Slice, rate: float, frame_hz: float, v_total: int, per_line: in
     fix = np.sinc(k / m_all)
     half = len(z) // 2
     s, s1, s2 = z.mean(0) / fix, z[:half].mean(0) / fix, z[half:].mean(0) / fix
-    keep = np.abs(f) < EDGE * rate
-    order = np.argsort(k[keep])
-    line = (near_line + k[keep])[order]
-    s, s1, s2, f = s[keep][order], s1[keep][order], s2[keep][order], f[keep][order]
+    order = np.argsort(k[inside])
+    line = (near_line + k[inside])[order]
+    s, s1, s2, f = (v[inside][order] for v in (s, s1, s2, f))
     return Spectrum(line, s, s1, s2, f, _trust(line, s1, s2, f, v_total, rate),
                     _agree(line, s1, s2, v_total), ppm)
 
@@ -236,7 +236,7 @@ def _place(fixed: Spectrum, sl: Spectrum, per_frame: int, centre: int) -> Spectr
 
 
 def join(spectra: list[Spectrum], v_total: int, per_line: int, rate: float, up: int = 4,
-         first: int = 0) -> np.ndarray:
+         first: int = 0, edge: float = EDGE) -> np.ndarray:
     """One complex frame (v_total, per_line * up) from slices of one still page; spectra[first] stays
     where it is and the others are put next to it, nearest first. Slices that share too little with
     the rest are left out."""
@@ -256,7 +256,7 @@ def join(spectra: list[Spectrum], v_total: int, per_line: int, rate: float, up: 
     den = np.zeros(n)
     trust = np.zeros(n)
     for s in placed:
-        q = np.clip((EDGE * rate - np.abs(s.f)) / (RAMP * rate), 0.02, 1)
+        q = np.clip((edge * rate - np.abs(s.f)) / (RAMP * rate), 0.02, 1)
         at = (s.line - centre) % n
         np.add.at(num, at, s.s * q)
         np.add.at(den, at, q)

@@ -22,6 +22,8 @@ from rephos.live.still import BlankingFinder
 
 FOLLOW_S = 0.24                 # the phase view looks for the background again this often
 FINER = 4                       # bins shown for each bin of the raster, at most: 4 pixels each is enough
+LEAST = 2                       # ... and at least: strength and phase of a signal hold detail twice as
+                                # fine as the signal itself, which between two bins would be lost
 
 
 def mode_porches(cfg) -> tuple:
@@ -45,7 +47,7 @@ class Drawer:
     def __init__(self, cfg, bins: int, detail: Callable = lambda raster, origin: None,
                  fits: list[Callable | None] = (), inline: bool = False) -> None:
         self.cfg, self.detail, self.fits = cfg, detail, fits
-        self.more = min(FINER, math.ceil(cfg.h_total / bins / 4))
+        self.more = min(FINER, max(LEAST, math.ceil(cfg.h_total / bins / 4)))
         self.finder: BlankingFinder | None = None
         if cfg.crop:
             self._new_finder(bins)              # what it works out once, before the first picture waits

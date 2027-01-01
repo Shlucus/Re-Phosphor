@@ -195,6 +195,7 @@ class Sidebar:
         self.pointed: Mark | None = None
         self.visible = True
         self.look = Look()
+        self.view_chosen = False                # strength or phase, by the user
         self.held = 0.0                         # until when the line at the bottom is taken
         self.options = options or Options()
         self.switches: dict[str, object] = {}
@@ -598,6 +599,7 @@ class Sidebar:
 
     def show_as(self, **change: bool) -> None:
         """invert, heat, phase: what is not named stays as it is."""
+        self.view_chosen |= "phase" in change
         look = replace(self.look, **change)
         self._paint(self.strength, chosen=not look.phase)
         self._paint(self.phase, chosen=look.phase)
@@ -608,6 +610,12 @@ class Sidebar:
         if look != self.look:
             self.look = look
             self.paint(look)
+
+    def suggest(self, phase: bool) -> None:
+        """The view that suits the radio. What the user chose stays."""
+        if not self.view_chosen:
+            self.show_as(phase=phase)
+            self.view_chosen = False
 
     def fill(self) -> None:
         """What is set now into the fields, to change from there."""

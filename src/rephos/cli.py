@@ -390,11 +390,12 @@ def cmd_live(args) -> int:
     from rephos.live.auto import run_fixed
     from rephos.live.io import FfplaySink, FileSource, Mp4Sink, PngSink, RtlSdrSource, TkSink
     from rephos.live.mode import lookup
-    from rephos.live.radio import open_radio, rate_of
+    from rephos.live.radio import kind_of, open_radio
 
     which = None if args.file else _named_radio(args)
-    args.rate = args.rate or rate_of(which or "rtl")
-    args.gain = 40.0 if args.gain is None else args.gain
+    kind = kind_of(which or "rtl")
+    args.rate = args.rate or kind.start_rate()
+    args.gain = kind.start_gain_db if args.gain is None else args.gain
     # the target's timing: a named mode, with any explicit value overriding it
     base = lookup(args.mode) if args.mode else None
     t = {k: getattr(args, k) if getattr(args, k) is not None else
@@ -431,6 +432,15 @@ def cmd_live(args) -> int:
             radio.close()
             raise
         return radio
+
+    if args.gain is None and not args.file:          # as much as it takes without being overloaded
+        from rephos.live.scan import tune_clear
+
+        radio = open_radio(which, args.rate)
+        try:
+            args.gain = tune_clear(radio, args.freq, radio.max_gain_db)[1]
+        finally:
+            radio.close()
 
     # square screen pixels: the window keeps the screen's (or the whole raster's) shape
     vh = round(args.view_width * (cfg.height / cfg.width if cfg.crop else cfg.v_total / cfg.h_total))
@@ -598,9 +608,11 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--recordings", nargs="+", metavar="FREQ_HZ=FILE.cu8",
                         help="recordings at several frequencies in place of a radio")
         sp.add_argument("--rate", type=float,
-                        help="sample rate (S/s); default 2.5e6, HackRF 4e6")
+                        help="sample rate (S/s); default 2.5e6, HackRF 4e6, 8e6 or 16e6, "
+                             "as much as this computer can follow")
         sp.add_argument("--gain", type=float,
-                        help="gain in dB; default: as high as the signal lets it, 40 with --freq")
+                        help="gain in dB; default: as high as the signal lets it, but 40 for an RTL-SDR "
+                             "with --freq")
         sp.add_argument("--low", type=_hz, default=100e6, help="search from here (Hz)")
         sp.add_argument("--high", type=_hz, default=1000e6, help="search up to here (Hz)")
         sp.add_argument("--all", action="store_true",

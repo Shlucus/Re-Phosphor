@@ -55,6 +55,11 @@ Everything below will be the first release, 0.1.0.
 - Averages faint pictures for up to two minutes.
 - Says so when the radio is unplugged or the page is empty, and follows a monitor that changes its mode.
 - RTL-SDR support. HackRF and SoapySDR radios are supported in code but not tested on the device.
+- HackRF through its own library: it changes frequency without starting again, so a search is quicker and
+  slice joining works. It listens as wide as the computer can follow (up to 16 MS/s), starts in the Phase
+  view, and its quietest stage is turned up first. Nothing changes for the RTL-SDR.
+- With fast radios the values between two samples are always calculated, which shows thin strokes that
+  used to fall between them.
 - `rephos scan` lists the screens in reach. Recordings can be replayed in place of a radio.
 - `install.sh` for Linux, with a menu icon.
 

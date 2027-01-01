@@ -239,7 +239,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     log = log or (lambda m: print(m, flush=True))
     paced = getattr(source, "realtime", False)
     piece_s = min(cfg.chunk_s, cfg.refresh_s) if cfg.refresh_s > 0 else PIECE_S
-    out = Sinks(sinks)
+    out = Sinks(sinks, getattr(source, "start_phase", False))
     hearing = Hearing(cfg, source, freq_hz, piece_s, log)
     if not hearing.search(start, out.poll):
         return None
@@ -251,7 +251,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     folder.follow = post.on("follow")
     if post.hopper is None and post.on("join"):
         log("slice joining is on, but needs a radio that can retune without stopping "
-            "(rtl_tcp, SoapySDR): not with this one")
+            "(rtl_tcp, HackRF, SoapySDR): not with this one")
     signal_t = due = hearing.begin(folder)
     drawer = Drawer(cfg, folder.nc, post.detail, out.fits, inline=not paced)
     out.on_redraw(drawer.redraw)

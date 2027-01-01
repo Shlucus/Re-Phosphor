@@ -16,8 +16,13 @@ Only the RTL-SDR row has been tested here. The other two are calculated from the
 with what others have published. Letters need to be several samples wide to be readable, so lowering
 the monitor's resolution helps as much as a better radio.
 
-The live view runs a HackRF at 4 MHz unless you set `--rate`, because small computers can't keep up with
-20 MHz.
+The live view runs a HackRF at 16 MHz where the computer is fast enough for that, and at 8 or 4 MHz where
+it isn't. It measures that at the start. About three quarters of it is picture: the radio's own filter takes
+the edges away. 20 MHz (`--rate 20e6`) was hardly sharper in our tests, for a quarter more work.
+
+Every kind of radio starts with settings of its own: how fast it listens, its gain, and which view suits it.
+A HackRF starts in the Phase view, because with this much bandwidth the strength of the signal alone hides
+most letters. An RTL-SDR starts in the Strength view.
 
 `rephos info -c CONFIG` does this calculation for any setup.
 

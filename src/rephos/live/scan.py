@@ -238,9 +238,9 @@ class Hop:
     targets: tuple[tuple[str, int], ...]     # (mode, multiple) inside this window
 
 
-def reach(timing: Timing, fs: float) -> float:
+def reach(timing: Timing, fs: float, edge: float = EDGE) -> float:
     """How far the tone may sit from the tuned frequency with enough of its copies in view."""
-    return EDGE * fs - 2.2 * timing.line_rate
+    return edge * fs - 2.2 * timing.line_rate
 
 
 def _whole(ratio: float) -> int:
@@ -262,17 +262,18 @@ def _by_promise(timing: Timing, low_hz: float, high_hz: float) -> list[int]:
                   key=lambda h: (h % 5 == 0, abs(math.log(h * clock / MIDDLE_HZ))))
 
 
-def plan(timings: dict[str, Timing], fs: float, low_hz: float, high_hz: float) -> list[Hop]:
+def plan(timings: dict[str, Timing], fs: float, low_hz: float, high_hz: float,
+         edge: float = EDGE) -> list[Hop]:
     """The frequencies that show every multiple of every timing, in the order in which a screen
     turns up soonest. Close by most multiples come through and one look at every timing is best,
     far away few do and it takes many: as likely both, so what one of them has little left to
     gain from, the other decides."""
-    keys = [(n, h) for n, t in timings.items() if reach(t, fs) > 0
+    keys = [(n, h) for n, t in timings.items() if reach(t, fs, edge) > 0
             for h in multiples(t, low_hz, high_hz)]
     if not keys:
         return []
     at = np.array([h * timings[n].pixel_clock_hz for n, h in keys])
-    near = np.array([reach(timings[n], fs) for n, _ in keys])
+    near = np.array([reach(timings[n], fs, edge) for n, _ in keys])
     names = {n: i for i, n in enumerate(dict.fromkeys(n for n, _ in keys))}
     of = np.zeros((len(keys), len(names)), np.float32)
     of[np.arange(len(keys)), [names[n] for n, _ in keys]] = 1
@@ -318,15 +319,21 @@ def _new_looks(hops: list[Hop]) -> list[int]:
     return out
 
 
-def _listen(radio, freq_hz: float, gain_db: float, seconds: float) -> tuple[np.ndarray, float]:
-    """Samples at freq_hz, with less gain if the radio is overloaded there."""
+def tune_clear(radio, freq_hz: float, gain_db: float, seconds: float = 0.1) -> tuple[bytes, float]:
+    """Tunes to freq_hz, with less gain than that if the radio is overloaded there. Gives the samples
+    it was told by, and the gain."""
     while True:
         radio.tune(freq_hz, gain_db)
-        start = radio.read(min(seconds, 0.1))
+        start = radio.read(seconds)
         b = np.frombuffer(start, np.uint8)
         if gain_db <= 10 or len(b) == 0 or np.mean((b == 0) | (b == 255)) < 0.003:
-            break
+            return start, gain_db
         gain_db = max(10.0, gain_db - 8)
+
+
+def _listen(radio, freq_hz: float, gain_db: float, seconds: float) -> tuple[np.ndarray, float]:
+    """Samples at freq_hz, with less gain if the radio is overloaded there."""
+    start, gain_db = tune_clear(radio, freq_hz, gain_db, min(seconds, 0.1))
     rest = radio.read(seconds - 0.1) if seconds > 0.1 else b""
     return cu8_to_complex(start + rest), gain_db
 
@@ -339,11 +346,12 @@ class Finder:
         self.timings = timings or known_timings()
         self.gain = radio.max_gain_db if gain_db is None else gain_db
         self.ppm = ppm
+        self.edge = min(EDGE, getattr(radio, "edge", EDGE))
         self.low = max(low_hz, getattr(radio, "low_hz", 0))
         self.high = min(high_hz, getattr(radio, "high_hz", math.inf))
         self.log = log or (lambda m: None)
         if radio is not None and not any(multiples(t, self.low, self.high) for t in self.timings.values()
-                                         if reach(t, radio.rate_sps) > 0):
+                                         if reach(t, radio.rate_sps, self.edge) > 0):
             raise ValueError("nothing can be found between "
                              f"{self.low / 1e6:.0f} and {self.high / 1e6:.0f} MHz "
                              f"with {radio.rate_sps / 1e6:g} MS/s")
@@ -480,7 +488,7 @@ class Finder:
         rest = {n: t for n, t in self.timings.items() if n not in common}
         been: set[float] = set()
         for group, enough in ((common, each), (rest, max(2, each // 2))):
-            hops = plan(group, self.radio.rate_sps, self.low, self.high)
+            hops = plan(group, self.radio.rate_sps, self.low, self.high, self.edge)
             new = _new_looks(hops)
             job, looks = None, 0
             for i, hop in enumerate(hops):

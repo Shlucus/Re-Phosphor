@@ -78,7 +78,7 @@ The choice is remembered for the next start.
 
 | Switch | Starts | |
 |---|---|---|
-| Slice joining | on (by hand) | after **Join now**, while the page stands still, the radio listens 1 MHz below and above the band for 3 s each, up to 4 times 15 s apart, and adds what only those slices heard to the live picture: finer detail across each line, while the live picture's long average keeps the rest clean. The picture stops for about 8 s each time. Needs a radio that can change frequency without stopping its stream: RTL-SDR (rtl_tcp) or SoapySDR. Measured at 1.5 ft on an 800x600 page: the headline matched the page 0.78 instead of 0.64 |
+| Slice joining | on (by hand) | after **Join now**, while the page stands still, the radio listens just below and above the band for 3 s each, up to 4 times 15 s apart, and adds what only those slices heard to the live picture: finer detail across each line, while the live picture's long average keeps the rest clean. The picture stops for about 8 s each time. Needs a radio that can change frequency without stopping its stream: RTL-SDR (rtl_tcp), HackRF or SoapySDR. Measured with an RTL-SDR at 1.5 ft on an 800x600 page: the headline matched the page 0.78 instead of 0.64 |
 | Motion following | on | scrolling and changed parts of the screen show up at once instead of smearing. Off: one long average everywhere, which costs less |
 | FoldNet | off | a trained network takes noise out of the averaged picture every few seconds, before it is drawn. Helps most on weak pictures; on very weak ones it can get letters wrong. Runs with NumPy alone (no PyTorch). Needs a model file at `~/.local/share/rephos/foldnet.npz` (or named in `REPHOS_FOLDNET`) |
 
@@ -115,7 +115,7 @@ FoldNet don't change it. "-" means no picture is certain yet.
 |---|---|---|---|
 | RTL-SDR | `rtl`, or `rtl:1` for the second one | `rtl_tcp` (package `rtl-sdr`) | yes |
 | RTL-SDR on another machine | `rtl_tcp://HOST:PORT` | a tunnel: `rtl_tcp` has no password | no |
-| HackRF | `hackrf` | `hackrf_transfer` | not on the device yet |
+| HackRF | `hackrf` | `libhackrf` (package `hackrf`) | not on the device yet |
 | Airspy, SDRplay, LimeSDR, USRP and others | `soapy:driver=...` | SoapySDR's Python module | not yet |
 
 ## Useful options

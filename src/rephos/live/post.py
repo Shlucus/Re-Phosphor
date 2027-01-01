@@ -9,11 +9,12 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 
 import numpy as np
 
 from rephos.live.folder import active_view
-from rephos.live.join import Blend, Hopper, Pool, frame_rate, join, spectrum
+from rephos.live.join import EDGE, Blend, Hopper, Pool, frame_rate, join, spectrum
 
 AGAIN_S = 10.0              # after the page changed, before the next round
 QUIET_S = 6.0               # after the radio came back: the tuner settles, its tone looks weaker
@@ -94,6 +95,7 @@ class Post:
         self.cfg, self.options, self.say = cfg, options, say
         self.harmonic, self.freq = harmonic, freq_hz
         self.source = source
+        self.edge = getattr(source, "edge", EDGE)
         self.hopper = self._hopper() if getattr(source, "can_hop", False) else None
         self.rounds = 0                             # asked for on this page: by Join now, or auto
         flat_out = not getattr(source, "realtime", False)
@@ -327,9 +329,10 @@ class Post:
         high slice's halves were averaged over them; no frame while that is too little to show."""
         cfg = self.cfg
         per_line = max(8, round(cfg.rate_sps / cfg.nominal_line_rate))
-        first = spectrum(slices[0], cfg.rate_sps, frame_hz, cfg.v_total, per_line)
-        rest = [spectrum(s, cfg.rate_sps, frame_hz, cfg.v_total, per_line, ppm=first.ppm)
-                for s in slices[1:]]
+        heard = partial(spectrum, rate=cfg.rate_sps, frame_hz=frame_hz, v_total=cfg.v_total,
+                        per_line=per_line, edge=self.edge)
+        first = heard(slices[0])
+        rest = [heard(s, ppm=first.ppm) for s in slices[1:]]
         spectra = [first, *rest]
         if self.averaging:
             if blend.pool is None:
@@ -338,7 +341,7 @@ class Post:
         agree = spectra[-1].agree
         if agree < self.least:
             return None, agree
-        return join(spectra, cfg.v_total, per_line, cfg.rate_sps), agree
+        return join(spectra, cfg.v_total, per_line, cfg.rate_sps, edge=self.edge), agree
 
     @property
     def averaging(self) -> bool:

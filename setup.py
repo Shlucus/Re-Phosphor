@@ -1,5 +1,5 @@
-"""Settings live in pyproject.toml. This adds two optional C files: if they can't be compiled the
-install carries on and the same steps run in Python."""
+"""Settings live in pyproject.toml. This adds three optional C files: if they can't be compiled the
+install carries on and the same steps run in Python. Only a HackRF can't be used then."""
 
 import sys
 
@@ -12,4 +12,6 @@ fast = [] if sys.platform == "win32" else ["-O3"]
 setup(ext_modules=[Extension("rephos.colorize._merge", ["src/rephos/colorize/_merge.c"],
                              extra_compile_args=["-O2", *exact] if exact else [], optional=True),
                    Extension("rephos.live._clear", ["src/rephos/live/_clear.c"],
-                             extra_compile_args=fast + exact, optional=True)])
+                             extra_compile_args=fast + exact, optional=True),
+                   Extension("rephos.live._ring", ["src/rephos/live/_ring.c"],
+                             extra_compile_args=fast, optional=True)])

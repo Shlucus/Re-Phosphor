@@ -18,6 +18,7 @@ picture that moves is blurred over the window."""
 from __future__ import annotations
 
 import itertools
+import time
 import warnings
 from collections import deque
 from collections.abc import Callable, Iterable
@@ -78,19 +79,23 @@ class CarrierFinder:
     def find(self) -> tuple[float, float]:
         """(tone in Hz from the tuned frequency, how far it stands out in dB). A leak repeats every
         line, so its tone has copies one line rate apart. Tones without them belong to others."""
-        p, n = self.power, len(self.power)
+        n = len(self.power)
         df = self.fs / n
         half = int(self.span / df)
         k = round(self.expected / df) + np.arange(-half, half + 1)
-        # wide enough for a tone that wandered a little during the block
-        p = convolve1d(p, np.ones(max(1, round(8 / df) | 1)), mode="wrap")
+        # wide enough for a tone that wandered a little during the block. Only the copies' part of
+        # the spectrum: all of it is a hundred times as much with a fast radio
+        size = max(1, round(8 / df) | 1)
+        reach = int(4.1 * self.line / df) + half + size
+        first = round(self.expected / df) - reach
+        p = convolve1d(self.power[np.arange(first, first + 2 * reach + 1) % n], np.ones(size))
         score, copies = np.zeros(len(k)), 0
         for m in range(-4, 5):
             line = self.line * (1 + (k * df - self.expected) / (self.freq + self.expected))
             i = np.rint(k + m * line / df).astype(np.int64)
             if i[0] <= -n // 2 or i[-1] >= n // 2:
                 continue
-            q = p[i % n]
+            q = p[i - first]
             score += np.log(q / np.median(q))
             copies += 1
         i = int(score.argmax())
@@ -296,6 +301,19 @@ def fold(x: np.ndarray, out: np.ndarray, start: float, step: float) -> None:
     b = (first + np.arange(len(at))) % len(out)
     count = np.maximum(np.bincount(b, minlength=len(out)), 1)
     out[:] = (np.bincount(b, y.real, len(out)) + 1j * np.bincount(b, y.imag, len(out))) / count
+
+
+def fold_load(fs: float) -> float:
+    """The share of one core that fold() takes of this computer at fs. All of the picture's work
+    beside it takes about five times as much again."""
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((int(fs / 50), 2), np.float32).view(np.complex64).ravel()
+    out, best = np.zeros(1 << 18, np.complex64), np.inf
+    for _ in range(5):                          # the best one: others may use the computer too
+        t = time.perf_counter()
+        fold(x, out, 0.3, 0.98)
+        best = min(best, time.perf_counter() - t)
+    return best * 50
 
 
 def tone_levels(body: np.ndarray, fine: np.ndarray) -> np.ndarray:
