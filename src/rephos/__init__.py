@@ -4,7 +4,7 @@ capture -> raster -> stack -> restore -> classify -> colorize -> upscale -> repo
 Authorized use only: capture your own equipment or a written-authorized engagement asset.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 STAGES: tuple[str, ...] = (
     "capture",
