@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- HackRF through its own library: it changes frequency without starting again, so a search is quicker and
+  slice joining works. It listens as wide as the computer can follow (up to 16 MS/s), starts in the Phase
+  view, and its quietest stage is turned up first. Nothing changes for the RTL-SDR.
+
+### Changed
+
+- With fast radios the values between two samples are always calculated, which shows thin strokes that
+  used to fall between them.
+
 ## [0.1.1] - 2027-01-01
 
 ### Added

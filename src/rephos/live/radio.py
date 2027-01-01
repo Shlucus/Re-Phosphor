@@ -5,27 +5,27 @@ writes them. A thread keeps the radio's own buffer empty. When the program falls
 dropped here and counted, so whoever folds them can step over the hole.
 
   * RtlTcpRadio  - an RTL-SDR through rtl_tcp, started here or already running on another machine
-  * HackRfRadio  - a HackRF through hackrf_transfer
+  * HackRfRadio  - a HackRF through its own library, libhackrf
   * SoapyRadio   - anything SoapySDR drives (Airspy, SDRplay, LimeSDR, USRP, ...)
   * Recordings   - .cu8 files, one per frequency, in place of a radio
 """
 
 from __future__ import annotations
 
-import itertools
+import ctypes
+import ctypes.util
 import math
-import os
 import queue
 import re
 import shutil
 import socket
 import struct
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +47,9 @@ class Radio:
     low_hz, high_hz = 24e6, 1766e6      # what it can tune to
     max_gain_db = 49.6
     settle_s = 0.1                      # signal that is still from before a change of frequency
+    edge = 0.47                         # of the sample rate, either side: what its filter lets through
+    start_gain_db: float | None = 40.0  # with --freq. None: as high as the signal lets it
+    start_phase = False                 # which view the picture starts in
     idle: Callable[[], None] | None = None      # called often while read() waits. May raise to stop it
 
     def __init__(self, rate_sps: float, backlog_s: float = 0.6) -> None:
@@ -59,6 +62,11 @@ class Radio:
         self.stopped = False            # no more samples will come
         self._queue: queue.Queue = queue.Queue(maxsize=max(2, round(backlog_s / BLOCK_S)))
         self._run = 0                   # goes up at every change: older blocks are thrown away
+
+    @classmethod
+    def start_rate(cls) -> float:
+        """Samples per second when the user says nothing."""
+        return 2.5e6
 
     def tune(self, freq_hz: float, gain_db: float) -> None:
         raise NotImplementedError
@@ -74,8 +82,10 @@ class Radio:
     def close(self) -> None:
         self._run += 1
 
-    def _pump(self, read: Callable[[int], bytes], run: int, skip: int = 0) -> None:
-        """Body of the reader thread: blocks from read() into the queue until `run` is over."""
+    def _pump(self, read: Callable[[int], bytes], run: int, skip: int = 0,
+              lost: Callable[[], int] = lambda: 0) -> None:
+        """Body of the reader thread: blocks from read() into the queue until `run` is over. lost:
+        bytes that went missing just before the block that read() gave last."""
         gap = 0
         while run == self._run:
             try:
@@ -89,6 +99,7 @@ class Radio:
             if skip > 0:
                 skip -= len(b)
                 continue
+            gap += lost()
             try:
                 self._queue.put_nowait((run, gap, b))
                 gap = 0
@@ -238,105 +249,131 @@ class RtlTcpRadio(Radio):
         _stop(self.proc)
 
 
-class _NamedPipe:
-    """For Windows: a program told to write to `path` writes here. Its standard output is no good for
-    samples: hackrf_transfer leaves it in text mode, where a 13 is slipped in before every 10, and
-    it only holds a few kB, too little for 16 MS/s and up."""
-
-    HOLDS = 4 << 20
-    _made = itertools.count()
-
-    def __init__(self) -> None:
-        import _winapi
-
-        self._api = _winapi
-        self.path = rf"\\.\pipe\rephos-{os.getpid()}-{next(self._made)}"
-        self._h = _winapi.CreateNamedPipe(
-            self.path, _winapi.PIPE_ACCESS_INBOUND | _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE
-            | _winapi.FILE_FLAG_OVERLAPPED, _winapi.PIPE_WAIT, 1, 0, self.HOLDS, 0, 0)
-        self._opened = _winapi.ConnectNamedPipe(self._h, overlapped=True)
-
-    def wait(self, proc: subprocess.Popen) -> bool:
-        """Until the program opened the pipe. False: it ended without."""
-        events = [self._opened.event, int(proc._handle)]
-        return self._api.WaitForMultipleObjects(events, False, self._api.INFINITE) == 0
-
-    def read(self, n: int) -> bytes:
+@lru_cache(1)
+def _libhackrf() -> ctypes.CDLL:
+    """The library that comes with the HackRF's tools: where the system keeps it, or beside them."""
+    names = [ctypes.util.find_library(n) for n in ("hackrf", "hackrf-0", "libhackrf")]
+    tool = shutil.which("hackrf_info")
+    if tool:
+        home = Path(tool).resolve().parent
+        names += [*home.glob("*hackrf*.dll"), *home.glob("../lib/libhackrf.*")]
+    for name in filter(None, names):
         try:
-            job, _ = self._api.ReadFile(self._h, n, overlapped=True)
-            job.GetOverlappedResult(True)
-        except OSError:                          # the program ended
-            return b""
-        return job.getbuffer() or b""
-
-    def close(self) -> None:
-        self._opened.cancel()
-        self._api.CloseHandle(self._h)
+            lib = ctypes.CDLL(str(name))
+            break
+        except OSError:
+            continue
+    else:
+        raise FileNotFoundError("libhackrf not found (it comes with the HackRF's tools: "
+                                "apt install hackrf)")
+    device = ctypes.c_void_p
+    for call, *takes in (("init",), ("exit",), ("open", ctypes.POINTER(device)), ("close", device),
+                         ("start_rx", device, device, device), ("stop_rx", device),
+                         ("is_streaming", device), ("set_freq", device, ctypes.c_uint64),
+                         ("set_sample_rate", device, ctypes.c_double),
+                         ("set_lna_gain", device, ctypes.c_uint32),
+                         ("set_vga_gain", device, ctypes.c_uint32),
+                         ("set_amp_enable", device, ctypes.c_uint8),
+                         ("set_antenna_enable", device, ctypes.c_uint8)):
+        function = getattr(lib, "hackrf_" + call)
+        function.argtypes, function.restype = takes, ctypes.c_int
+    return lib
 
 
 class HackRfRadio(Radio):
+    """The library calls back with the samples, and loses some when that takes long. So they go to a
+    ring in C (_ring.c), which the reader thread empties when it gets to it."""
+
     low_hz, high_hz = 1e6, 6000e6
     max_gain_db = 80.0
-    settle_s = 0.05                              # every frequency is a fresh start
+    edge = 0.375
+    start_gain_db = None
+    start_phase = True                  # with this much bandwidth strength alone hides the letters
+    SILENT_S = 1.0                      # the ring gets something every few milliseconds
+    RING_S = 0.5
+    ON_THE_WAY = 262_144 + 32_768       # bytes: the one transfer that is being filled, and the board's
+    TURN_S = 0.01                       # ... own buffer. Then the board sets its chips one by one
 
     def __init__(self, rate_sps: float) -> None:
         super().__init__(rate_sps)
-        exe = shutil.which("hackrf_transfer")
-        if exe is None:
-            raise FileNotFoundError("hackrf_transfer not found (apt install hackrf)")
-        info = shutil.which("hackrf_info")
-        if info and subprocess.run([info], capture_output=True).returncode != 0:
-            raise ConnectionError("no HackRF found, or another program is using it")
-        self.exe = exe
-        self.proc: subprocess.Popen | None = None
+        try:
+            from rephos.live import _ring
+        except ImportError as e:
+            raise FileNotFoundError("a HackRF needs the part of rephos that is written in C: install "
+                                    "a C compiler, then rephos again") from e
+        self._lib, self._callback, self._dev = _libhackrf(), _ring.CALLBACK, ctypes.c_void_p()
+        self._ring = _ring.Ring(max(self.block, 2 * int(self.RING_S * rate_sps), 1 << 20))
+        self.settle_s = self.ON_THE_WAY / 2 / rate_sps + self.TURN_S
         self._reader: threading.Thread | None = None
+        self._lib.hackrf_init()
+        if self._lib.hackrf_open(ctypes.byref(self._dev)):
+            self._lib.hackrf_exit()
+            raise ConnectionError("no HackRF found, or another program is using it")
+        try:
+            self._do("set_sample_rate", rate_sps)       # its filter follows, 3/4 as wide
+            self._do("set_amp_enable", 0)
+            self._do("set_antenna_enable", 0)           # no voltage on the antenna
+        except BaseException:
+            self.close()
+            raise
+
+    @classmethod
+    def start_rate(cls) -> float:
+        """As wide as this computer can follow. Not 20e6: hardly sharper than 16e6, for a quarter more
+        work."""
+        from rephos.live.still import fold_load
+
+        load = fold_load(16e6)
+        return 16e6 if load < 0.125 else 8e6 if load < 0.25 else 4e6
+
+    def _do(self, what: str, *values) -> None:
+        if not self._dev or getattr(self._lib, "hackrf_" + what)(self._dev, *values):
+            raise RadioStopped
 
     @staticmethod
     def gains(gain_db: float) -> tuple[int, int]:
-        """(first stage, last stage) for a total: the first one up first, it adds least noise."""
-        first = min(40, int(gain_db * 0.6) // 8 * 8)
+        """(first stage, last stage) for a total. The first one as high as possible: it hides the
+        noise of all that follows. In a HackRF Pro it has three steps only, whatever it is set to, so
+        those are the ones used: 0, 24 (the same as 16) and 40 (the same as 32)."""
+        first = 40 if gain_db >= 40 else 24 if gain_db >= 24 else 0
         return first, int(min(62, max(0, gain_db - first))) // 2 * 2
 
     def _halt(self) -> None:
         self._run += 1
-        _stop(self.proc)
         if self._reader is not None:
-            self._reader.join()
+            self._reader.join()                  # one reader at a time
 
     def tune(self, freq_hz: float, gain_db: float) -> None:
         self._halt()
         self.freq_hz, self.gain_db = float(freq_hz), float(gain_db)
         first, last = self.gains(gain_db)
-        pipe = _NamedPipe() if sys.platform == "win32" else None
-        try:
-            proc = self.proc = subprocess.Popen(
-                [self.exe, "-r", pipe.path if pipe else "-", "-f", str(int(freq_hz)),
-                 "-s", str(int(self.rate_sps)), "-l", str(first), "-g", str(last), "-a", "0"],
-                stdout=subprocess.DEVNULL if pipe else subprocess.PIPE, stderr=subprocess.DEVNULL,
-                bufsize=0)
-        except BaseException:
-            if pipe:
-                pipe.close()
-            raise
-        out = pipe or proc.stdout
-
-        def read(n: int) -> bytes:               # signed to unsigned: turn the top bit
-            return (np.frombuffer(_exactly(out.read, n), np.uint8) ^ 0x80).tobytes()
-
-        def pump(run: int, skip: int) -> None:
-            try:
-                if pipe:
-                    pipe.wait(proc)              # when it ended instead, read() says so
-                self._pump(read, run, skip)
-            finally:
-                out.close()
-
-        self._reader = threading.Thread(target=pump, daemon=True,
-                                        args=(self._run, 2 * int(self.settle_s * self.rate_sps)))
+        self._do("set_freq", int(freq_hz))
+        self._do("set_lna_gain", first)
+        self._do("set_vga_gain", last)
+        if self._lib.hackrf_is_streaming(self._dev) != 1:       # not yet, or something broke it off
+            self._lib.hackrf_stop_rx(self._dev)
+            self._do("start_rx", self._callback, self._ring.address)
+        self._ring.clear()
+        self._reader = threading.Thread(
+            target=self._pump, daemon=True,
+            args=(lambda n: self._ring.take(n, self.SILENT_S), self._run,
+                  2 * int(self.settle_s * self.rate_sps), lambda: self._ring.lost))
         self._reader.start()
+
+    can_hop = True
+
+    def hop(self, freq_hz: float) -> float:
+        self.freq_hz = float(freq_hz)
+        self._do("set_freq", int(freq_hz))
+        return self._queue.qsize() * BLOCK_S + self._ring.held / 2 / self.rate_sps + self.settle_s
 
     def close(self) -> None:
         self._halt()
+        if self._dev:
+            self._lib.hackrf_stop_rx(self._dev)
+            self._lib.hackrf_close(self._dev)
+            self._lib.hackrf_exit()
+            self._dev = ctypes.c_void_p()
 
 
 class SoapyRadio(Radio):
@@ -489,22 +526,24 @@ def find_radios() -> list[Found]:
     return out
 
 
-RATE_SPS = {"hackrf": 4e6}             # when none is given; every other radio 2.5e6
-
-
-def rate_of(which: str) -> float:
-    return RATE_SPS.get(which.partition(":")[0], 2.5e6)
+def kind_of(which: str) -> type[Radio]:
+    """What is best for a radio differs from one kind to the next: see start_* there."""
+    return HackRfRadio if which.partition(":")[0] == "hackrf" else Radio
 
 
 def open_radio(which: str = "auto", rate_sps: float | None = None, device: int = 0,
                ppm: int = 0) -> Radio:
     """which: auto, rtl, rtl:NUMBER, rtl_tcp://host:port, hackrf, soapy or soapy:driver=..."""
     kind, _, rest = which.partition(":")
+
+    def rate(of: type[Radio] = Radio) -> float:
+        return rate_sps or of.start_rate()
+
     if kind == "rtl_tcp":
-        return RtlTcpRadio(rate_sps or 2.5e6, address=rest.lstrip("/"), ppm=ppm)
-    makers = {"rtl": lambda: RtlTcpRadio(rate_sps or 2.5e6, device=int(rest or device), ppm=ppm),
-              "hackrf": lambda: HackRfRadio(rate_sps or rate_of("hackrf")),
-              "soapy": lambda: SoapyRadio(rate_sps or 2.5e6, rest)}
+        return RtlTcpRadio(rate(), address=rest.lstrip("/"), ppm=ppm)
+    makers = {"rtl": lambda: RtlTcpRadio(rate(), device=int(rest or device), ppm=ppm),
+              "hackrf": lambda: HackRfRadio(rate(HackRfRadio)),
+              "soapy": lambda: SoapyRadio(rate(), rest)}
     if kind in makers:
         return makers[kind]()
     if kind != "auto":

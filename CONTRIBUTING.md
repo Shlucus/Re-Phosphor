@@ -47,7 +47,8 @@ and avoid Python loops over pixels.
 | `src/rephos/live/still.py`, `clear.py` | follow the clock, average each area for as long as it holds |
 | `src/rephos/live/_clear.c` | the slow steps of that in C, with a Python version of each |
 | `src/rephos/live/auto.py`, `sidebar.py`, `start.py` | the live window |
-| `src/rephos/live/radio.py` | radios |
+| `src/rephos/live/radio.py` | radios, and what each kind starts with |
+| `src/rephos/live/_ring.c` | where a HackRF leaves its samples; that radio needs it |
 | `src/rephos/raster/`, `stack/`, `restore/` | the offline pipeline |
 | `src/rephos/colorize/` | how colors leak, and the color map |
 | `configs/` | settings for the offline pipeline |

@@ -53,7 +53,7 @@ Terminal=false
 Categories=HamRadio;Science;
 END
 
-command -v rtl_tcp >/dev/null || command -v hackrf_transfer >/dev/null ||
+command -v rtl_tcp >/dev/null || command -v hackrf_info >/dev/null ||
     echo "For an RTL-SDR you also need: sudo apt install rtl-sdr"
 echo "Done. Type: rephos"
 case ":$path:" in

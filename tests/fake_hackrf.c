@@ -1,0 +1,76 @@
+/* Stands in for libhackrf: a board that sends at the real pace, every sample the number of MHz it was
+ * tuned to when it was heard. Like the real one it hands over
+ * 256 KB at a time, through a buffer of its own. At 13 MHz somebody pulls the plug. */
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define WHOLE 262144
+#define PACKET 16384
+#define BOARD 2                 /* packets in the board's own buffer */
+
+typedef struct { void *device; uint8_t *buffer; int length, valid; void *rx_ctx, *tx_ctx; } transfer;
+typedef int (*callback)(transfer *);
+
+static struct {
+    double rate;
+    volatile uint64_t freq;
+    volatile int running, gone;
+    int lna, vga, amp, power, opened, started;
+    pthread_t thread;
+    callback call;
+    void *ctx;
+} board;
+
+static void *send(void *none) {
+    static uint8_t buffer[WHOLE], waiting[BOARD][PACKET];
+    struct timespec next;
+    long n = 0;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    while (board.running) {
+        uint8_t *packet = waiting[n % BOARD], *to = buffer + n % (WHOLE / PACKET) * PACKET;
+        memcpy(to, packet, PACKET);
+        memset(packet, (int)(board.freq / 1000000) % 256 - 128, PACKET);
+        next.tv_nsec += (long)(PACKET / 2 / board.rate * 1e9);
+        while (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        if (board.freq == 13000000) { board.gone = 1; board.running = 0; break; }
+        if (++n % (WHOLE / PACKET) == 0) {
+            transfer t = {&board, buffer, WHOLE, WHOLE, board.ctx, NULL};
+            board.call(&t);
+        }
+    }
+    return NULL;
+}
+
+static int ok(void) { return board.gone ? -1000 : 0; }
+
+int hackrf_init(void) { return 0; }
+int hackrf_exit(void) { return 0; }
+int hackrf_open(void **d) { *d = &board; board.opened++; return ok(); }
+int hackrf_is_streaming(void *d) { return board.running ? 1 : -1003; }
+int hackrf_set_freq(void *d, uint64_t hz) { board.freq = hz; return ok(); }
+int hackrf_set_sample_rate(void *d, double rate) { board.rate = rate; return ok(); }
+int hackrf_set_lna_gain(void *d, uint32_t db) { board.lna = db; return ok(); }
+int hackrf_set_vga_gain(void *d, uint32_t db) { board.vga = db; return ok(); }
+int hackrf_set_amp_enable(void *d, uint8_t on) { board.amp = on; return ok(); }
+int hackrf_set_antenna_enable(void *d, uint8_t on) { board.power = on; return ok(); }
+int hackrf_start_rx(void *d, callback call, void *ctx) {
+    board.call = call; board.ctx = ctx; board.running = 1; board.started++;
+    return pthread_create(&board.thread, NULL, send, NULL);
+}
+int hackrf_stop_rx(void *d) {
+    if (board.started) { board.running = 0; if (board.thread) pthread_join(board.thread, NULL); }
+    board.thread = 0;
+    return ok();
+}
+int hackrf_close(void *d) { board.opened--; return 0; }
+/* for the tests */
+int fake_state(int what) {
+    int all[] = {board.lna, board.vga, board.amp, board.power, board.opened, board.started};
+    return all[what];
+}
+void fake_plug_in(void) { memset(&board, 0, sizeof board); }

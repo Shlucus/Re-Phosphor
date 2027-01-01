@@ -31,8 +31,12 @@ def sidebar_of(sinks: list):
 class Sinks:
     """Everything that takes pictures. Each needs show(); poll(), note(), fit() and redraw if it can."""
 
-    def __init__(self, sinks: list) -> None:
+    def __init__(self, sinks: list, start_phase: bool = False) -> None:
+        """start_phase: the view that suits the radio, until the user chooses one."""
         self.all, self.sidebar = sinks, sidebar_of(sinks)
+        self.start_phase = start_phase
+        if hasattr(self.sidebar, "suggest"):
+            self.sidebar.suggest(start_phase)
         self.fits = [getattr(s, "fit", None) for s in sinks]
         self.shown = 0
         self.polled = 0.0
@@ -40,7 +44,7 @@ class Sinks:
     @property
     def phase(self) -> bool:
         look = getattr(self.sidebar, "look", None)
-        return look is not None and look.phase
+        return self.start_phase if look is None else look.phase
 
     def poll(self) -> bool:
         """Lets the windows answer, as often as anyone could notice. False: one was closed."""
