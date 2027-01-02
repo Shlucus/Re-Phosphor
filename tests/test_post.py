@@ -257,7 +257,8 @@ def test_joining_works_in_the_phase_view_too() -> None:
     assert radio.hops == [CENTRE - STEP * FS, CENTRE + STEP * FS, CENTRE]
 
 
-def test_five_slices_join_too() -> None:
+def test_five_slices_join_too(monkeypatch) -> None:
+    monkeypatch.setattr(post, "FAR", 1.0)             # a small page here: hardly wider than the radio
     bar = Bar(join_mode="Automatic", join_step=0.3, join_side=2, join_rounds=1)
     radio = Wide()
     radio.tune(CENTRE, 0.0)
