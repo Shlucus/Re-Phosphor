@@ -108,9 +108,9 @@ class Radio:
         """Before the next tune(). Only for radios with lower_rates()."""
         raise NotImplementedError
 
-    def torn(self) -> bool:
-        """True when the radio itself has lost signal again and again, which no gap tells of. May be
-        asked all the time."""
+    def torn(self, many: int = 15) -> bool:
+        """True when the radio itself lost signal at least so many times in the last 10 s, which
+        no gap tells of. May be asked all the time."""
         return False
 
     def tune(self, freq_hz: float, gain_db: float) -> None:
@@ -353,6 +353,7 @@ class HackRfRadio(Radio):
     START_HZ = 818e6                    # see _start()
     TRIES, BURST = 6, 15                # ... and _settle()
     OVERRUN_S = 0.5                     # between two looks at how the board's own buffer does
+    TORN_S = 10.0
     RING_S = 0.5
     ON_THE_WAY = 262_144 + 32_768       # bytes: the one transfer that is being filled, and the board's
     TURN_S = 0.01                       # ... own buffer. Then the board sets its chips one by one
@@ -392,19 +393,18 @@ class HackRfRadio(Radio):
     def lower_rates(cls, rate_sps: float) -> tuple[float, ...]:
         return tuple(r for r in (16e6, 8e6, 4e6) if r < rate_sps)
 
-    def torn(self) -> bool:
+    def torn(self, many: int = 15) -> bool:
         """The board's buffer holds a millisecond. When the computer leaves it alone for longer it runs
         over, and the picture jumps sideways from there on. Live: 3 times a second at 20 MS/s on a
-        quick, idle computer, never at 16."""
+        quick, idle computer, at 16 now and then a few, which the picture gets over."""
         now = time.monotonic()
         if now >= self._look and hasattr(self._lib, "hackrf_get_m0_state"):
             self._look, state = now + self.OVERRUN_S, _Board()
             if self._dev and not self._lib.hackrf_get_m0_state(self._dev, ctypes.byref(state)):
-                more, self._overruns = state.overruns > self._overruns, state.overruns
-                if more:
-                    self._torn.append(now)
-        recent = [t for t in self._torn if t > now - 20 * self.OVERRUN_S]
-        return len(recent) >= 3
+                if self._overruns is not None:
+                    self._torn.append((now, max(0, state.overruns - self._overruns)))
+                self._overruns = state.overruns
+        return sum(more for t, more in self._torn if t > now - self.TORN_S) >= many
 
     def change_rate(self, rate_sps: float) -> None:
         self._halt()
@@ -412,7 +412,8 @@ class HackRfRadio(Radio):
         self._set_rate(rate_sps)
 
     def _set_rate(self, rate_sps: float) -> None:
-        self._look, self._overruns, self._torn = 0.0, 0, deque(maxlen=3)
+        self._look, self._overruns = 0.0, None
+        self._torn: deque[tuple[float, int]] = deque(maxlen=int(self.TORN_S / self.OVERRUN_S))
         self.rate_sps = float(rate_sps)
         self.block = 2 * int(round(rate_sps * BLOCK_S))
         self.settle_s = self.ON_THE_WAY / 2 / rate_sps + self.TURN_S

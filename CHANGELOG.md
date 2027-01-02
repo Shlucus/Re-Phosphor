@@ -37,6 +37,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   until it is steady.
 - A screen is found much sooner with a HackRF: how clear its picture is was judged far too low at high
   sample rates, so the search went on for a minute.
+- A few losses in the HackRF's own buffer no longer make it start over at a lower rate.
 - Slice joining can listen to up to four slices on each side of the band (Advanced settings), for finer
   detail. Slices in which the screen can't be heard are left out.
 - Slice joining fits the slices together exactly, also those of a fast radio. They were up to a few

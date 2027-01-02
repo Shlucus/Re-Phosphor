@@ -38,6 +38,7 @@ from rephos.live.sidebar import Mark, Request, Tuning
 SLOWER = "slower"
 STEADY = 10e6                   # samples per second that any USB port keeps up with ...
 TRY_S = 2.5                     # ... and how long a higher rate is tried before it is trusted
+FEW = 3                         # losses in that time that are too many
 NOTHING = 0.3                   # picture quality below which there is none
 LOOK_AGAIN_S = 20.0             # without a picture, where no tone stood out: then look for it again
 RETRY_S = 0.5                   # between two tries to start a radio that stopped
@@ -291,9 +292,9 @@ def steady(radio, log: Callable[[str], None]) -> None:
     while radio.rate_sps > STEADY and (lower := radio.lower_rates(radio.rate_sps)):
         radio.tune(radio.freq_hz or 300e6, 24.0)
         end = time.monotonic() + TRY_S
-        while time.monotonic() < end and not radio.torn():
+        while time.monotonic() < end and not radio.torn(FEW):
             radio.read(0.1)
-        if not radio.torn():
+        if not radio.torn(FEW):
             return
         log(slowed(radio.rate_sps, lower[0], True))
         radio.change_rate(lower[0])

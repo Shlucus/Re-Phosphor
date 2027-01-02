@@ -702,20 +702,15 @@ class Finder:
 
     def is_clear(self, screen: Screen) -> bool:
         """After a hasty survey: is the picture good enough to show it without looking for better
-        ones. Where the short looks came out just below that, a longer one decides."""
-        s = screen.best
-        if not READS / 2 <= (s.detail or 0.0) < READS:
-            return (s.detail or 0.0) >= READS
-        self.log(f"a longer look at {s.freq_hz / 1e6:.0f} MHz")
-        self.radio.tune(s.freq_hz, s.gain_db)
-        x = cu8_to_complex(self.radio.read(CLOSER[0][0]))
-        if not len(x):
-            return False
-        self.last = s, x
-        self._wait(self._beside.submit(self._judge, x, s, screen))
-        self.log(f"{s.freq_hz / 1e6:.1f} MHz: picture {s.detail:.3f}")
+        ones. Where the short looks only say that there is one, longer looks at the best few decide."""
+        # a faster radio shows finer detail, so that it reads well though each part of it is fainter.
+        # Live, on one page: 0.1 at 16 MS/s read far better than 1.7 at 2.5
+        reads = READS * min(1.0, 2.5e6 / self.radio.rate_sps)
+        if not reads / 2 <= (screen.best.detail or 0.0) < READS:
+            return (screen.best.detail or 0.0) >= READS
+        self._compare(screen, ((CLOSER[0][0], 3),))
         self._retime(screen)
-        return s.detail >= READS
+        return screen.best.detail >= reads
 
     def closer(self, screen: Screen) -> None:
         """Listens longer at the frequencies that could be the best one, and stays there. Far away
@@ -728,16 +723,16 @@ class Finder:
         self._follow(x, s, screen)
         self._retime(screen)
 
-    def _compare(self, screen: Screen) -> None:
+    def _compare(self, screen: Screen, looks: tuple[tuple[float, int], ...] = CLOSER) -> None:
         rough = ROUGH / LOOK_S
         for s in screen.sightings.values():
             if s.detail is None:             # heard by the sweep since
                 s.detail = 0.0
-        for seconds, most in CLOSER:
+        for seconds, most in looks:
             best = screen.best.detail
             close = sorted((s for s in screen.sightings.values() if s.detail > best - 3 * rough),
                            key=lambda s: -s.detail)[:most]
-            if len(close) < 2 and screen.has_picture:
+            if len(close) < 2 and screen.has_picture and looks is CLOSER:
                 return
             known = {s.harmonic: (s.detail, s.looked_s) for s in close if s.looked_s > LOOK_S}
             jobs = []
