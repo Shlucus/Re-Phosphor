@@ -360,3 +360,12 @@ def test_a_silent_rtl_tcp_is_given_up_soon(monkeypatch) -> None:
     finally:
         radio.close()
         server.close()
+
+
+def test_a_band_without_the_picture_it_promised_is_left() -> None:
+    f = Folder()
+    w = auto.Watch(clock=lambda: f.now)
+    w.picked(better=True, promised=4.8)
+    assert f.watch(w, 20, detail=0.0) == w.WORSE
+    w.picked(better=True, promised=0.02)                   # from far away: the average will show it
+    assert f.watch(w, 60, detail=0.0) == ""

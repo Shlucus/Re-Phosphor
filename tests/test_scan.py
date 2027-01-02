@@ -9,7 +9,7 @@ import time
 import numpy as np
 import pytest
 
-from rephos.live import auto
+from rephos.live import auto, scan
 from rephos.live.folder import cu8_to_complex
 from rephos.live.mode import cvt_reduced, known_timings, lookup
 from rephos.live.radio import Radio, Recordings, RtlTcpRadio, open_radio
@@ -604,3 +604,21 @@ def test_a_fixed_frequency_uses_the_radio_asked_for(monkeypatch) -> None:
     monkeypatch.setattr(cli.shutil, "which", lambda exe: exe)
     assert cli._named_radio(Args(radio=None)) is None           # rtl_sdr reads it, as ever
     assert cli._named_radio(Args(radio="hackrf")) == "hackrf"
+
+
+@pytest.mark.parametrize("beside_hz", [0.0, 1.0, 5.0])
+def test_a_phone_mast_beside_the_tone_is_not_a_picture(beside_hz) -> None:
+    """892 MHz: the same narrow burst again and again, alike in both halves of the signal."""
+    t, fs, r = T["1280x720@60"], 8e6, np.random.default_rng(1)
+    n, period = np.arange(int(0.5 * fs)), int(0.01 * fs)
+    burst = np.zeros(period, complex)
+    burst[np.arange(-900, 900)] = r.normal(size=1800) + 1j * r.normal(size=1800)
+    burst = np.fft.ifft(burst)
+    burst[period // 10:] = 0
+    burst *= 1 / np.sqrt((np.abs(burst) ** 2).mean())
+    tone = -0.08 * fs
+    x = r.normal(size=len(n)) + 1j * r.normal(size=len(n)) + 0.05 * np.exp(2j * np.pi * tone / fs * n)
+    x += np.resize(burst, len(n)) * np.exp(2j * np.pi * (tone + 1.1e6 + beside_hz) / fs * n)
+    s = Sighting(12, 12 * t.pixel_clock_hz - tone, tone, 9.0)
+    detail, _ = scan.measure(x.astype(np.complex64), fs, s, Screen("1280x720@60", t, 0.0))
+    assert abs(detail) < 0.2

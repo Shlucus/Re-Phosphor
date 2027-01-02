@@ -54,6 +54,7 @@ ROUGH = 0.025           # / seconds of listening: how far chance moves the detai
 COMPARED_HZ = 1.5e6     # either side of the tone: see compared()
 PICTURE = 0.12          # detail that says picture even after a short look
 FAINT = 1.0             # below this detail that is too rough to choose by, so the best ones get
+LOUD = 2.0              # times the power of the terms further in: another transmitter, see alone()
 FIFTH = 0.3             # what detail at every fifth multiple is worth
 READS = 0.4             # detail that is readable within seconds: enough to show a screen at once
 CLOSER = ((2.0, 6), (5.0, 2))       # (seconds, how many): longer looks, until one is clearly best
@@ -871,6 +872,23 @@ def proven(detail: float, looked_s: float) -> float:
     return detail if detail > 2 * ROUGH / (looked_s or LOOK_S) else 0.0
 
 
+def alone(k: np.ndarray, a: np.ndarray, b: np.ndarray, v_total: int) -> np.ndarray:
+    """Which terms k are as strong as those of a picture can be. a, b: their values in the two halves.
+    What a picture has beside a copy of the tone gets weaker with every copy further out. A narrow
+    transmitter (a phone mast, 892 MHz) fills the terms around a few copies far out, alike in both
+    halves: a "picture" ten times as clear as the real ones."""
+    copy = np.round(k / v_total).astype(int)
+    far = np.abs(copy)
+    power = a.real ** 2 + a.imag ** 2 + b.real ** 2 + b.imag ** 2
+    usual = {m: float(power[copy == m].mean()) for m in np.unique(copy)}
+    bad, limit = [], np.inf
+    for m in range(int(far.max()) + 1):
+        both = [usual[c] for c in {m, -m} if c in usual]
+        bad += [c for c in {m, -m} if usual.get(c, 0.0) > LOUD * limit]
+        limit = min(limit, *both)
+    return ~np.isin(copy, bad)
+
+
 def compared(k: np.ndarray, v_total: int, line_hz: float) -> np.ndarray:
     """Which terms of a picture count when its detail is measured: those that the narrowest radio hears
     too. A faster one hears more noise, spread over ever smaller spots, and little more of the picture:
@@ -894,6 +912,7 @@ def measure(x: np.ndarray, fs: float, s: Sighting, screen: Screen,
         fits.append((_misfit(picture, where, size), name, size, where))
     _, name, size, where = min(fits, key=lambda f: f[0])
     halves, near = [], compared(folder.k, t.v_total, t.line_rate)
+    near &= alone(folder.k, *folder.half, folder.vt)
     for h in folder.half:
         full = np.zeros(folder.n, np.complex64)
         full[folder.k % folder.n] = h * near

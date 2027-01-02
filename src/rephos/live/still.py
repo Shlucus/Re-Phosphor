@@ -805,6 +805,7 @@ class BlankingFinder:
     SURE = 0.3                         # PlaceFinder: less, and the page is changing or too faint
                                        # (saved runs: 0.63 or more when right, 0.01 or less then)
     AGAIN = 10                         # looks between two searches over all turns
+    OFTEN = 3                          # found so often in a row, a place very close by is the right one
 
     def __init__(self, shape: tuple[int, int], h_blank: float, v_blank: int,
                  mode: tuple[int, int, int, int] | None = None, porches: Porches | None = None
@@ -819,6 +820,7 @@ class BlankingFinder:
             else None
         self.turns, self.looks = 0, 0
         self.surest = 0.0                       # of the place in use, when it was found
+        self.beside = (0, 0), 0                 # a place very close to it, and how often it was found
 
     def look(self, raster: np.ndarray) -> tuple[int, int]:
         """(row, bin) where the active picture starts, from this raster and the ones before."""
@@ -862,8 +864,12 @@ class BlankingFinder:
         self.turns = p.turns
         y, x = p.row, round(p.bin) % raster.shape[1]
         near = max(2, raster.shape[0] // 300), max(1, round(0.02 * raster.shape[1]))
-        if self.origin is None or abs(y - self.origin[0]) > near[0] or \
-                abs(x - self.origin[1]) > near[1]:
+        at, times = self.beside
+        times = times + 1 if max(abs(y - at[0]), abs(x - at[1])) <= 1 else 1
+        self.beside = (int(y), int(x)), times
+        off = (0, 0) if self.origin is None else (abs(y - self.origin[0]), abs(x - self.origin[1]))
+        if self.origin is None or off[0] > near[0] or off[1] > near[1] or \
+                (max(off) > 1 and times >= self.OFTEN):
             self.origin = int(y), int(x)
         return self.origin
 

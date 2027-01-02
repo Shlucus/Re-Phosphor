@@ -24,6 +24,7 @@ from rephos.live.run import LiveConfig, run_clear
 from rephos.live.scan import (
     BESIDE,
     FAINT,
+    READS,
     SAME_PPM,
     SURE,
     Finder,
@@ -77,6 +78,7 @@ class Watch:
 
     def __init__(self, clock: Callable[[], float] | None = None) -> None:
         self.clock = clock or time.monotonic
+        self.promised = 0.0             # the detail it was picked for
         self.hold = 10.0                # seconds between two picks, doubled when picking didn't help
         self.start()
 
@@ -98,6 +100,8 @@ class Watch:
         self.clear = max(self.clear, detail)
         if detail >= FAINT:
             return ""
+        if not self.clear and self.promised >= READS / 2:
+            return self.WORSE               # something else looked like a picture for a moment
         if self.clear and detail < (self.LOST * self.clear if self.dipped else 1e-9):
             return self.WORSE
         return self.STRONGER if strength > self.RISEN * self.first else ""
@@ -138,7 +142,8 @@ class Watch:
             return self.FADED
         return ""
 
-    def picked(self, better: bool) -> None:
+    def picked(self, better: bool, promised: float = 0.0) -> None:
+        self.promised = promised
         self.hold = 10.0 if better else min(120.0, 2 * self.hold)
         self.start()
 
@@ -618,7 +623,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         moved = known = False
         best = shown.at
         now = (best.harmonic, best.gain_db)
-        watch.picked(better=now != before)
+        watch.picked(better=now != before, promised=best.detail or 0.0)
         before = now
         log(f"showing {describe(s)}, gain {best.gain_db:.0f}" if shown.by_hand is None else
             f"showing {s.name} at {best.freq_hz / 1e6:.1f} MHz, gain {best.gain_db:.0f} (set by hand)")

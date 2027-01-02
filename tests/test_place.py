@@ -190,3 +190,16 @@ def test_an_unsure_first_place_gives_way_to_a_surer_one(monkeypatch):
     monkeypatch.setattr(f.placer, "find", find)
     m = np.zeros((750, 56), np.complex64)
     assert [f.look(m)[1] for _ in range(5)] == [40, 40, 10, 10, 10]
+
+
+def test_a_place_found_often_wins_over_one_very_close_by(monkeypatch):
+    """At 356 bins the first place was 7 bins off, and stayed."""
+    f = finder("1280x720@60", 356)
+    found = iter([112, 105, 112, 105, 105, 106, 106, 107])
+
+    def find(raster, turns):
+        return still.Place(100, float(next(found)), 0, 0.9)
+
+    monkeypatch.setattr(f.placer, "find", find)
+    m = np.zeros((750, 356), np.complex64)
+    assert [f.look(m)[1] for _ in range(8)] == [112, 112, 112, 112, 112, 106, 106, 106]
