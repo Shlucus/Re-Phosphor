@@ -261,8 +261,9 @@ def join(spectra: list[Spectrum], v_total: int, per_line: int, rate: float, up: 
         np.add.at(num, at, s.s * q)
         np.add.at(den, at, q)
         np.maximum.at(trust, at, s.w)
-    # each value as much as it can be trusted: what the halves don't agree on is noise
-    return (ifft(num / np.maximum(den, 1e-9) * trust) * n).reshape(v_total, per_line * up)
+    # what the halves don't agree on is noise. The root of the trust: the trust itself left faint detail
+    # so much fainter than it is that letters ran together (two screens, two receivers)
+    return (ifft(num / np.maximum(den, 1e-9) * np.sqrt(trust)) * n).reshape(v_total, per_line * up)
 
 
 def _onto(ref: Spectrum, sl: Spectrum, per_frame: int) -> Spectrum:
@@ -347,6 +348,8 @@ class Hopper:
     Lives in the thread that reads the radio: route() is told every piece of samples as it comes and
     says whether it belongs to the picture. begin() and stop() may be called from any thread."""
 
+    TRIES = 6
+
     def __init__(self, radio, centre_hz: float, rate: float, listen_s: float = 3.0,
                  settle_s: float = 0.3, step: float = 0.4, back_s: float = 1.0) -> None:
         self.radio, self.centre, self.rate = radio, float(centre_hz), float(rate)
@@ -356,6 +359,7 @@ class Hopper:
         self.plan = [self.centre, self.centre - step * rate, self.centre + step * rate]
         self.wanted = self.stopping = False
         self.busy = False
+        self.fresh, self.bad = False, 0         # just after a hop; times that it went wrong
         self.slices: list[Slice] | None = None        # one round, until taken
 
     @property
@@ -389,7 +393,15 @@ class Hopper:
         n = len(b) // 2
         if self.wait > 0:
             self.wait -= n
+            self.fresh = True
             return False
+        if self.fresh and not getattr(self.radio, "sharp", lambda b: True)(b):
+            self.bad += 1
+            if self.bad <= self.TRIES:                   # the radio's own oscillator shakes: once more
+                self.wait = int(self.radio.hop_again() * self.rate) + \
+                    (self.back if self.part == len(self.plan) else self.settle)
+                return False
+        self.fresh, self.bad = False, 0
         if self.part == len(self.plan):                  # back where the picture is
             self.slices = self.done or None              # before busy ends: no second round meanwhile
             self.busy = False

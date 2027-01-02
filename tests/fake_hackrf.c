@@ -1,7 +1,8 @@
 /* Stands in for libhackrf: a board that sends at the real pace, every sample the number of MHz it was
  * tuned to when it was heard. Like the real one it hands over
  * 256 KB at a time, through a buffer of its own. At 13 MHz somebody pulls the plug,
- * at 14 MHz the computer is busy for 0.3 s, at 16 MHz the stream breaks off. */
+ * at 14 MHz the computer is busy for 0.3 s, at 16 MHz the stream breaks off.
+ * At 18 MHz it hears a line, but only if it was tuned there more than twice: until then its oscillator shakes. */
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,7 +22,8 @@ static struct {
     double rate;
     volatile uint64_t freq;
     volatile int running, gone;
-    int lna, vga, amp, power, opened, started, looks;
+    int lna, vga, amp, power, opened, started, looks, tries;
+    unsigned dice;
     pthread_t thread;
     callback call;
     void *ctx;
@@ -36,6 +38,11 @@ static void *send(void *none) {
         uint8_t *packet = waiting[n % BOARD], *to = buffer + n % (WHOLE / PACKET) * PACKET;
         memcpy(to, packet, PACKET);
         memset(packet, (int)(board.freq / 1000000) % 256 - 128, PACKET);
+        if (board.freq == 18000000)
+            for (int i = 0; i < PACKET; i++) {
+                int line = board.tries > 2 ? ((n * PACKET + i) / 2 % 10 < 5 ? 20 : -20) : 0;
+                packet[i] = (int8_t)(line + rand_r(&board.dice) % 41 - 20);
+            }
         next.tv_nsec += (long)(PACKET / 2 / board.rate * 1e9);
         while (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
@@ -56,7 +63,7 @@ int hackrf_init(void) { return 0; }
 int hackrf_exit(void) { return 0; }
 int hackrf_open(void **d) { *d = &board; board.opened++; return ok(); }
 int hackrf_is_streaming(void *d) { return board.running ? 1 : -1003; }
-int hackrf_set_freq(void *d, uint64_t hz) { board.freq = hz; return ok(); }
+int hackrf_set_freq(void *d, uint64_t hz) { board.tries += hz == 18000000; board.freq = hz; return ok(); }
 int hackrf_set_sample_rate(void *d, double rate) { board.rate = rate; return ok(); }
 int hackrf_set_lna_gain(void *d, uint32_t db) { board.lna = db; return ok(); }
 int hackrf_set_vga_gain(void *d, uint32_t db) { board.vga = db; return ok(); }
@@ -84,3 +91,4 @@ int fake_state(int what) {
     return all[what];
 }
 void fake_plug_in(void) { memset(&board, 0, sizeof board); }
+void fake_forget(void) { board.tries = 0; }
