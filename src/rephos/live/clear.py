@@ -59,6 +59,7 @@ class ClearFolder:
         self.beats = 0
         self.resets = 0.0
         self.slips, self.doubt = 0, -99         # samples lost without a word; beat it last seemed so
+        self.jumps = 0                 # those among them that nobody expected
         self.expect = -1                        # up to this beat a jump of the raster is lost samples
         self.wrong = WRONG[0]          # of the changes that are found, how many may be noise
         self.detail = self.looked_s = 0.0       # what look() found, and in how much signal
@@ -346,6 +347,7 @@ class ClearFolder:
             self.turned += float(np.angle(match[by]))
             self.match, self.fit = 0j, usual
             self.slips += 1
+            self.jumps += self.beats > self.expect
             return True
         if self.beats <= self.expect - 20:  # just back: a beat that fits nowhere was cut by the hop
             # a few at most: live, a page changed while the radio was away was dropped for 50 s

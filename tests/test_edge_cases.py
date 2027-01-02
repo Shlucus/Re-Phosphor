@@ -369,3 +369,20 @@ def test_a_band_without_the_picture_it_promised_is_left() -> None:
     assert f.watch(w, 20, detail=0.0) == w.WORSE
     w.picked(better=True, promised=0.02)                   # from far away: the average will show it
     assert f.watch(w, 60, detail=0.0) == ""
+
+
+def test_a_band_where_the_picture_keeps_jumping_is_left_and_comes_last() -> None:
+    """921 MHz, x23 at 800x600: 67 jumps in 150 s, and the same band was picked again."""
+    f = Folder()
+    w = auto.Watch(clock=lambda: f.now)
+    f.jumps = 0
+    for _ in range(6):                                     # a radio that loses samples now and then
+        f.jumps += 1
+        assert f.watch(w, 20) == ""
+    f.jumps += 8
+    assert f.watch(w, 5) == w.JUMPS
+    here, there = Sighting(23, 921e6, 0.0, 9.0, detail=0.1), Sighting(8, 321e6, 0.0, 9.0, detail=0.05)
+    s = Screen(NAME, T[NAME], 0.0, {23: here, 8: there})
+    assert s.best is here
+    s.restless.add(23)
+    assert s.best is there

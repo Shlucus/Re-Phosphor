@@ -56,6 +56,7 @@ PICTURE = 0.12          # detail that says picture even after a short look
 FAINT = 1.0             # below this detail that is too rough to choose by, so the best ones get
 SURE_OF = 5.0           # times what chance does: fewer is no picture yet, see believed()
 LOUD = 2.0              # times the power of the terms further in: another transmitter, see alone()
+RESTLESS = 0.25         # what it is worth where the picture could not be held still
 FIFTH = 0.3             # what detail at every fifth multiple is worth
 READS = 0.4             # detail that is readable within seconds: enough to show a screen at once
 CLOSER = ((2.0, 6), (5.0, 2))       # (seconds, how many): longer looks, until one is clearly best
@@ -85,6 +86,7 @@ class Screen:
     twice: bool = False             # still there on a second listen
     chased: bool = False            # looked for at other multiples after one clear tone
     number: int = 1                 # among those with the same name
+    restless: set[int] = field(default_factory=set)     # multiples where the picture kept jumping
 
     @property
     def pixel_clock_hz(self) -> float:
@@ -98,9 +100,11 @@ class Screen:
     def best(self) -> Sighting:
         """Most picture detail; where none was measured, the clearest tone. Every fifth multiple leaks
         little more than the frame around the picture, which rings into it and passes for detail."""
-        return max(self.sightings.values(),
-                   key=lambda s: (s.detail is not None,
-                                  (s.detail or 0.0) * (1.0 if s.harmonic % 5 else FIFTH), s.score))
+        def worth(s: Sighting) -> float:
+            return (s.detail or 0.0) * (1.0 if s.harmonic % 5 else FIFTH) \
+                * (RESTLESS if s.harmonic in self.restless else 1.0)
+
+        return max(self.sightings.values(), key=lambda s: (s.detail is not None, worth(s), s.score))
 
     @property
     def has_picture(self) -> bool:

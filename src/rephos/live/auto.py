@@ -12,7 +12,7 @@ import queue
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 
@@ -72,6 +72,8 @@ class Watch:
     FADED = "the signal faded"
     WORSE = "the picture got lost"
     STRONGER = "the signal is much stronger now"
+    JUMPS = "the picture won't hold still here"
+    MANY, WITHIN_S = 8, 20.0    # jumps, and in how long. Lost samples: fewer than that in minutes
     LOST = 0.25         # of the clearest this picture was
     RISEN = 4.0         # times the strength it was picked at
     LOCK_S = 20.0       # long enough for a lock on anything that can be shown
@@ -89,6 +91,7 @@ class Watch:
         self.dipped = False
         self.faint_since: float | None = None
         self.poor_since: float | None = None
+        self.jumped, self.jumps = 0, deque()    # how often the picture did, and when lately
 
     def _poor(self, folder, strength: float) -> str:
         """The tone alone does not tell: with the antenna at another place it can be as strong as
@@ -113,6 +116,13 @@ class Watch:
             late = now - self.locked > max(self.LOCK_S, self.hold)
             return "no picture yet" if late else ""
         self.locked = now
+        jumps = getattr(folder, "jumps", 0)
+        self.jumps.extend([now] * (jumps - self.jumped))
+        self.jumped = jumps
+        while self.jumps and self.jumps[0] < now - self.WITHIN_S:
+            self.jumps.popleft()
+        if len(self.jumps) >= self.MANY and now - self.began > self.hold:
+            return self.JUMPS
         if now < getattr(folder, "quiet_until", 0.0):   # the radio was listening beside the band
             self.faint_since = self.poor_since = None
             return ""
@@ -690,7 +700,9 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
                 v.freq_hz, v.tone_hz = v.freq_hz + v.tone_hz + BESIDE * rate, -BESIDE * rate
         else:
             log(f"{why[0]}: picking the frequency again")
-            moved = why[0] in (Watch.FADED, Watch.WORSE, Watch.STRONGER)
+            if why[0] == Watch.JUMPS:
+                s.restless.add(best.harmonic)
+            moved = why[0] in (Watch.FADED, Watch.WORSE, Watch.STRONGER, Watch.JUMPS)
             few = bool(why[1]) and why[0] == Watch.FADED
 
 
