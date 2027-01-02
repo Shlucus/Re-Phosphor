@@ -727,3 +727,23 @@ def test_averaging_can_be_turned_off_in_advanced_settings(monkeypatch) -> None:
     radio.tune(CENTRE, 0.0)
     run_clear(CFG, radio, [framed(bar)], CENTRE, max_seconds=40.0, log=lambda m: None)
     assert sum("skipped: too noisy" in t for t in bar.said) == 2, bar.said
+
+
+def test_a_wide_radio_hears_how_far_off_the_frame_rate_is() -> None:
+    """Half a sample from the first second to the last is enough to lose the finest detail."""
+    rate, v_total, per_line, off = 8e6, 628, 211, 0.33
+    frame_hz, bins = 60.3167, v_total * per_line
+    rng, t = np.random.default_rng(3), np.arange(int(1.5 * rate))
+    lines = np.fft.fftfreq(bins, 1 / bins)
+    page = np.fft.ifft(np.fft.fft(np.repeat(rng.normal(size=(v_total // 4, per_line)), 4, 0).ravel())
+                       * (np.abs(lines) < 0.45 * bins))
+    page = (page + 1.0).astype(np.complex64)
+    near = round(300e6 / frame_hz)                  # the comb's line next to the tuning
+    at = (t * (frame_hz * (1 + off * 1e-6) / rate)) % 1
+    beside = near * frame_hz * (1 + off * 1e-6) - 300e6
+    x = page[(at * bins).astype(np.int64)] * np.exp(2j * np.pi * beside / rate * t).astype(np.complex64)
+    x += (rng.normal(size=(len(t), 2)).astype(np.float32) * 2).view(np.complex64).ravel()
+    s = join.spectrum(join.Slice(300e6, x), rate, frame_hz, v_total, per_line, edge=0.375)
+    assert abs(s.ppm + off) < 0.01                   # it is late by less and less
+    outer = np.abs(s.f) > 2.5e6
+    assert s.w[outer].mean() > 0.9 * s.w[~outer].mean()

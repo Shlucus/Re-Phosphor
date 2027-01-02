@@ -13,7 +13,9 @@ Everything here is done on samples that were already heard: Spectrum per slice, 
 
 from __future__ import annotations
 
+import math
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -23,7 +25,8 @@ from rephos.live.folder import cu8_to_complex
 from rephos.live.still import compiled
 
 ROW = 1000              # samples turned by the same phase
-PIECE_S = 0.5           # the tone's phase is followed piece by piece, it wanders a little
+PIECE_S = 0.1           # the tone's phase is followed piece by piece, it wanders a little
+TRIES_PPM = 0.04        # no finer steps than this while nothing is known about the frame rate yet
 MISS_LINES = 8          # how many frame-rate lines a tuning may miss the frequency asked for by
 SHIFT_BINS = 12         # how far slices of one stream may sit apart in time, in bins
 EDGE = 0.47             # of the sample rate: past this, a slice's own filter takes over (Radio.edge)
@@ -98,6 +101,27 @@ def _lock(v: np.ndarray, rounds: int = 10) -> tuple[np.ndarray, float]:
     return ph, float(np.sum(np.abs(u.sum(0)) ** 2) / np.sum(np.abs(u) ** 2) - 1)
 
 
+def _off_ppm(tilted: Callable[[float, int], np.ndarray], pieces: int, step: float) -> float:
+    """How far off the frame rate is, in ppm. tilted: the first so many pieces as they are if it is that
+    far off; step: fine enough for one piece. The wider and the longer the signal, the sharper the right
+    value stands out, and the easier it is stepped over. So first with a part of the pieces, in wide
+    steps, then with twice as many near there, until it is all of them."""
+    ppm, reach, many = 0.0, 1.2, min(pieces, max(3, int(step / TRIES_PPM)))
+    while True:
+        fine = step / many
+        side = math.ceil(reach / fine)
+        fit = [_lock(tilted(ppm + k * fine, many), 6)[1] for k in range(-side, side + 1)]
+        best = int(np.argmax(fit))
+        ppm += (best - side) * fine
+        if many == pieces:
+            break
+        reach, many = 2 * fine, min(pieces, 2 * many)
+    if 0 < best < 2 * side:                             # the top lies between two steps
+        a, b, c = fit[best - 1:best + 2]
+        ppm += fine * (a - c) / (2 * (a - 2 * b + c) or 1.0)
+    return ppm
+
+
 def _frame(x: np.ndarray, start: int, turn: float, per_frame: float, bins: int) -> np.ndarray:
     """Average frame of a piece of signal, `bins` values. start: number of its first sample, turn: of
     the signal per sample, in cycles, to be undone; per_frame: samples in a frame."""
@@ -146,7 +170,7 @@ def spectrum(sl: Slice, rate: float, frame_hz: float, v_total: int, per_line: in
     car = near_line * frame_hz - sl.freq_hz          # puts the comb on whole values
     car += _offset(sl.x, rate, sl.freq_hz, frame_hz, v_total, edge)
     n = int(PIECE_S * rate)
-    z = np.array([fft(_frame(sl.x[b:b + n], sl.at + b, car / rate, p, m_all).astype(np.complex128))
+    z = np.array([fft(_frame(sl.x[b:b + n], sl.at + b, car / rate, p, m_all))
                   for b in range(0, len(sl.x) - n + 1, n)])
     k = np.round(np.fft.fftfreq(m_all, 1 / m_all)).astype(np.int64)
     f = k * frame_hz
@@ -168,16 +192,14 @@ def spectrum(sl: Slice, rate: float, frame_hz: float, v_total: int, per_line: in
     v = v * np.minimum(1, np.percentile(np.abs(v), 99.5) / np.maximum(np.abs(v), 1e-30))
     kn = k[near]
 
-    def tilted(e: float) -> np.ndarray:
-        return v * np.exp(2j * np.pi * np.outer(late * e, kn) / m_all)
+    def tilted(e: float, many: int | None = None) -> np.ndarray:
+        return v[:many] * np.exp(2j * np.pi * np.outer(late[:many] * e, kn) / m_all)
 
     if ppm is None:
-        tries = np.arange(-1.2, 1.21, 0.15)
-        e0 = tries[int(np.argmax([_lock(tilted(e), 6)[1] for e in tries]))]
-        tries = e0 + np.arange(-0.1, 0.101, 0.05)
-        ppm = float(tries[int(np.argmax([_lock(tilted(e), 6)[1] for e in tries]))])
+        ppm = _off_ppm(tilted, len(z), 0.25e6 / (edge * n))
     ph, _ = _lock(tilted(ppm))
-    z *= np.exp(2j * np.pi * np.outer(late * ppm, k) / m_all - 1j * ph[:, None])
+    for one, by, turn in zip(z, late * ppm, ph, strict=True):
+        one *= np.exp(2j * np.pi * by / m_all * k - 1j * turn)
     fix = np.sinc(k / m_all)
     half = len(z) // 2
     s, s1, s2 = z.mean(0) / fix, z[:half].mean(0) / fix, z[half:].mean(0) / fix
