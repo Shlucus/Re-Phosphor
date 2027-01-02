@@ -126,6 +126,7 @@ class ClearFolder:
         self.rider.steps = round(self.rider.frame)      # from here on frame by frame
         self.layer: tuple[np.ndarray, np.ndarray] | None = None
         self.lost = 0
+        self.fit: float | None = None       # of a beat to the picture where it stands, usually
         self.seen: tuple = (-99, None, None)        # the picture's spectrum, and when it was taken
         self.contrast = 0.0
         self.speed = np.zeros(2)       # of what moves on the screen, rows and bins per frame
@@ -317,7 +318,13 @@ class ClearFolder:
         energy = float(np.vdot(ref, ref).real)
         heard = float(np.vdot(now, now).real) - self.noise * self.n
         # too faint to tell, or still in its place
-        if energy < 60 * self.noise or abs(np.vdot(ref, now)) > self.STAYS * energy:
+        if energy < 60 * self.noise:
+            return False
+        fit = abs(np.vdot(ref, now)) / energy
+        chance = math.sqrt(self.noise / energy)
+        usual, self.fit = self.fit, fit if self.fit is None else self.fit + 0.1 * (fit - self.fit)
+        # a few samples lost move a page so little that most of it still fits
+        if fit > self.STAYS and (usual is None or fit > usual - max(0.01, 6 * chance)):
             return False
         match = ifft(fft(now.ravel()) * np.conj(fft(ref.ravel())))
         by = int(np.abs(match).argmax())
@@ -325,13 +332,14 @@ class ClearFolder:
         side = (by + self.nc // 2) % self.nc - self.nc // 2
         alike = there / math.sqrt(energy * max(heard, energy / 4))
         # by whole lines it may be a page that scrolls
-        if (alike > self.SAME and there > 1.2 * here and (abs(side) > 1 or self.beats <= self.expect)
+        clearly = 1 + min(0.2, max(0.01, 6 * chance))
+        if (alike > self.SAME and there > clearly * here and (abs(side) > 1 or self.beats <= self.expect)
                 and self._all_moved(now, ref, by, match[by])):
             # a whole number of samples, each a little wider than a bin
             wide = self.n * self.BEAT / (self.beat_s * self.fs)
             self.offset += round((self.n - by) / wide) * wide
             self.turned += float(np.angle(match[by]))
-            self.match = 0j
+            self.match, self.fit = 0j, usual
             self.slips += 1
             return True
         if self.beats <= self.expect - 20:  # just back: a beat that fits nowhere was cut by the hop

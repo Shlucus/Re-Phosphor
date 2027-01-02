@@ -710,7 +710,9 @@ class Finder:
         reads = READS * min(1.0, 2.5e6 / self.radio.rate_sps)
         if not reads / 2 <= (screen.best.detail or 0.0) < READS:
             return (screen.best.detail or 0.0) >= READS
-        self._compare(screen, ((CLOSER[0][0], 3),))
+        # the short look is good to ROUGH / LOOK_S only, and bands this faint may all be within that
+        self._compare(screen, ((CLOSER[0][0], 3),) if screen.best.detail > 4 * ROUGH / LOOK_S else
+                      ((CLOSER[0][0] / 2, 6), (CLOSER[0][0], 2)))
         self._retime(screen)
         return screen.best.detail >= reads
 

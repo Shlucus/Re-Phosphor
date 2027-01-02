@@ -44,6 +44,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   hold no picture after all is left again.
 - Bars no longer cover the page when the HackRF hears its own clock right beside the screen's tone, as at
   800x600 and other modes with a round pixel clock. Its own tones are taken out from the start.
+- When a radio loses a few samples, the picture no longer shows everything twice, a few pixels apart.
+- Among bands that are all faint, a wide radio listens to six for longer, not to three.
 - A page that was first placed slightly off moves to its right place after a few looks.
 - A few losses in the HackRF's own buffer no longer make it start over at a lower rate.
 - Slice joining can listen to up to four slices on each side of the band (Advanced settings), for finer

@@ -1,0 +1,50 @@
+"""A radio that loses a few samples without a word moves the page by a few pixels only."""
+
+import numpy as np
+import pytest
+
+from rephos.live.clear import ClearFolder
+
+FS, CLOCK, H_TOTAL, V_TOTAL = 8e6, 40e6, 1056, 628
+
+
+@pytest.fixture(scope="module")
+def page() -> np.ndarray:
+    """One frame as the radio hears it, four values a pixel: text in columns, and the blanking."""
+    r = np.random.default_rng(3)
+    px = np.full((V_TOTAL, H_TOTAL), 0.3 + 0.2j)
+    px[:600, :800] = 1 - 0.4j
+    px[:600, :150] = 0.4 + 0.1j
+    for y in range(20, 580, 24):
+        px[y:y + 12, 180:760] = np.repeat(r.choice([1 - 0.4j, 0.35 + 0.15j], 116), 5)[None]
+    x = np.repeat(px.ravel(), 4)
+    f = np.fft.fftfreq(x.size, 1 / x.size) * CLOCK / (H_TOTAL * V_TOTAL)
+    y = np.fft.ifft(np.where(np.abs(f - 0.08 * FS) < 0.4 * FS, np.fft.fft(x), 0))
+    y = y - 0.8 * y.mean()
+    return (y / y.std()).astype(np.complex64)
+
+
+@pytest.mark.parametrize("lost", [6, 219, 3000])
+def test_a_few_lost_samples_are_put_right(page, lost):
+    r, off, n, block = np.random.default_rng(0), 0.08 * FS, page.size, int(FS / 20)
+    f = ClearFolder(FS, 8 * CLOCK + off, -off, 8, H_TOTAL, V_TOTAL, 60.0)
+    at = 0
+
+    def listen(blocks: int) -> None:
+        nonlocal at
+        for _ in range(blocks):
+            t = (at + np.arange(block)) / FS
+            z = page[(t * CLOCK * 4 % n).astype(np.int64)] * np.exp(-2j * np.pi * (off * t % 1))
+            z = z + 3 * (r.normal(size=block) + 1j * r.normal(size=block))
+            f.push(z.astype(np.complex64))
+            at += block
+
+    listen(80)
+    assert f.locked
+    before = f.shown - f.shown.mean()
+    at += lost
+    listen(40)
+    after = f.shown - f.shown.mean()
+    assert f.slips == 1 and f.seconds > 4.5
+    fit = np.fft.ifft2(np.fft.fft2(after) * np.conj(np.fft.fft2(before)))
+    assert np.abs(fit).argmax() == 0
