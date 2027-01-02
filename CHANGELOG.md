@@ -46,6 +46,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   800x600 and other modes with a round pixel clock. Its own tones are taken out from the start.
 - When a radio loses samples while the picture is weak, the picture no longer shows everything twice or
   starts over.
+- When two bands look equally good, both are listened to for longer before one is shown.
 - Among bands that are all faint, a wide radio listens to six for longer, not to three.
 - A band on which the picture keeps jumping is left after some 20 seconds, and comes last in the next choice.
 - After a change to another page the one before no longer shines through for a minute with a wide radio:

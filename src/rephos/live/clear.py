@@ -23,7 +23,6 @@ from collections.abc import Callable
 import numpy as np
 from scipy.fft import fft, fft2, ifft, next_fast_len
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
-from scipy.special import erfc
 
 from rephos.live.scan import ROUGH, alone, believed, compared
 from rephos.live.still import Piece, StillFolder, compiled, inside
@@ -568,8 +567,8 @@ class ClearFolder:
     def _new_page(self, b: np.ndarray, w: float, m: int) -> np.ndarray:
         """Which tiles lie in a large part of the picture that holds something else now. A wide radio has
         so much noise in each tile that no change stands out there, and another page was added to the one
-        before for minutes. Two looks at what is new, a few beats each, share no noise: what they agree
-        on, summed over a large part, is a change however faint it is. m: beats per look."""
+        before for minutes. Summed over a large part it does: the old detail is missing in the last
+        beats, and what two looks at them agree on, which share no noise, is new. m: beats per look."""
         none = np.zeros((len(self.tiles), self.nc), bool)
         if len(self.ring) < 2 * m or self.beats < 4 * m:
             return none
@@ -587,35 +586,45 @@ class ClearFolder:
         def total(x: np.ndarray) -> np.ndarray:
             return np.add.reduceat(np.add.reduceat(x, down, 0), across, 1).astype(float)
 
-        count = total(fine)
-        level = np.add.reduceat(np.add.reduceat(then, down, 0), across, 1)
+        def sums(x: np.ndarray) -> np.ndarray:
+            return total(x.real) + 1j * total(x.imag)
+
+        def along(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+            return sums(x * np.conj(y))
+
+        count, level = total(fine), sums(then)
         power_then = total(power(then))
         off = self.loud[self.tile_of] / np.maximum(before, w) * fine     # noise in what was there before
         own = np.maximum(power_then - total(off), 1e-30)
         # a fade makes all of it weaker, and another page turns it a little, as both are measured against
         # the old one. What did not change, at least the blanking, tells by how much
-        sure, rest = own > 200 * self.noise / (2 * m), []
+        sure, rest, turned = own > 200 * self.noise / (2 * m), [], []
         for x in looks:
-            kept = (total(x.real * then.real + x.imag * then.imag)
-                    + 1j * total(x.imag * then.real - x.real * then.imag))[sure] / own[sure]
+            kept = along(x, then)[sure] / own[sure]
             kept = kept[np.argsort(np.abs(kept))[-(kept.size // 5):]] if kept.size > 8 else np.ones(1)
             gain = complex(np.median(kept.real), np.median(kept.imag))
             gain *= float(np.clip(abs(gain), 0.3, 1.0)) / max(abs(gain), 1e-9)
             rest.append((x - np.complex64(gain) * then) * fine)
-        one, two = rest
-        new = total((one * np.conj(two)).real) - abs(gain) ** 2 * total(off)
-        chance = self.noise / m * np.sqrt(np.maximum(count, 1) / 2)
-        detail = own - np.abs(level) ** 2 / np.maximum(count, 1)
-        # where much of the page has changed, less is needed to believe it of the next part
-        z = new / chance
-        least = 6.0
-        if z.max() > 6 or new.sum() > 6 * math.sqrt(float(np.vdot(chance, chance))):
-            by = np.sort(z, axis=None)[::-1]
-            lucky = by.size * erfc(by / math.sqrt(2)) / 2       # so many would be over it by chance
-            enough = np.flatnonzero(lucky <= 0.02 * np.arange(1, by.size + 1))
-            least = min(6.0, float(by[enough[-1]])) if enough.size else 6.0
-        hit = (z >= least) & (new > 0.25 * detail) & (new > 0.02 * own)
-        if hit.mean() > 0.25:           # another page: what seems the same has just not stood out yet
+            turned.append(x * np.complex64(1 / gain) * fine)
+        # the old detail, where there is enough of it: is it still there? What another transmitter adds
+        # does not look like it, so that alone is no change
+        count = np.maximum(count, 1)
+        detail = np.maximum(own - np.abs(level) ** 2 / count, 1e-30)
+        now = (turned[0] + turned[1]) / 2
+        still = (along(now, then) - sums(now) * np.conj(level) / count).real / detail
+        # the noise of the last beats along the old detail, and along the noise that is left in the old
+        rough = np.sqrt(self.noise / (4 * m) * (detail + total(off))) / detail / max(abs(gain), 0.3)
+        seen = rough < 0.2
+        lost = seen & (still < 0.5) & (1 - still > 4 * rough)
+        share = np.count_nonzero(lost) / max(1, np.count_nonzero(seen))
+        if not lost.any():
+            return none
+        # where there was none: something new, next to what was lost
+        new = total((rest[0] * np.conj(rest[1])).real) - abs(gain) ** 2 * total(off)
+        new = (new > 2 * self.noise / m * np.sqrt(count / 2)) & (new > np.maximum(detail / 4, own / 50))
+        near = maximum_filter1d(maximum_filter1d(lost, 3, 0), 3, 1) if share < 0.25 else True
+        hit = lost | (new & near)
+        if share > 0.4:                 # another page: what seems the same has just not stood out yet
             hit[:] = True               # (a film does not get here, as nothing in it grows old)
         row = np.searchsorted(down, self.tiles, side="right") - 1
         col = np.searchsorted(across, np.arange(self.nc), side="right") - 1

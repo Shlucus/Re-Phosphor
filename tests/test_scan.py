@@ -622,3 +622,19 @@ def test_a_phone_mast_beside_the_tone_is_not_a_picture(beside_hz) -> None:
     s = Sighting(12, 12 * t.pixel_clock_hz - tone, tone, 9.0)
     detail, _ = scan.measure(x.astype(np.complex64), fs, s, Screen("1280x720@60", t, 0.0))
     assert abs(detail) < 0.2
+
+
+@pytest.mark.parametrize("other,longer", [(0.38, True), (0.1, False)])
+def test_two_bands_that_look_equally_good_are_compared(other, longer, monkeypatch) -> None:
+    finder = Finder(Room([]), {"1280x720@60": T["1280x720@60"]})
+    finder.radio.rate_sps = 16e6
+    at = {h: Sighting(h, h * 74.25e6, -2e5, 9.0, detail=d) for h, d in ((8, 0.45), (4, other))}
+    screen, looks = Screen("1280x720@60", T["1280x720@60"], 0.0, at), []
+
+    def compare(screen, how) -> None:
+        looks.append(how)
+        at[4].detail, at[8].detail = 0.46, 0.34
+
+    monkeypatch.setattr(finder, "_compare", compare)
+    assert finder.is_clear(screen) and bool(looks) == longer
+    assert screen.best.harmonic == (4 if longer else 8)

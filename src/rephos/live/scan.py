@@ -712,8 +712,15 @@ class Finder:
         # a faster radio shows finer detail, so that it reads well though each part of it is fainter.
         # Live, on one page: 0.1 at 16 MS/s read far better than 1.7 at 2.5
         reads = READS * min(1.0, 2.5e6 / self.radio.rate_sps)
-        if not reads / 2 <= (screen.best.detail or 0.0) < READS:
-            return (screen.best.detail or 0.0) >= READS
+        found = screen.best.detail or 0.0
+        if not reads / 2 <= found < READS:
+            # two that are as good as far as a short look can tell: one of them may hardly hold a picture
+            # (live, 720p: 0.45 at 595 MHz, 0.38 at 298, which was far better). At 2.5 MS/s any is fine
+            if found >= READS > reads and sum((s.detail or 0.0) > found - 3 * ROUGH / LOOK_S
+                                      for s in screen.sightings.values()) > 1:
+                self._compare(screen, ((CLOSER[0][0], 2),))
+                self._retime(screen)
+            return found >= READS
         # the short look is good to ROUGH / LOOK_S only, and bands this faint may all be within that
         self._compare(screen, ((CLOSER[0][0], 3),) if screen.best.detail > 4 * ROUGH / LOOK_S else
                       ((CLOSER[0][0] / 2, 6), (CLOSER[0][0], 2)))
