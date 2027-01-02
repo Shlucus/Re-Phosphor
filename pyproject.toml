@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rephos"
-version = "0.1.1"
+version = "0.1.2"
 description = "Finds screens by the radio signal their HDMI cable leaks and shows the picture live, with a cheap SDR."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.2] - 2027-01-02
+
 ### Fixed
 
 - The window no longer freezes when the terminal that `rephos` was started from stops showing its output,
@@ -103,6 +105,7 @@ First release.
 - At long range the search can settle on another device.
 - Brightness, Contrast, Sharpen, Less noise, Real colors and the Manual tab are laid out but do nothing yet.
 
-[Unreleased]: https://github.com/Shlucus/Re-Phosphor/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Shlucus/Re-Phosphor/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/Shlucus/Re-Phosphor/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Shlucus/Re-Phosphor/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Shlucus/Re-Phosphor/releases/tag/v0.1.0
