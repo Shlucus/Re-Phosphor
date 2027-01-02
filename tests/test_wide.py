@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from rephos.live.clear import ClearFolder, Wide, clean, smooth
+from rephos.live.still import StillFolder
 
 
 def noise(rows, bins, seed=0):
@@ -50,3 +51,24 @@ def test_only_a_wide_radio_is_treated_so() -> None:
     made = [ClearFolder(fs, 594e6, -2e5, 8, 1650, 750) for fs in (2.5e6, 16e6)]
     assert made[0].wide is None and len(made[0].cells) == made[0].nc
     assert made[1].wide and len(made[1].cells) == 55 and made[1].cell.sum() == made[1].nc
+
+
+def test_a_wide_radio_locks_on_to_what_a_narrow_one_hears() -> None:
+    line = 74.25e6 / 1650
+    for fs, reach in ((2.5e6, 2.5e6), (3.2e6, 3.2e6), (8e6, 2.5e6), (16e6, 2.5e6)):
+        s = StillFolder(fs, 595.2e6, -1.2e6, 8, 1650, 750)
+        for part in (s.steer, s.lead):
+            most = np.abs(s.k.ravel()[part]).max() * line / s.vt
+            assert most == pytest.approx(reach / 6, rel=0.1)
+
+
+def test_beside_a_spot_that_starts_again_nothing_shines() -> None:
+    """Its noise, many times that of the rest, is not taken for detail of the picture next to it."""
+    var = np.full((752, 356), 0.2, np.float32)
+    var[200:232, 150:240] = 20
+    x = Wide(1650 / 356).clean(noise(752, 356) * np.sqrt(var), var)
+    rim = np.ones(var.shape, bool)
+    rim[200:232, 150:240] = False
+    rim[:184], rim[248:] = False, False
+    rim[:, :143], rim[:, 247:] = False, False
+    assert np.abs(x[rim]).std() < 0.08

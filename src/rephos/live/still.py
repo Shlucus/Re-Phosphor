@@ -397,6 +397,9 @@ def _box(a: np.ndarray, size: int) -> np.ndarray:
             + 1j * uniform_filter1d(a.imag, size, mode="nearest"))
 
 
+WIDE_HZ, STEER_HZ = 3.5e6, 2.5e6       # from where a radio is a wide one, and what it is steered by
+
+
 class StillFolder:
     """push() cu8 samples as complex64, solve(), then picture()."""
 
@@ -424,8 +427,11 @@ class StillFolder:
         c = np.arange(-(self.nc // 2), self.nc - self.nc // 2)
         self.k = c[:, None] * self.vt + r[None]
         self.level = int(np.flatnonzero(self.k.ravel() == 0)[0])
-        self.steer = np.flatnonzero((np.abs(self.k) < self.n / 6) & (np.abs(r)[None] < 16))
-        self.lead = np.flatnonzero((np.abs(self.k) < self.n / 6) & (np.abs(r)[None] < 13)
+        # a wide radio locks on to what a narrow one hears too, the strongest part: with all of
+        # its band in it, a faint page was lost in the noise and never found
+        near = self.near = self.n if fs < WIDE_HZ else self.n * STEER_HZ / fs
+        self.steer = np.flatnonzero((np.abs(self.k) < near / 6) & (np.abs(r)[None] < 16))
+        self.lead = np.flatnonzero((np.abs(self.k) < near / 6) & (np.abs(r)[None] < 13)
                                    & (np.abs(self.k) > 4))
         self.z: deque[np.ndarray] = deque(maxlen=self.window)
         self.t: deque[float] = deque(maxlen=self.window)
@@ -502,7 +508,7 @@ class StillFolder:
         g = max(1, min(5, len(z) // 8))
         n = len(z) // g
         k = self.k.ravel()[self.lead]
-        w = np.exp(-(k / (self.n / 10)) ** 2)
+        w = np.exp(-(k / (self.near / 10)) ** 2)
         lead = turned[-n * g:, self.lead].reshape(n, g, -1).mean(1) * w
         lead = lead * np.exp(-2j * np.pi / self.n * np.outer(moved[-n * g:].reshape(n, g).mean(1), k))
         tg = t[-n * g:].reshape(n, g).mean(1)

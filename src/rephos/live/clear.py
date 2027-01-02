@@ -583,7 +583,7 @@ class ClearFolder:
                     self._cells(recent), self._cells(total), self._cells(1 / weight + 1 / before),
                     self._cells(1 / before), self._cells(old.astype(np.float32), least=True)
                     / self._cells((burst / weight + self.loud_spots / before) / self.cell_of + own))
-                sure = self._wide(sure)
+                sure = self._wide(sure) - SPOTS
                 since = np.where((sure > enough) & (sure > best) & old, n, since)
                 best = np.maximum(best, sure)
         for m in self.TWICE:
@@ -820,6 +820,8 @@ LEVELS = ((2, 1, 0.375, 2.5), (4, 1, 0.110, 2.5), (8, 1, 0.045, 1.5), (16, 2, 0.
           (32, 4, 0.0079, 1.5))
 FINE, MANY = 12, 100            # pixels in a bin, and bins in a line, from which the radio is a wide one
 SPOT = 30                       # pixels that are judged together, about what a bin of 2.5 MS/s is
+SPOTS = 6                       # how much surer than by chance a change in them has to be: others'
+                                # signals are not chance, and restarted areas where nothing changed
 
 
 class Wide:
@@ -832,7 +834,7 @@ class Wide:
         self.steps: list[int] = []              # of the smoothing along the line: about SPOT wide
         while sum(s * s for s in self.steps) / 2 < 0.8 * (SPOT / 2.5 / px) ** 2:
             self.steps.append(len(self.steps) + 1)
-        spot = round(SPOT / px)
+        self.side = spot = round(SPOT / px)
         coarse = ((2, 0), (4, 0), (8, 0), (16, spot), (32, 2 * spot))
         fine = tuple((rows, round(rows / 2 / px) if rows > 4 else 0) for rows in (2, 4, 8, 16, 32))
         f = np.fft.fftfreq(512)
@@ -852,6 +854,10 @@ class Wide:
         return tuple(out)
 
     def clean(self, x: np.ndarray, var: np.ndarray) -> np.ndarray:
+        if float(var.max()) > 3 * float(var.min()):
+            # noise from a spot that just started again must not pass for detail right beside it
+            var = maximum_filter1d(var, 33, 0, mode="wrap")
+            var = maximum_filter1d(var, 2 * self.side + 1, 1, mode="wrap")
         wide = x
         for s in self.steps:
             wide = smooth(wide, 0, 2 * s)

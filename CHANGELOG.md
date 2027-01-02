@@ -16,6 +16,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- A fast radio locks on to the strongest 2.5 MHz of what it hears, so it finds faint pages that were lost
+  in the noise of its whole band. The picture still uses all of it.
 - With fast radios the values between two samples are always calculated, which shows thin strokes that
   used to fall between them.
 - A HackRF goes to a lower sample rate by itself when the computer keeps missing signal, unless `--rate`
