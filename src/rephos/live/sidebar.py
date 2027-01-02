@@ -253,6 +253,7 @@ class Sidebar:
                         ("h", lambda: self.show_as(heat=not self.look.heat)),
                         ("p", lambda: self.show_as(phase=not self.look.phase)),
                         ("s", self.switch_stats),
+                        ("<Escape>", self.escape),
                         ("<Tab>", self.toggle)):
             root.bind(key, lambda _e, do=do: do())
         root.bind("<Button-1>", self._leave_field, add="+")
@@ -572,6 +573,13 @@ class Sidebar:
             self.popup.destroy()
             self.popup = None
             self.root.focus_set()
+
+    def escape(self) -> None:
+        """Closes the small window over the picture, and never the program."""
+        if self.popup is not None:
+            self.close_popup()
+        else:
+            self.answer("To close rephos: Ctrl+Q,\nor the X of the window")
 
     def _later(self, b, name: str) -> None:
         self._paint(b, on=False)

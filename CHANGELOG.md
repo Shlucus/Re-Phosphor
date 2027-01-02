@@ -9,6 +9,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - The stats bar says whether the picture is live: a red dot with **Live** and how many seconds the picture
   is behind, **Waiting** while nothing new comes, and **Hung** when the window itself is stuck.
+- Ctrl+Q closes rephos.
+
+### Changed
+
+- Esc no longer closes rephos. It closes an open info window or leaves a field, and pressing it once more
+  does no harm.
 
 ## [0.1.2] - 2027-01-02
 

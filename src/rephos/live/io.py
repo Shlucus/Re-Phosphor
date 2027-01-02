@@ -157,7 +157,9 @@ class TkSink:
         self._report = self.root.report_callback_exception
         self.root.report_callback_exception = self._failed
         self.root.protocol("WM_DELETE_WINDOW", self._closed)
-        self.root.bind("<Escape>", lambda _e: self._closed())
+        # Escape is for the small windows over the picture: one press too many must not end it all
+        for key in ("<Control-q>", "<Control-Q>"):
+            self.root.bind_all(key, lambda _e: self._closed())
         # over the picture: says why it stands still
         self._note = tk.Label(self.root, background="#101214", foreground="#e8eaeb", padx=12, pady=6)
         self._photo = self._picture = self._frame = None
