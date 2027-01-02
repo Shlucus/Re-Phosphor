@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- The stats bar says whether the picture is live: a red dot with **Live** and how many seconds the picture
+  is behind, **Waiting** while nothing new comes, and **Hung** when the window itself is stuck.
+
 ## [0.1.2] - 2027-01-02
 
 ### Fixed

@@ -5,6 +5,7 @@ start runs on the radio's side, ahead of the picture (rephos.live.lanes.ahead)."
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterator
 from typing import NamedTuple
 
@@ -21,6 +22,7 @@ class Heard(NamedTuple):
     pieces: list[Piece]
     took: float         # seconds of signal, with what was lost before it
     gone: float         # seconds of that that were lost
+    came: float         # when it came from the radio
 
 
 class Hearing:
@@ -90,6 +92,7 @@ class Hearing:
         fs = self.cfg.rate_sps
         at, away = 0, False
         for b in self.chunks:
+            came = time.monotonic()
             n, gap = len(b) // 2, getattr(self.source, "last_gap_bytes", 0) // 2
             if gap:
                 folder.skip(gap)
@@ -99,13 +102,13 @@ class Hearing:
             if not mine:
                 folder.skip(n)
                 away = True
-                yield Heard([], (n + gap) / fs, gap / fs)
+                yield Heard([], (n + gap) / fs, gap / fs, came)
                 continue
             if away:                            # back from beside the band
                 folder.expect_slip()
                 away = False
             self.newest = b[:2 * PIECES * BINS]
-            yield Heard(folder.ride(self.notch.raw(b)), (n + gap) / fs, gap / fs)
+            yield Heard(folder.ride(self.notch.raw(b)), (n + gap) / fs, gap / fs, came)
 
     def sample(self) -> np.ndarray:
         """The newest few samples, for the graph of the band."""

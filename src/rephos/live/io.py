@@ -270,6 +270,12 @@ class TkSink:
         self._pages.append(self.start)
         return self.start
 
+    def live(self, late_s: float) -> None:
+        """Something new is on show, this long after the radio heard it."""
+        if self.stats is not None:
+            now = self.sidebar.now
+            self.stats.live(late_s, recording=now is not None and now.gain_db is None)
+
     def tell(self, text: str) -> None:
         """A line of what the search is doing. From any thread."""
         self._told.put(text.strip())
@@ -297,6 +303,8 @@ class TkSink:
         return f"saved {path}"
 
     def close(self) -> None:
+        if self.stats is not None:
+            self.stats.close()
         try:
             self.root.destroy()
         except self._tk.TclError:

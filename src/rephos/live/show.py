@@ -61,6 +61,12 @@ class Sinks:
             if hasattr(s, "redraw"):
                 s.redraw = redraw
 
+    def live(self, late_s: float) -> None:
+        """Something new is on the windows, this long after the radio heard it."""
+        for s in self.all:
+            if hasattr(s, "live"):
+                s.live(late_s)
+
     def silent(self) -> None:
         """The picture that stays must not look as if it were live."""
         for s in self.all:
@@ -130,6 +136,34 @@ class Playout:
         self.late = False
 
 
+class Behind:
+    """How long after the radio heard it a picture is on the window. The signal counts its own seconds.
+    When those were heard is known from the piece that came through fastest: one that had to wait
+    somewhere on the way came late."""
+
+    DRIFT = 2e-4                # as Playout's, but a delay that stays must not be forgotten for an hour
+
+    def __init__(self) -> None:
+        self.zero: float | None = None          # second 0 of the signal, by the clock on the wall
+        self.until = self.newest = 0.0          # of the signal: what came for the picture, what is shown
+
+    def heard(self, until: float, came: float, mine: bool) -> None:
+        """A piece that ends at this second of the signal. mine: the picture gets it."""
+        self.zero = came - until if self.zero is None else \
+            min(came - until, self.zero + self.DRIFT * max(0.0, until - self.until))
+        if mine:
+            self.until = until
+
+    def showed(self, sent: float, now: float) -> float | None:
+        """Seconds, or None for a picture with nothing new in it: the same is drawn again and again while
+        the radio is elsewhere."""
+        new = min(sent, self.until)
+        if self.zero is None or new <= self.newest:
+            return None
+        self.newest = new
+        return max(0.0, now - self.zero - new)
+
+
 class Report:
     """How the picture is doing, a few times a second: for the strip, and as a line in the terminal."""
 
@@ -139,6 +173,7 @@ class Report:
     def __init__(self, sinks: Sinks, rate_sps: float, tone_hz: float) -> None:
         self.sinks, self.rate, self.tone = sinks, rate_sps, tone_hz
         self.lost = 0.0         # share of the last ten seconds
+        self.behind = Behind()
         self.busy, self.began = 0.0, time.monotonic()
         self.due = self.due_detail = 0.0
         self.singles: deque[np.ndarray] = deque(maxlen=2)      # the last frames on their own
@@ -147,6 +182,11 @@ class Report:
     def heard(self, took: float, gone: float) -> None:
         # what was missed before the first picture is no loss
         self.lost += (gone / took - self.lost) * min(1.0, took / 10) if self.sinks.shown else 0.0
+
+    def showed(self, sent: float) -> None:
+        late = self.behind.showed(sent, time.monotonic())
+        if late is not None:
+            self.sinks.live(late)
 
     def detail_due(self, t: float) -> bool:
         if self.sinks.sidebar is None or t < self.due_detail:

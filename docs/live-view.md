@@ -88,7 +88,20 @@ Tab hides the strip, and `--no-sidebar` leaves it out.
 
 ## The stats bar
 
-The thin bar on top shows, once a second:
+The thin bar on top begins with a dot that says whether the picture is live:
+
+| | |
+|---|---|
+| Live, 0.1 s behind | new signal keeps coming, and this is how long after the radio heard it you see it |
+| Waiting 4 s | nothing new for that long: the radio is silent, measures other bands, or listens beside the band for slice joining. The picture is an old one |
+| Recording | the picture comes from a file |
+| Hung 3 s | white on red: the window itself is stuck and doesn't answer |
+
+The seconds behind leave out what every picture needs at least, such as the radio's own buffer. A long
+average still holds older signal too: see **averaging** at the bottom of the strip. "Hung" works on
+Windows and on Linux, not on macOS.
+
+Then, once a second:
 
 | | |
 |---|---|
