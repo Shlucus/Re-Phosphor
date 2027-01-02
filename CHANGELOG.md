@@ -33,7 +33,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A HackRF whose own small buffer runs over, which tears the picture and was never told, now goes to a
   lower sample rate, also when `--rate` asked for more.
 - A HackRF Pro could come out of a rest with a tuner that never settled, which smears every line until no
-  picture is left. It is now started on a frequency where that doesn't happen.
+  picture is left. It is now started on a frequency where that is rare, and tuned again
+  until it is steady.
+- A screen is found much sooner with a HackRF: how clear its picture is was judged far too low at high
+  sample rates, so the search went on for a minute.
 - Slice joining can listen to up to four slices on each side of the band (Advanced settings), for finer
   detail. Slices in which the screen can't be heard are left out.
 - Slice joining fits the slices together exactly, also those of a fast radio. They were up to a few

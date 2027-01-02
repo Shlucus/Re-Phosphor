@@ -37,9 +37,9 @@ DOUBT_S = 3.0               # after the page looked changed, before it is compar
 SAME_PAGE = 0.7             # detail this alike to when joining began: still the same page
 SLIP_S = 3.0                # after lost samples were put right, only a lost average means a new page
 MOSTLY = 0.3                # ... or this much of it at once: a new page (the average starts over)
-FAR = 1 / 3             # of the pixel clock: how far beside the band slices are any good, detail of a pixel
-                        # and a half. Further out a plain area has a tone of its own (HDMI sends a few
-                        # values in turn for one colour), which covers the picture with bars
+FAR = 1 / 3             # of the pixel clock: how far beside the band slices are any good, detail of
+                        # a pixel and a half. Further out a plain area has a tone of its own (HDMI
+                        # sends a few values in turn for one colour): bars all over the picture
 AGREE = 0.4                 # how alike the two halves of the high slice must be, averaged over every
                             # pass so far (Pool), for the joined picture to be shown: noise alone
                             # averaged the same way reached 0.27 (28 tries); live at 1.5 ft 0.51-0.89

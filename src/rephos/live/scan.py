@@ -51,6 +51,7 @@ MIDDLE_HZ = 420e6       # a leak is most likely to carry far around here
 TONE_S = 0.3            # a tone and its copies stand out in this much signal
 LOOK_S = 0.5            # and the detail of the picture is known to about 0.05 in this much
 ROUGH = 0.025           # / seconds of listening: how far chance moves the detail
+COMPARED_HZ = 1.5e6     # either side of the tone: see compared()
 PICTURE = 0.12          # detail that says picture even after a short look
 FAINT = 1.0             # below this detail that is too rough to choose by, so the best ones get
 FIFTH = 0.3             # what detail at every fifth multiple is worth
@@ -875,6 +876,13 @@ def proven(detail: float, looked_s: float) -> float:
     return detail if detail > 2 * ROUGH / (looked_s or LOOK_S) else 0.0
 
 
+def compared(k: np.ndarray, v_total: int, line_hz: float) -> np.ndarray:
+    """Which terms of a picture count when its detail is measured: those that the narrowest radio hears
+    too. A faster one hears more noise, spread over ever smaller spots, and little more of the picture:
+    with all of it the same screen came out 50 times as faint at 16 MS/s as at 2.5, as good as none."""
+    return np.abs(k) * (line_hz / v_total) < COMPARED_HZ
+
+
 def measure(x: np.ndarray, fs: float, s: Sighting, screen: Screen,
             sizes: dict[str, Timing] | None = None, heard: Spectrum | None = None) -> tuple[float, str]:
     """(detail inside the picture against the noise, both as they are after one second; the mode
@@ -890,10 +898,10 @@ def measure(x: np.ndarray, fs: float, s: Sighting, screen: Screen,
         where = find_steady_blanking(picture, 1 - size.width / t.h_total, t.v_total - size.height)
         fits.append((_misfit(picture, where, size), name, size, where))
     _, name, size, where = min(fits, key=lambda f: f[0])
-    halves = []
+    halves, near = [], compared(folder.k, t.v_total, t.line_rate)
     for h in folder.half:
         full = np.zeros(folder.n, np.complex64)
-        full[folder.k % folder.n] = h
+        full[folder.k % folder.n] = h * near
         img = active_view(ifft(full).reshape(folder.vt, folder.nc), size.width, size.height,
                           t.h_total, t.v_total, origin=where)
         halves.append(inside(img))

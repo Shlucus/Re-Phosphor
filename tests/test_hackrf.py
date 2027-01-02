@@ -121,6 +121,19 @@ def test_always_starts_where_its_oscillator_comes_up_right(board) -> None:
         r.close()
 
 
+def test_tunes_again_while_its_oscillator_shakes(board) -> None:
+    r = HackRfRadio(8e6)
+    try:
+        r.tune(18e6, 40)
+        assert radio.stands_out(r.read(0.1), 8e6) > radio.SHARP
+        began = time.monotonic()
+        r.change_rate(4e6)
+        r.tune(100e6, 40)                       # nothing here can tell
+        assert heard(r.read(0.1)) == {100} and time.monotonic() - began < 1.5
+    finally:
+        r.close()
+
+
 def test_a_pulled_plug_is_said(board) -> None:
     r = HackRfRadio(4e6)
     try:

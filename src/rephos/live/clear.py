@@ -24,7 +24,7 @@ import numpy as np
 from scipy.fft import fft, fft2, ifft, next_fast_len
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
 
-from rephos.live.scan import ROUGH
+from rephos.live.scan import ROUGH, compared
 from rephos.live.still import Piece, StillFolder, compiled, inside
 
 
@@ -96,9 +96,11 @@ class ClearFolder:
         if not self.locked or len(self.ring) < self.ring.maxlen:
             return
         beats, halves = [b for b, _ in self.ring], []
+        k = self.start.k.ravel()
+        keep = k[compared(k, 1, self.fs / self.n)] % self.n      # of the terms that a picture has
         for i in (0, 1):
-            full, keep = np.zeros(self.n, np.complex64), self.start.k.ravel() % self.n
-            full[keep] = fft(sum(beats[i::2]).ravel())[keep]     # the terms that a picture has
+            full = np.zeros(self.n, np.complex64)
+            full[keep] = fft(sum(beats[i::2]).ravel())[keep]
             halves.append(inside(view(ifft(full).reshape(self.vt, self.nc))))
         a, b = halves
         seconds = len(beats) * self.beat_s
