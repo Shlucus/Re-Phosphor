@@ -17,10 +17,16 @@ from pathlib import Path
 
 import numpy as np
 
+from rephos.live.hung import Watcher
+
 EVERY_S = 1.0
 OLD_S = 3.0                     # a detail not told again for so long is no longer true
 GB = 2 ** 30                    # as systems count memory
 BACK, FAINT, TEXT = "#101214", "#8f979e", "#e6e8ea"
+RED, AMBER = "#ff4d4d", "#f0b429"
+
+SIGN_MS = 500                   # between two looks at whether the picture is live
+WAITING_S = 1.5                 # with nothing new to show
 
 Counts = tuple[float, float]    # busy and all, both counted since some start
 
@@ -153,6 +159,17 @@ def gpu_reader(sys_drm: Path = Path("/sys/class/drm")) -> Callable[[], float | N
     return _nvidia()
 
 
+def sign(since_s: float | None, late_s: float, recording: bool = False) -> tuple[str, str]:
+    """What to say, and its colour. since_s: how long ago something new came on show, None: never."""
+    if since_s is None:
+        return "\u25cf Waiting", AMBER
+    if since_s > WAITING_S:
+        return f"\u25cf Waiting {since_s:.0f} s", AMBER
+    if recording:
+        return "\u25cf Recording", FAINT
+    return f"\u25cf Live, {late_s:.1f} s behind", RED
+
+
 # -- the bar ---------------------------------------------------------------------------------------
 
 class StatsBar:
@@ -165,6 +182,14 @@ class StatsBar:
         self.font = font.nametofont("TkDefaultFont").copy()      # Tk forgets fonts nobody holds
         self.font.configure(size=8)
         self.frame = tk.Frame(root, bg=BACK)
+        # first of all: is this live
+        self.sign = tk.Label(self.frame, text="", font=self.font, fg=AMBER, bg=BACK, width=20,
+                             anchor="w", padx=3, pady=0, bd=0)
+        self.sign.pack(side="left")
+        self.shown = 0.0                         # when something new came on show, 0: never
+        self.late, self.recording = 0.0, False
+        self.watcher: Watcher | None = None
+        self.next_look = None
         self.values = {}
         for name, width in (("CPU", 6), ("Memory", 15), ("GPU", 13), ("Detail", 26)):
             for text, colour, w in ((name, FAINT, 0), ("-", TEXT, width)):
@@ -188,8 +213,39 @@ class StatsBar:
             others = self.root.pack_slaves()
             self.frame.pack(side="top", fill="x", **({"before": others[0]} if others else {}))
             self.cpu, self.due = None, 0.0
+            self._look()
         else:
+            self.close()
             self.frame.pack_forget()
+
+    def live(self, late_s: float, recording: bool = False) -> None:
+        """Something new is on show, this long after the radio heard it."""
+        self.shown, self.late, self.recording = time.monotonic(), late_s, recording
+
+    def _look(self) -> None:
+        """Live or not. Tk calls it, also while the user drags the window and nothing else runs: as long
+        as it does, the window answers."""
+        self.next_look = self.root.after(SIGN_MS, self._look)
+        if self.watcher is None and self.sign.winfo_ismapped():
+            self.watcher = Watcher(self.sign.winfo_id(), self.sign.winfo_width(),
+                                   self.sign.winfo_height())
+        drawn_over = self.watcher is not None and self.watcher.painted
+        if self.watcher is not None:
+            self.watcher.beat()
+            self.watcher.painted = False
+        text, colour = sign(time.monotonic() - self.shown if self.shown else None, self.late,
+                            self.recording)
+        if drawn_over or self.sign.cget("text") != text:
+            self.sign.configure(text=text, fg=colour)
+
+    def close(self) -> None:
+        """Before the window goes, or while the bar is hidden."""
+        if self.next_look is not None:
+            self.root.after_cancel(self.next_look)
+            self.next_look = None
+        if self.watcher is not None:
+            self.watcher.stop()
+            self.watcher = None
 
     def clear(self, detail: float | None) -> None:
         """How clean the picture is, as estimate() has it; None: no picture that is sure."""

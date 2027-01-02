@@ -10,6 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - HackRF through its own library: it changes frequency without starting again, so a search is quicker and
   slice joining works. It listens as wide as the computer can follow (up to 16 MS/s), starts in the Phase
   view, and its quietest stage is turned up first. Nothing changes for the RTL-SDR.
+- The stats bar says whether the picture is live: a red dot with **Live** and how many seconds the picture
+  is behind, **Waiting** while nothing new comes, and **Hung** when the window itself is stuck.
+- Ctrl+Q closes rephos.
 
 ### Changed
 
@@ -18,6 +21,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A HackRF goes to a lower sample rate by itself when the computer keeps missing signal, unless `--rate`
   says which one to use.
 - Slice joining asks less of the outer slices of a fast radio, where noise alone is easier to tell apart.
+- Esc no longer closes rephos. It closes an open info window or leaves a field, and pressing it once more
+  does no harm.
 
 ### Fixed
 
@@ -27,6 +32,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A HackRF that stops for a moment is started again at once, and the picture keeps its average.
 - With `--freq`, a start on noise no longer lasts: without a picture after 20 seconds it looks for the
   screen's tone again.
+- A faint screen is locked onto sooner, and its page no longer jumps about until then.
+
+## [0.1.2] - 2027-01-02
+
+### Fixed
+
+- The window no longer freezes when the terminal that `rephos` was started from stops showing its output,
+  for example while the screen is locked.
 
 ## [0.1.1] - 2027-01-01
 
@@ -121,6 +134,7 @@ First release.
 - At long range the search can settle on another device.
 - Brightness, Contrast, Sharpen, Less noise, Real colors and the Manual tab are laid out but do nothing yet.
 
-[Unreleased]: https://github.com/Shlucus/Re-Phosphor/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Shlucus/Re-Phosphor/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/Shlucus/Re-Phosphor/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Shlucus/Re-Phosphor/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Shlucus/Re-Phosphor/releases/tag/v0.1.0

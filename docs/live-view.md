@@ -84,11 +84,25 @@ The choice is remembered for the next start.
 
 Slice joining starts by hand: press **Join now** on the Post tab, and it joins as soon as the screen is still. **Advanced settings** (next to it) holds the finer settings, changed as you tap and remembered: Mode (Manual, or Automatic to start by itself whenever the screen stays still), Listening time, Passes, Time between passes (Automatic only, greyed out in Manual), Average passes (On: the passes are averaged together before joining, so noisy ones add up to a clean picture), Wait for still screen, and Slice spacing (starts at 60 %, up to 70 %). Tap a name there for details; **Default** puts them all back. While it works, the button shows what it is doing (Waiting..., Joining 2 of 4, then Join more for further passes). A pass that is still too noisy after averaging is kept for the next one and the picture stays as it was (with Average passes off, it is skipped); keep the computer's graphics card idle while joining for the clearest result.
 
-Tab hides the strip, and `--no-sidebar` leaves it out.
+Tab hides the strip, and `--no-sidebar` leaves it out. Esc closes an info window or leaves a field. Ctrl+Q
+or the X of the window closes rephos.
 
 ## The stats bar
 
-The thin bar on top shows, once a second:
+The thin bar on top begins with a dot that says whether the picture is live:
+
+| | |
+|---|---|
+| Live, 0.1 s behind | new signal keeps coming, and this is how long after the radio heard it you see it |
+| Waiting 4 s | nothing new for that long: the radio is silent, measures other bands, or listens beside the band for slice joining. The picture is an old one |
+| Recording | the picture comes from a file |
+| Hung 3 s | white on red: the window itself is stuck and doesn't answer |
+
+The seconds behind leave out what every picture needs at least, such as the radio's own buffer. A long
+average still holds older signal too: see **averaging** at the bottom of the strip. "Hung" works on
+Windows and on Linux, not on macOS.
+
+Then, once a second:
 
 | | |
 |---|---|

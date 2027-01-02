@@ -271,6 +271,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             done = drawing.take()
             if done is not None and (done.phase == out.phase or not paced):   # else drawn anew since
                 alive = out.show(done)
+                report.showed(done.sent)
             if not drawing.idle:
                 break
             frame = playout.next(now)
@@ -322,6 +323,8 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
             alive = finish(folding)
             before, signal_t = signal_t, signal_t + heard.took
             report.heard(heard.took, heard.gone)
+            if paced:
+                report.behind.heard(signal_t, heard.came, bool(heard.pieces))
             post.tick(folder, signal_t, folder.start.rider.tone if folder.locked else hearing.tone,
                       out.phase)
             if single:

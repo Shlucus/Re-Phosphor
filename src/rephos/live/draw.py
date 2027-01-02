@@ -37,6 +37,7 @@ class Drawn(NamedTuple):
     grey: np.ndarray
     phase: bool                 # which of the two views it is
     fitted: list                # the same as each sink wants it, None where it takes the grey one
+    sent: float = 0.0           # t of draw()
 
 
 class Drawer:
@@ -115,7 +116,7 @@ class Drawer:
                     page = self.cut(page, (at[0], at[1] * self.more - self.more // 2))
             self.page = page
             grey = self._grey(phase, t)
-        return Drawn(grey, phase, [fit and fit(grey) for fit in self.fits])
+        return Drawn(grey, phase, [fit and fit(grey) for fit in self.fits], t)
 
     def redraw(self, phase: bool) -> np.ndarray:
         """The page on show the other way, also while it stands still."""

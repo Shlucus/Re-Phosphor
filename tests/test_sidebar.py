@@ -632,6 +632,30 @@ def test_typing_in_a_field_is_not_a_command(window) -> None:
     assert "not built" in bar.state.cget("text")     # long enough to read
 
 
+def test_escape_closes_the_small_window_and_never_the_program(window) -> None:
+    bar = window.sidebar
+    window.root.focus_force()
+    bar.show_popup("Title", [("", ["text"])], [("OK", None)])
+    window.poll()
+    bar.popup.focus_force()
+    window.poll()
+    bar.popup.event_generate("<Escape>")
+    assert window.poll() and bar.popup is None
+    window.root.focus_force()                          # no window manager does it in a test
+    window.poll()
+    for _ in range(3):
+        window.root.event_generate("<Escape>")
+        assert window.poll()
+    assert "Ctrl+Q" in bar.state.cget("text")
+    bar.open("Manual")
+    window.poll()
+    field = bar.fields["Frequency"]
+    field.focus_force()
+    window.poll()
+    field.event_generate("<Control-q>")                # from anywhere in the window
+    assert not window.poll()
+
+
 def test_keys_change_the_colours(window) -> None:
     window.root.focus_force()
     window.poll()

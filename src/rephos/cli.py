@@ -742,6 +742,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     args = build_parser().parse_args(argv or ["live"])
+    if args.fn is cmd_live:
+        from rephos.live.terminal import unhurried
+
+        with unhurried():
+            return _run(args)
+    return _run(args)
+
+
+def _run(args) -> int:
     try:
         return args.fn(args)
     except (FileNotFoundError, NotImplementedError, ValueError, ConnectionError) as e:

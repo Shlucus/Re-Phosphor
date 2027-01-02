@@ -160,7 +160,9 @@ class TkSink:
         self._report = self.root.report_callback_exception
         self.root.report_callback_exception = self._failed
         self.root.protocol("WM_DELETE_WINDOW", self._closed)
-        self.root.bind("<Escape>", lambda _e: self._closed())
+        # Escape is for the small windows over the picture: one press too many must not end it all
+        for key in ("<Control-q>", "<Control-Q>"):
+            self.root.bind_all(key, lambda _e: self._closed())
         # over the picture: says why it stands still
         self._note = tk.Label(self.root, background="#101214", foreground="#e8eaeb", padx=12, pady=6)
         self._photo = self._picture = self._frame = None
@@ -274,6 +276,12 @@ class TkSink:
         self._pages.append(self.start)
         return self.start
 
+    def live(self, late_s: float) -> None:
+        """Something new is on show, this long after the radio heard it."""
+        if self.stats is not None:
+            now = self.sidebar.now
+            self.stats.live(late_s, recording=now is not None and now.gain_db is None)
+
     def tell(self, text: str) -> None:
         """A line of what the search is doing. From any thread."""
         self._told.put(text.strip())
@@ -301,6 +309,8 @@ class TkSink:
         return f"saved {path}"
 
     def close(self) -> None:
+        if self.stats is not None:
+            self.stats.close()
         try:
             self.root.destroy()
         except self._tk.TclError:
