@@ -119,6 +119,10 @@ SETTINGS = (
     Setting("join_still_s", "join", "Wait for still screen", 8.0,
             "How long the screen must stay still before joining starts.", low=2.0, high=30.0,
             step=1.0, unit="s"),
+    Setting("join_side", "join", "Slices on each side", 1,
+            "How many slices below and above the band. More give finer detail, as long as the "
+            "screen can be heard there, but each pass takes longer and uses more memory.",
+            low=1, high=4, step=1),
     Setting("join_step", "join", "Slice spacing", 0.6,
             "How far each extra slice sits from the band, as a share of what the radio hears "
             "at once. Wider gives finer detail; too wide and the slices can't be lined up.",

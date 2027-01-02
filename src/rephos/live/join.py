@@ -288,6 +288,18 @@ def join(spectra: list[Spectrum], v_total: int, per_line: int, rate: float, up: 
     return (ifft(num / np.maximum(den, 1e-9) * np.sqrt(trust)) * n).reshape(v_total, per_line * up)
 
 
+def usable(spectra: list[Spectrum], least: float) -> list[Spectrum]:
+    """Those of a Hopper's slices, in its order, that are more than noise. Each is put next to the one
+    before it on its side, so a side ends at the first that is too noisy to be put anywhere."""
+    out = spectra[:1]
+    for side in (1, 2):
+        for s in spectra[side::2]:
+            if s.agree < least:
+                break
+            out.append(s)
+    return out
+
+
 def _onto(ref: Spectrum, sl: Spectrum, per_frame: int) -> Spectrum:
     """sl, heard at the same tuning as ref in another pass, moved onto it: a delay and a phase. The
     gain stays: the radio's setting did not change between them."""
@@ -366,17 +378,19 @@ def frame_rate(freq_hz: float, tone_hz: float, harmonic: int, h_total: int, v_to
 
 class Hopper:
     """Hears the slices for join() while the live view runs: the samples at the tuned frequency go on
-    to the picture as always, then the radio hops below and above for a few seconds each, and back.
+    to the picture as always, then the radio hops below and above for a few seconds each, further out
+    each time (side: how often), and back.
     Lives in the thread that reads the radio: route() is told every piece of samples as it comes and
     says whether it belongs to the picture. begin() and stop() may be called from any thread."""
 
     def __init__(self, radio, centre_hz: float, rate: float, listen_s: float = 3.0,
-                 settle_s: float = 0.3, step: float = 0.4, back_s: float = 1.0) -> None:
+                 settle_s: float = 0.3, step: float = 0.4, back_s: float = 1.0, side: int = 1) -> None:
         self.radio, self.centre, self.rate = radio, float(centre_hz), float(rate)
         self.listen, self.settle = int(listen_s * rate), int(settle_s * rate)
         # back at the picture a little longer: a sample from beside the band in it tears it apart
         self.back = int(max(back_s, settle_s) * rate)
-        self.plan = [self.centre, self.centre - step * rate, self.centre + step * rate]
+        self.plan = [self.centre, *(self.centre + way * k * step * rate
+                                    for k in range(1, side + 1) for way in (-1, 1))]
         self.wanted = self.stopping = False
         self.busy = False
         self.slices: list[Slice] | None = None        # one round, until taken

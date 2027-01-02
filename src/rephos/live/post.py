@@ -14,7 +14,7 @@ from functools import partial
 import numpy as np
 
 from rephos.live.folder import active_view
-from rephos.live.join import EDGE, Blend, Hopper, Pool, frame_rate, join, spectrum
+from rephos.live.join import EDGE, Blend, Hopper, Pool, frame_rate, join, spectrum, usable
 
 AGAIN_S = 10.0              # after the page changed, before the next round
 QUIET_S = 6.0               # after the radio came back: the tuner settles, its tone looks weaker
@@ -131,9 +131,13 @@ class Post:
         return getattr(self.options, key)
 
     def _hopper(self) -> Hopper:
-        self.plan_of = (float(self.on("join_listen_s")), float(self.on("join_step")))
-        return Hopper(self.source, self.freq, self.cfg.rate_sps, listen_s=self.plan_of[0],
-                      step=self.plan_of[1])
+        self.plan_of = self._plan()
+        listen_s, step, side = self.plan_of
+        return Hopper(self.source, self.freq, self.cfg.rate_sps, listen_s=listen_s, step=step,
+                      side=side)
+
+    def _plan(self) -> tuple[float, float, int]:
+        return float(self.on("join_listen_s")), float(self.on("join_step")), int(self.on("join_side"))
 
     # -- the radio's thread -----------------------------------------------------------------------
 
@@ -214,8 +218,7 @@ class Post:
                     self.say("joining starts as soon as the screen is still...")
         if not manual:
             self.rounds = max(self.rounds, rounds)
-        if not self.hopper.asked and (float(self.on("join_listen_s")),
-                                     float(self.on("join_step"))) != self.plan_of:
+        if not self.hopper.asked and self._plan() != self.plan_of:
             self.hopper = self._hopper()                # times changed in Advanced settings
         busy = self.pending is not None or self.aligning or not self.joiner.idle
         if (self.blend.rounds or busy) and (not wanted or changed):
@@ -326,7 +329,7 @@ class Post:
 
     def _join(self, blend: Blend, slices, frame_hz: float) -> tuple[np.ndarray | None, float]:
         """The pass added to the page's others (blend.pool), all of them joined, and how alike the
-        high slice's halves were averaged over them; no frame while that is too little to show."""
+        halves of the best slice beside the band were; no frame while that is too little to show."""
         cfg = self.cfg
         per_line = max(8, round(cfg.rate_sps / cfg.nominal_line_rate))
         heard = partial(spectrum, rate=cfg.rate_sps, frame_hz=frame_hz, v_total=cfg.v_total,
@@ -338,10 +341,11 @@ class Post:
             if blend.pool is None:
                 blend.pool = Pool(cfg.v_total, per_line, cfg.rate_sps)
             spectra = blend.pool.add(spectra)
-        agree = spectra[-1].agree
-        if agree < self.least:
+        agree = max(s.agree for s in spectra[1:3])
+        good = usable(spectra, self.least)
+        if len(good) < 2:
             return None, agree
-        return join(spectra, cfg.v_total, per_line, cfg.rate_sps, edge=self.edge), agree
+        return join(good, cfg.v_total, per_line, cfg.rate_sps, edge=self.edge), agree
 
     @property
     def averaging(self) -> bool:
@@ -349,7 +353,7 @@ class Post:
 
     @property
     def least(self) -> float:
-        """How alike the high slice's halves must be for a joined frame to be shown."""
+        """How alike a slice's halves must be for it to be joined."""
         # by chance, halves with more values are less alike: noise alone reached 0.17 at 2.5 MS/s, 0.06
         # at 8 and 0.04 at 16. And the slices of a fast radio lie further out, where a page is fainter
         wide = min(1.0, math.sqrt(2.5e6 / self.cfg.rate_sps))

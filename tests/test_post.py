@@ -139,6 +139,19 @@ def test_hopper_listens_below_and_above_then_comes_back() -> None:
     assert h.slices[1].at - h.slices[0].at == 4000          # 3000 heard, 1000 settling
 
 
+def test_more_slices_on_each_side_as_far_as_the_screen_is_heard() -> None:
+    radio, piece = Stub(), bytes(2 * 1000)
+    h = join.Hopper(radio, 100e6, 10e3, listen_s=0.3, settle_s=0.1, back_s=0.1, side=2)
+    h.begin()
+    for i in range(30):
+        h.route(piece, 1000 * i)
+    assert radio.hops == [100e6 - 4e3, 100e6 + 4e3, 100e6 - 8e3, 100e6 + 8e3, 100e6]
+    none = np.empty(0)
+    heard = [join.Spectrum(none, none, none, none, none, none, agree=a)
+             for a in (0.9, 0.01, 0.5, 0.6, 0.3)]
+    assert [s.agree for s in join.usable(heard, 0.1)] == [0.9, 0.5, 0.3]    # nothing past the silent one
+
+
 def test_hopper_gives_up_a_round_with_lost_samples_and_on_stop() -> None:
     radio, piece = Stub(), bytes(2 * 1000)
     h = join.Hopper(radio, 100e6, 10e3, listen_s=0.3, settle_s=0.1)
@@ -242,6 +255,16 @@ def test_joining_works_in_the_phase_view_too() -> None:
     run_clear(CFG, radio, [w], CENTRE, max_seconds=30.0, log=lambda m: None)
     assert not any("turn on" in t for t in bar.said)
     assert radio.hops == [CENTRE - STEP * FS, CENTRE + STEP * FS, CENTRE]
+
+
+def test_five_slices_join_too() -> None:
+    bar = Bar(join_mode="Automatic", join_step=0.3, join_side=2, join_rounds=1)
+    radio = Wide()
+    radio.tune(CENTRE, 0.0)
+    w = framed(bar)
+    run_clear(CFG, radio, [w], CENTRE, max_seconds=35.0, log=lambda m: None)
+    assert radio.hops == [CENTRE + k * 0.3 * FS for k in (-1, 1, -2, 2)] + [CENTRE]
+    assert any("1 pass joined" in t for t in bar.said)
 
 
 def test_manual_joining_waits_for_join_now_and_follows_the_settings() -> None:
