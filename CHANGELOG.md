@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- The window no longer freezes when the terminal that `rephos` was started from stops showing its output,
+  for example while the screen is locked.
+
 ## [0.1.1] - 2027-01-01
 
 ### Added
