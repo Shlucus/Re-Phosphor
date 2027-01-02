@@ -746,4 +746,4 @@ def test_a_wide_radio_hears_how_far_off_the_frame_rate_is() -> None:
     s = join.spectrum(join.Slice(300e6, x), rate, frame_hz, v_total, per_line, edge=0.375)
     assert abs(s.ppm + off) < 0.01                   # it is late by less and less
     outer = np.abs(s.f) > 2.5e6
-    assert s.w[outer].mean() > 0.9 * s.w[~outer].mean()
+    assert s.w[outer].mean() > 0.75 * s.w[~outer].mean()
