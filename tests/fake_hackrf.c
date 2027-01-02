@@ -21,7 +21,7 @@ static struct {
     double rate;
     volatile uint64_t freq;
     volatile int running, gone;
-    int lna, vga, amp, power, opened, started;
+    int lna, vga, amp, power, opened, started, looks;
     pthread_t thread;
     callback call;
     void *ctx;
@@ -62,6 +62,12 @@ int hackrf_set_lna_gain(void *d, uint32_t db) { board.lna = db; return ok(); }
 int hackrf_set_vga_gain(void *d, uint32_t db) { board.vga = db; return ok(); }
 int hackrf_set_amp_enable(void *d, uint8_t on) { board.amp = on; return ok(); }
 int hackrf_set_antenna_enable(void *d, uint8_t on) { board.power = on; return ok(); }
+/* as on a computer whose USB is a little late: three times a second, above 16 MS/s */
+int hackrf_get_m0_state(void *d, uint32_t *state) {
+    memset(state, 0, 40);
+    state[4] = board.rate > 16e6 ? board.looks++ : 0;
+    return ok();
+}
 int hackrf_start_rx(void *d, callback call, void *ctx) {
     board.call = call; board.ctx = ctx; board.running = 1; board.started++;
     return pthread_create(&board.thread, NULL, send, NULL);

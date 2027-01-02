@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from rephos.live import radio, still
+from rephos.live.auto import steady
 from rephos.live.look import Look
 from rephos.live.radio import HackRfRadio, Radio, RadioStopped, kind_of, open_radio
 from rephos.live.scan import known_timings, plan, tune_clear
@@ -91,6 +92,19 @@ def test_the_rate_can_be_lowered_on_the_way(board) -> None:
         t = time.monotonic()
         assert heard(r.read(0.5)) == {101} and r.block == 2 * int(8e6 * radio.BLOCK_S)
         assert 0.4 < time.monotonic() - t < 1.2
+    finally:
+        r.close()
+
+
+def test_a_rate_at_which_the_board_itself_loses_signal_is_not_used(board) -> None:
+    assert ctypes.sizeof(radio._Board) == 40
+    r, said = open_radio("hackrf", 20e6), []
+    try:
+        steady(r, said.append)
+        assert r.rate_sps == 16e6 and len(said) == 1 and "20 MS/s" in said[0]
+        r.tune(100e6, 40)
+        r.read(0.1)
+        assert not r.torn()
     finally:
         r.close()
 

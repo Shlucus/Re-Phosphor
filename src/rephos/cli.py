@@ -472,7 +472,7 @@ def cmd_live(args) -> int:
         else:
             run_fixed(cfg, open_source, sinks, args.freq, None if args.file else args.gain,
                       max_s=args.max_memory or 30.0, max_seconds=args.seconds,
-                      rates=kind.lower_rates(args.rate) if own_rate and not args.file else ())
+                      rates=() if args.file else kind.lower_rates(args.rate), keep=not own_rate)
     except KeyboardInterrupt:
         pass
     finally:

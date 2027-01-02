@@ -36,6 +36,8 @@ from rephos.live.show import sidebar_of
 from rephos.live.sidebar import Mark, Request, Tuning
 
 SLOWER = "slower"
+STEADY = 10e6                   # samples per second that any USB port keeps up with ...
+TRY_S = 2.5                     # ... and how long a higher rate is tried before it is trusted
 NOTHING = 0.3                   # picture quality below which there is none
 LOOK_AGAIN_S = 20.0             # without a picture, where no tone stood out: then look for it again
 RETRY_S = 0.5                   # between two tries to start a radio that stopped
@@ -277,9 +279,24 @@ class Pace:
         return self.bad >= self.SPANS
 
 
-def slowed(rate: float, lower: float) -> str:
-    return (f"this computer misses signal at {rate / 1e6:g} MS/s: going on at {lower / 1e6:g} MS/s. "
-            "--rate keeps it as it is")
+def slowed(rate: float, lower: float, torn: bool) -> str:
+    why = "the radio's own buffer runs over" if torn else "this computer misses signal"
+    return (f"{why} at {rate / 1e6:g} MS/s: going on at {lower / 1e6:g} MS/s"
+            + ("" if torn else ". --rate keeps it as it is"))
+
+
+def steady(radio, log: Callable[[str], None]) -> None:
+    """Before anything is looked for: a rate at which the radio loses nothing on this computer. What it
+    loses by itself tears every picture apart, so that no screen would be found."""
+    while radio.rate_sps > STEADY and (lower := radio.lower_rates(radio.rate_sps)):
+        radio.tune(radio.freq_hz or 300e6, 24.0)
+        end = time.monotonic() + TRY_S
+        while time.monotonic() < end and not radio.torn():
+            radio.read(0.1)
+        if not radio.torn():
+            return
+        log(slowed(radio.rate_sps, lower[0], True))
+        radio.change_rate(lower[0])
 
 
 class Interrupted(Exception):
@@ -430,6 +447,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         sys.stderr.write("\n")
         return out
 
+    steady(radio, log)
     known = first and not pick and not everything       # known: it was just measured
     if known:
         log("looking for screens...")
@@ -626,8 +644,8 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
                 shown.learn(folder.detail, folder.looked_s)
                 tell()
             reason = asked or ("" if by_hand else watch.again(folder))
-            if not reason and radio.own_rate and radio.lower_rates(radio.rate_sps) \
-                    and pace.late(radio.dropped_s):
+            if not reason and radio.lower_rates(radio.rate_sps) and (
+                    radio.torn() or (radio.own_rate and pace.late(radio.dropped_s))):
                 reason = SLOWER
             if reason:
                 why[:] = [reason, folder.locked]
@@ -656,7 +674,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             todo = why[0]
         elif why[0] == SLOWER:
             rate, known = radio.lower_rates(radio.rate_sps)[0], True
-            log(slowed(radio.rate_sps, rate))
+            log(slowed(radio.rate_sps, rate, radio.torn()))
             radio.change_rate(rate)
             seen = [v for s in (*screens, *finder.screens) for v in s.sightings.values()]
             seen += [*shown.heard.values(), *shown.old.values(), *filter(None, [shown.by_hand])]
@@ -684,10 +702,11 @@ def waited(sinks: list, seconds: float, why: str) -> bool:
 
 def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: float,
               gain_db: float | None, max_s: float = 30.0, max_seconds: float | None = None,
-              log=None, rates: tuple[float, ...] = ()) -> None:
+              log=None, rates: tuple[float, ...] = (), keep: bool = False) -> None:
     """One frequency, said by the user, who can go to other multiples and gains in the sidebar.
     open_source: (freq_hz, gain_db, rate) -> source. gain_db None: a recording, which stays where it is.
-    rates: the lower ones to go to, one by one, when the computer can't follow."""
+    rates: the lower ones to go to, one by one, when the radio loses signal by itself or, unless the
+    user chose the rate (keep), when the computer can't follow."""
     sidebar, clock = sidebar_of(sinks), cfg.pixel_clock_hz
     timing = Timing(cfg.width, cfg.height, cfg.h_total, cfg.v_total, clock / cfg.h_total / cfg.v_total)
     name = f"{cfg.width}x{cfg.height}@{timing.refresh_hz:.0f}"
@@ -726,7 +745,9 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
                 tell()
             elif wish:
                 asked[:] = [wish]
-            elif lower and pace.late(opened[0].dropped_s):
+            elif lower and opened[0].torn():
+                again[:] = [SLOWER, "torn"]
+            elif lower and not keep and pace.late(opened[0].dropped_s):
                 again[:] = [SLOWER]
             elif folder.unsure and not folder.locked and folder.quality < NOTHING \
                     and live and time.monotonic() - began > waits:
@@ -752,7 +773,7 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
             source.close()
         if again:
             if again[0] == SLOWER:
-                say(slowed(cfg.rate_sps, rates[0]))
+                say(slowed(cfg.rate_sps, rates[0], len(again) > 1))
                 cfg = replace(cfg, rate_sps=rates[0])
                 freq_hz = harmonic * clock + BESIDE * rates[0]
                 rates = rates[1:]
