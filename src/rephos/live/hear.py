@@ -74,9 +74,10 @@ class Hearing:
         if self.unsure:
             self.log("WARNING: no clear leak here. Check the frequency, the antenna and the "
                      "screen mode.")
-        self.notch = Notch(cfg.rate_sps, finder.others(self.tone))
-        if self.notch.tones:
-            self.log(f"taking out {len(self.notch.tones)} strong tone(s) of other devices")
+        own = self.source.own_tones(self.freq) if hasattr(self.source, "own_tones") else []
+        self.notch = Notch(cfg.rate_sps, finder.others(self.tone), own, self.tone)
+        if self.notch.wander:
+            self.log(f"taking out {self.notch.wander} strong tone(s) of other devices")
         return True
 
     def begin(self, folder) -> float:

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
@@ -54,6 +54,7 @@ ROUGH = 0.025           # / seconds of listening: how far chance moves the detai
 COMPARED_HZ = 1.5e6     # either side of the tone: see compared()
 PICTURE = 0.12          # detail that says picture even after a short look
 FAINT = 1.0             # below this detail that is too rough to choose by, so the best ones get
+SURE_OF = 5.0           # times what chance does: fewer is no picture yet, see believed()
 LOUD = 2.0              # times the power of the terms further in: another transmitter, see alone()
 FIFTH = 0.3             # what detail at every fifth multiple is worth
 READS = 0.4             # detail that is readable within seconds: enough to show a screen at once
@@ -801,7 +802,8 @@ class Finder:
                 continue
             s = max(screen.sightings.values(), key=lambda s: s.score)
             as_fast = replace(s, harmonic=s.harmonic // q)
-            folder = _fold(x, self.radio.rate_sps, as_fast, self.timings[name])
+            folder = _fold(x, self.radio.rate_sps, as_fast, self.timings[name],
+                           own=self.radio.own_tones(s.freq_hz))
             if folder is None:
                 return False
             a, b = folder.half
@@ -833,17 +835,18 @@ class Finder:
         """heard: the spectrum of the start of x, if its tone was just read off that."""
         heard = heard or self._follow(x, s, screen)
         s.detail, name = measure(x, self.radio.rate_sps, s, screen,
-                                 {n: self.timings[n] for n in (screen.name, *screen.others)}, heard)
+                                 {n: self.timings[n] for n in (screen.name, *screen.others)}, heard,
+                                 self.radio.own_tones(s.freq_hz))
         s.looked_s = len(x) / self.radio.rate_sps
         if s.detail > 0.1 and name != screen.name:       # same clock, other picture size
             screen.others = [n for n in (screen.name, *screen.others) if n != name]
             screen.name, screen.timing = name, self.timings[name]
 
 
-def _fold(x: np.ndarray, fs: float, s: Sighting, t: Timing, heard: Spectrum | None = None
-          ) -> StillFolder | None:
+def _fold(x: np.ndarray, fs: float, s: Sighting, t: Timing, heard: Spectrum | None = None,
+          own: Sequence[float] = ()) -> StillFolder | None:
     """The picture of one screen from a second or so of signal, other devices' tones taken out.
-    heard: the spectrum of its first TONE_S, if there is one already."""
+    heard: the spectrum of its first TONE_S, if there is one already. own: the radio's own tones."""
     if len(x) < 0.4 * fs:
         return None
     finder = CarrierFinder(fs, s.freq_hz, (s.freq_hz + s.tone_hz) / s.harmonic, t.h_total, t.v_total)
@@ -852,7 +855,7 @@ def _fold(x: np.ndarray, fs: float, s: Sighting, t: Timing, heard: Spectrum | No
     else:
         finder.power = heard.plain
     folder = StillFolder(fs, s.freq_hz, s.tone_hz, s.harmonic, t.h_total, t.v_total, 60.0)
-    folder.push(Notch(fs, finder.others(s.tone_hz)).clean(x))
+    folder.push(Notch(fs, finder.others(s.tone_hz), own, s.tone_hz).clean(x))
     if len(folder.z) < 8:
         return None
     folder.solve()
@@ -889,6 +892,16 @@ def alone(k: np.ndarray, a: np.ndarray, b: np.ndarray, v_total: int) -> np.ndarr
     return ~np.isin(copy, bad)
 
 
+def believed(detail: float, a: np.ndarray, b: np.ndarray, seconds: float) -> float:
+    """The detail as far as it can come from a picture. a, b: its terms in the two halves, without the
+    copies of the tone. In a picture they agree in phase, and the imaginary part of a b* is only noise.
+    Live, in half a second: 6.6 times that noise or more on the bands of a screen, 4.4 or less on two
+    with other transmitters, where the detail alone was as large."""
+    both = a * np.conj(b)
+    sure = float(both.real.sum()) / (float(np.linalg.norm(both.imag)) + 1e-30)
+    return detail if sure >= SURE_OF else min(detail, max(0.0, sure) * ROUGH / seconds)
+
+
 def compared(k: np.ndarray, v_total: int, line_hz: float) -> np.ndarray:
     """Which terms of a picture count when its detail is measured: those that the narrowest radio hears
     too. A faster one hears more noise, spread over ever smaller spots, and little more of the picture:
@@ -897,12 +910,13 @@ def compared(k: np.ndarray, v_total: int, line_hz: float) -> np.ndarray:
 
 
 def measure(x: np.ndarray, fs: float, s: Sighting, screen: Screen,
-            sizes: dict[str, Timing] | None = None, heard: Spectrum | None = None) -> tuple[float, str]:
+            sizes: dict[str, Timing] | None = None, heard: Spectrum | None = None,
+            own: Sequence[float] = ()) -> tuple[float, str]:
     """(detail inside the picture against the noise, both as they are after one second; the mode
     among `sizes` whose blanking fits). The two halves of the signal share no noise, so only what
     is really on the screen survives."""
     t = screen.timing
-    folder = _fold(x, fs, s, t, heard)
+    folder = _fold(x, fs, s, t, heard, own)
     if folder is None:
         return 0.0, screen.name
     picture = folder.picture()
@@ -921,7 +935,9 @@ def measure(x: np.ndarray, fs: float, s: Sighting, screen: Screen,
         halves.append(inside(img))
     a, b = halves
     noise = float((np.abs(a - b) ** 2).mean()) / 4 * folder.used * folder.PIECE_S
-    return float(np.vdot(a, b).real / a.size / (noise + 1e-30)), name
+    near &= folder.k % folder.vt != 0
+    return believed(float(np.vdot(a, b).real / a.size / (noise + 1e-30)),
+                    *(h[near] for h in folder.half), folder.used * folder.PIECE_S), name
 
 
 def _misfit(picture: np.ndarray, where: tuple[int, int], size: Timing) -> float:

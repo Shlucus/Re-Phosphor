@@ -79,6 +79,7 @@ class Radio:
     edge = 0.47                         # of the sample rate, either side: what its filter lets through
     start_gain_db: float | None = 40.0  # with --freq. None: as high as the signal lets it
     start_phase = False                 # which view the picture starts in
+    clock_hz = 0.0                      # its own clock, if that is heard at every multiple: own_tones()
     idle: Callable[[], None] | None = None      # called often while read() waits. May raise to stop it
 
     def __init__(self, rate_sps: float, backlog_s: float = 0.6) -> None:
@@ -93,6 +94,15 @@ class Radio:
         self.own_rate = False           # nobody asked for this rate: it may be lowered
         self._queue: queue.Queue = queue.Queue(maxsize=max(2, round(backlog_s / BLOCK_S)))
         self._run = 0                   # goes up at every change: older blocks are thrown away
+
+    def own_tones(self, freq_hz: float) -> list[float]:
+        """Where it hears itself when tuned to freq_hz, counted from there. Mostly no harm, but a screen
+        whose pixel clock is a round number has its own tone right beside one: bars all over the page."""
+        if not self.clock_hz:
+            return []
+        half = self.rate_sps / 2
+        first, last = np.ceil((freq_hz - half) / self.clock_hz), (freq_hz + half) // self.clock_hz
+        return [float(k * self.clock_hz - freq_hz) for k in np.arange(first, last + 1)]
 
     @classmethod
     def start_rate(cls) -> float:
@@ -346,6 +356,7 @@ class HackRfRadio(Radio):
     edge = 0.375
     start_gain_db = None
     start_phase = True                  # with this much bandwidth strength alone hides the letters
+    clock_hz = 10e6                     # live, 320 MHz: 17 dB over the screen's tone, 834 Hz beside it
     LOOK_S = 0.1                        # the ring gets something every few milliseconds: nothing for so
                                         # long, and the stream may have broken off
     SILENT_S = 1.0                      # ... or something holds it up, though the library sees nothing

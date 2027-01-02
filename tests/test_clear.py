@@ -4,6 +4,7 @@ samples, and a screen that changes, scrolls or stands still."""
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -563,3 +564,29 @@ def test_single_frames_come_evenly_not_in_bursts(monkeypatch):
     # the computer being busy with something else
     assert np.sort(gaps)[-3] < 0.13, np.sort(gaps)[-5:]
     assert keep.at[-1] - keep.at[0] < 5                 # and never waits so long it falls behind
+
+
+def test_the_radios_own_clock_beside_the_screens_tone_is_taken_out_and_stays_put():
+    """HackRF at 320 MHz, 800x600: 17 dB over the screen's tone and 14 frame steps beside it."""
+    fs, r = 2.5e6, np.random.default_rng(2)
+    n = np.arange(int(fs))
+    screen, own, near = -200e3, -200e3 + 834.0, -200e3 + 50.0
+    x = np.exp(2j * np.pi * screen / fs * n) + 7 * np.exp(2j * np.pi * own / fs * n)
+    x = (x + r.normal(size=n.size) + 1j * r.normal(size=n.size)).astype(np.complex64)
+    notch = still.Notch(fs, [own + 3.0], [own, near], screen)
+    assert notch.tones == [own] and notch.wander == 0
+    y = np.concatenate([notch.clean(p) for p in np.split(x, 4)])
+    assert notch.tones == [own]
+
+    def level(z, f):
+        return abs((z * np.exp(-2j * np.pi * f / fs * n)).mean())
+
+    assert level(y, own) < 0.1 and level(y, screen) > 0.95
+
+
+def test_a_hackrf_knows_where_it_hears_itself():
+    from rephos.live.radio import HackRfRadio, Radio
+    r = SimpleNamespace(clock_hz=HackRfRadio.clock_hz, rate_sps=16e6)
+    assert Radio.own_tones(r, 321.28e6) == [-1.28e6]
+    assert Radio.own_tones(r, 297e6) == [-7e6, 3e6]
+    assert Radio.own_tones(SimpleNamespace(clock_hz=0.0, rate_sps=2.5e6), 320e6) == []

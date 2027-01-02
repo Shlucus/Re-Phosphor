@@ -24,7 +24,7 @@ import numpy as np
 from scipy.fft import fft, fft2, ifft, next_fast_len
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
 
-from rephos.live.scan import ROUGH, alone, compared
+from rephos.live.scan import ROUGH, alone, believed, compared
 from rephos.live.still import Piece, StillFolder, compiled, inside
 
 
@@ -108,7 +108,9 @@ class ClearFolder:
         a, b = halves
         seconds = len(beats) * self.beat_s
         noise = float((np.abs(a - b) ** 2).mean()) / 4 * seconds
-        now = float(np.vdot(a, b).real) / a.size / (noise + 1e-30)
+        good &= k % self.vt != 0
+        now = believed(float(np.vdot(a, b).real) / a.size / (noise + 1e-30),
+                       *(one[good] for one in terms), seconds)
         if abs(now - self.detail) > 0.5 * self.detail + 4 * ROUGH / seconds:
             self.looks = 0                       # more than chance: the signal has changed
         self.looks = min(self.looks + 1, self.LOOKS)

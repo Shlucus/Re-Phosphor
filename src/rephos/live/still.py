@@ -103,7 +103,7 @@ class CarrierFinder:
         return float(k[i] * df), float((score[i] - np.median(score)) / spread)
 
     def others(self, tone_hz: float, share: float = 0.01, most: int = 6) -> list[float]:
-        """Strong tones of other devices: `share` of the whole noise or more, and not on the
+        """Strong tones of other devices: `share` of the noise of 2.5 MHz or more, and not on the
         frame-rate steps where everything of the picture is. Taking one of those out takes large
         areas of the page with it. But no part of a picture is much stronger than the leak's own
         tone, so one that is only happens to be on a step."""
@@ -111,7 +111,8 @@ class CarrierFinder:
         df = self.fs / n
         near = max(1, round(20 / df) | 1)
         p = convolve1d(self.power, np.ones(near), mode="wrap")
-        total = float(np.median(self.power[::7])) * n        # of a million, more than enough
+        # the median of a part of them is exact enough
+        total = float(np.median(self.power[::7])) * n * min(1.0, 2.5e6 / self.fs)
         # the tone may have wandered since it was found
         k = round(tone_hz / df) + np.arange(-near, near + 1)
         tone = self._centre(float(k[self.power[k % n].argmax()]) * df)
@@ -885,8 +886,14 @@ class Notch:
 
     STEP, KEEP = 250, 0.012            # samples per look at a tone; seconds it is averaged over
 
-    def __init__(self, fs: float, tones: list[float]) -> None:
-        self.fs, self.tones = fs, list(tones)
+    APART_HZ = 100.0                   # closer to the screen's tone, a known one stays in
+
+    def __init__(self, fs: float, tones: list[float], known: Iterable[float] = (),
+                 tone_hz: float = np.inf) -> None:
+        """known: tones of the radio itself, which don't wander. tone_hz: the screen's."""
+        known = [f for f in known if abs(f - tone_hz) > self.APART_HZ]
+        others = [f for f in tones if all(abs(f - k) > self.APART_HZ for k in known)]
+        self.fs, self.tones, self.wander = fs, others + known, len(others)
 
     def raw(self, b: bytes) -> np.ndarray | Raw:
         """clean() for samples straight from the radio, which stay as small as they are if they can."""
@@ -923,6 +930,7 @@ class Notch:
                  + 1j * uniform_filter1d(level.imag, size, axis=0, mode="reflect"))
         if n > 2 * size:           # follow them when they wander
             turn = np.angle((np.conj(level[:-size]) * level[size:]).sum(0))
+            turn[self.wander:] = 0
             self.tones = list(f + 0.5 * turn * self.fs / (2 * np.pi * size * m))
         return fine, level * np.conj(coarse)
 
