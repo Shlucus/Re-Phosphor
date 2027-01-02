@@ -53,6 +53,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Small text is not readable with an RTL-SDR.
 - At long range the search can settle on another device.
+- When the terminal that `rephos` was started from stops showing its output, the window can freeze.
 - After a page change, joined detail of the old page can stay for about three seconds.
 - HackRF and SoapySDR radios are supported in code, but the live view has not been proven on either.
   Better HackRF support is planned for 0.2.0.
