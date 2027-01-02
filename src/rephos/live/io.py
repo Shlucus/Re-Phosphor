@@ -40,6 +40,7 @@ class RtlSdrSource:
         self.realtime = True
         self.last_gap_bytes = 0
         self.dropped_s = 0.0
+        self.stopped = False  # no more samples will come
 
     def chunks(self, nbytes: int) -> Iterator[bytes]:
         """Chunks of exactly `nbytes`. A reader thread keeps rtl_sdr's pipe drained; if we fall
@@ -71,6 +72,7 @@ class RtlSdrSource:
         while True:
             item = q.get()
             if item is None:
+                self.stopped = True
                 return
             self.last_gap_bytes, data = item
             self.dropped_s += self.last_gap_bytes / 2 / self.rate_sps

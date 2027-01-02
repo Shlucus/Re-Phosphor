@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -336,6 +337,19 @@ def test_a_radio_that_stops_is_started_again_and_the_window_stays(monkeypatch) -
     opened[:] = []
     run_fixed(cfg, open_source, [], 120.2e6, 40.0, log=said.append)
     assert len(opened) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a shell script stands in for rtl_sdr")
+def test_rtl_sdr_says_that_it_stopped(monkeypatch, tmp_path) -> None:
+    from rephos.live.io import RtlSdrSource
+
+    exe = tmp_path / "rtl_sdr"
+    exe.write_text("#!/bin/sh\nprintf 12345678\n")
+    exe.chmod(0o755)
+    monkeypatch.setattr("rephos.live.io.shutil.which", lambda name: str(exe))
+    source = RtlSdrSource(100e6, FS, 40.0)
+    assert list(source.chunks(8)) == [b"12345678"] and source.stopped
+    source.close()
 
 
 def test_colours_work_together_and_keep_the_order() -> None:

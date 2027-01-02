@@ -650,7 +650,7 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
     clear: dict[int, float] = {}         # detail of the picture at each multiple shown so far
     end = None if max_seconds is None else time.monotonic() + max_seconds
     say = log or (lambda m: print(m, flush=True))
-    lost = False                         # the radio stopped by itself: worth another try
+    worked = lost = False                # the radio gave a picture once, and then stopped by itself
     while True:
         harmonic = max(1, round(freq_hz / clock))
 
@@ -690,12 +690,14 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
         try:
             # a recording read flat out counts its own seconds, not ours
             left = max_seconds if gain_db is None or end is None else max(0.0, end - time.monotonic())
-            run_clear(cfg, source, sinks, freq_hz, max_s=max_s, max_seconds=left, log=log, stop=stop)
+            worked |= run_clear(cfg, source, sinks, freq_hz, max_s=max_s, max_seconds=left, log=log,
+                                stop=stop) is not None
         finally:
             source.close()
         if not asked:
             # with a window only: without one nobody can see that it waits
-            lost = getattr(source, "stopped", False) and any(hasattr(s, "poll") for s in sinks)
+            lost = worked and getattr(source, "stopped", False) \
+                and any(hasattr(s, "poll") for s in sinks)
             if not lost or (end is not None and time.monotonic() >= end):
                 return
             say("the radio stopped: starting it again")
