@@ -55,8 +55,11 @@ def stands_out(b: bytes, rate_sps: float) -> float:
     x = (x[:n] - x[:n].mean()) * np.hanning(n).astype(np.float32)
     z = fft(x, overwrite_x=True)
     power = (z.real ** 2 + z.imag ** 2)
-    edge, middle = int(0.38 * n), max(side, int(20e3 * n / rate_sps))      # its filter, and its own line
-    power = np.concatenate([power[middle:edge], power[-edge:-middle]])
+    # up to its filter, without the lines it makes itself, in the middle and at a quarter of the rate:
+    # they stay sharp when the oscillator shakes (live: 1241 at -4 MHz of 16 MS/s, and no other line)
+    edge, off, own = int(0.38 * n), max(side, int(20e3 * n / rate_sps)), n // 4
+    power = np.concatenate([power[off:own - off], power[own + off:edge],
+                            power[-edge:-own - off], power[-own + off:-off]])
     power = power[:len(power) // side * side].reshape(-1, side)
     around = np.median(power, 1)
     return float((power.max(1) / np.maximum(around, 1e-9)).max()) if around.any() else math.inf
@@ -482,12 +485,14 @@ class HackRfRadio(Radio):
         """Tunes again until the oscillator is steady. Where nothing is heard that could tell, the next
         frequency has to."""
         skip, n = 2 * int(self.settle_s * self.rate_sps), 2 * _looked_at(self.rate_sps)
-        for _ in range(self.TRIES):
+        for i in range(self.TRIES):
             self._ring.clear()
             b = self._ring.take(skip + n, 1.0)
             self._steady = bool(b) and stands_out(b[skip:], self.rate_sps) > SHARP
             if self._steady or not b:
                 return
+            if i == self.TRIES // 2:            # tuning alone doesn't always help
+                self._start()
             for _ in range(self.BURST):
                 self._do("set_freq", int(self.freq_hz))
 

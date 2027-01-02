@@ -298,3 +298,12 @@ def test_the_search_keeps_to_what_the_radio_lets_through() -> None:
     for hop in plan(timing, 16e6, 100e6, 1000e6, HackRfRadio.edge):
         for name, h in hop.targets:
             assert abs(h * timing[name].pixel_clock_hz - hop.freq_hz) < 0.375 * 16e6
+
+
+@pytest.mark.parametrize("line_hz,steady", [(-4e6, False), (4e6, False), (1.03e6, True), (-3.9e6, True)])
+def test_a_line_the_radio_makes_itself_says_nothing_about_its_oscillator(line_hz, steady) -> None:
+    rate, n = 16e6, radio._looked_at(16e6)
+    x = np.random.default_rng(1).normal(0, 9, (n, 2)) @ [1, 1j]
+    x += 8 * np.exp(2j * np.pi * line_hz / rate * np.arange(n))
+    b = np.clip(np.rint(np.c_[x.real, x.imag] + 127.5), 0, 255).astype(np.uint8).tobytes()
+    assert (radio.stands_out(b, rate) > radio.SHARP) == steady
