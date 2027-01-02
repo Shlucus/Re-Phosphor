@@ -301,6 +301,43 @@ def test_a_given_frequency_can_be_left_too() -> None:
     assert strip.told[0].automatic is None
 
 
+def test_a_radio_that_stops_is_started_again_and_the_window_stays(monkeypatch) -> None:
+    monkeypatch.setattr("rephos.live.auto.RETRY_S", 0.01)
+    opened, said, notes = [], [], []
+
+    class Stops(Room):
+        def chunks(self, nbytes: int):
+            for i, b in enumerate(super().chunks(nbytes)):
+                if i == 40:
+                    self.stopped = True
+                    return
+                yield b
+
+    class Noted(Window):
+        def note(self, text: str) -> None:
+            notes.append(text)
+
+        def poll(self) -> bool:
+            return len(opened) < 3              # closed by the user once it is back
+
+    def open_source(freq_hz: float, gain_db: float) -> Room:
+        opened.append(freq_hz)
+        if len(opened) == 2:
+            raise ConnectionError("not there yet")
+        room = (Stops if len(opened) == 1 else Room)([("800x600@60", 0.0, ROOM)])
+        room.tune(freq_hz, gain_db)
+        return room
+
+    cfg = LiveConfig(pixel_clock_hz=T["800x600@60"].pixel_clock_hz)
+    run_fixed(cfg, open_source, [Noted(Strip([], 10**9))], 120.2e6, 40.0, log=said.append)
+    assert len(opened) == 3                     # stopped, not there, there again
+    assert any("starting it again" in m for m in said) and any("plugged in" in m for m in notes)
+    # without a window it ends, as nobody could see it wait
+    opened[:] = []
+    run_fixed(cfg, open_source, [], 120.2e6, 40.0, log=said.append)
+    assert len(opened) == 1
+
+
 def test_colours_work_together_and_keep_the_order() -> None:
     from PIL import Image
 

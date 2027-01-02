@@ -289,7 +289,9 @@ class HackRfRadio(Radio):
     edge = 0.375
     start_gain_db = None
     start_phase = True                  # with this much bandwidth strength alone hides the letters
-    SILENT_S = 1.0                      # the ring gets something every few milliseconds
+    SILENT_S = 1.0                      # the ring gets something every few milliseconds ...
+    PATIENCE = 4                        # ... but on a busy computer it can take a few times as long,
+                                        # while the library says that all is well
     RING_S = 0.5
     ON_THE_WAY = 262_144 + 32_768       # bytes: the one transfer that is being filled, and the board's
     TURN_S = 0.01                       # ... own buffer. Then the board sets its chips one by one
@@ -356,16 +358,34 @@ class HackRfRadio(Radio):
         self._ring.clear()
         self._reader = threading.Thread(
             target=self._pump, daemon=True,
-            args=(lambda n: self._ring.take(n, self.SILENT_S), self._run,
+            args=(self._take, self._run,
                   2 * int(self.settle_s * self.rate_sps), lambda: self._ring.lost))
         self._reader.start()
+
+    def _take(self, n: int) -> bytes:
+        run = self._run
+        for _ in range(self.PATIENCE):
+            b = self._ring.take(n, self.SILENT_S)
+            if b or run != self._run or self._lib.hackrf_is_streaming(self._dev) != 1:
+                return b
+        return b""
 
     can_hop = True
 
     def hop(self, freq_hz: float) -> float:
         self.freq_hz = float(freq_hz)
-        self._do("set_freq", int(freq_hz))
+        try:
+            self._do("set_freq", int(freq_hz))
+        except RadioStopped:
+            self._broke_off()
         return self._queue.qsize() * BLOCK_S + self._ring.held / 2 / self.rate_sps + self.settle_s
+
+    def _broke_off(self) -> None:
+        """The stream ends here, for whoever reads it: what can start it again is up to them."""
+        self._halt()
+        while not self._queue.empty():
+            self._queue.get()
+        self._queue.put((self._run, 0, None))
 
     def close(self) -> None:
         self._halt()

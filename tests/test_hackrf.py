@@ -92,6 +92,33 @@ def test_a_pulled_plug_is_said(board) -> None:
         r.close()
 
 
+def test_a_busy_computer_is_no_pulled_plug(board, monkeypatch) -> None:
+    monkeypatch.setattr(HackRfRadio, "SILENT_S", 0.1)
+    r = HackRfRadio(4e6)
+    try:
+        r.tune(100e6, 40)
+        chunks = r.chunks(r.block)
+        next(chunks)
+        r.hop(14e6)                                             # nothing for three times as long
+        assert any(heard(next(chunks)) == {15} for _ in range(20)) and not r.stopped
+    finally:
+        r.close()
+
+
+def test_a_hop_that_fails_ends_the_stream_and_nothing_else(board) -> None:
+    r = HackRfRadio(4e6)
+    try:
+        r.tune(100e6, 40)
+        chunks = r.chunks(r.block)
+        next(chunks)
+        board.hackrf_set_freq(None, 13_000_000)                 # somebody pulls the plug
+        time.sleep(0.05)
+        r.hop(103e6)
+        assert len(list(chunks)) == 0 and r.stopped
+    finally:
+        r.close()
+
+
 def test_none_there(board, library) -> None:
     r = HackRfRadio(4e6)
     r.tune(13e6, 40)

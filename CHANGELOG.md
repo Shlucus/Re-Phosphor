@@ -16,6 +16,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - With fast radios the values between two samples are always calculated, which shows thin strokes that
   used to fall between them.
 
+### Fixed
+
+- With `--freq`, a radio that stops sending for a moment no longer closes the window: it says so, starts
+  the radio again and carries on. A HackRF gets a few seconds before it counts as stopped.
+- When the window closes by itself, the terminal says why.
+
 ## [0.1.1] - 2027-01-01
 
 ### Added

@@ -14,6 +14,7 @@ from __future__ import annotations
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -194,8 +195,9 @@ class TkSink:
                 if self.stats is not None and self.start is None:
                     self.stats.tick()
                 self.root.update()
-            except self._tk.TclError:
+            except self._tk.TclError as e:
                 self.alive = False
+                sys.stderr.write(f"\nthe window closed by itself: {e}\n")
         if self._stopped:
             self._stopped = False
             raise KeyboardInterrupt

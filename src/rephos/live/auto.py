@@ -35,6 +35,7 @@ from rephos.live.scan import (
 from rephos.live.show import sidebar_of
 from rephos.live.sidebar import Mark, Request, Tuning
 
+RETRY_S = 0.5                   # between two tries to start a radio that stopped
 FOLLOW_PPM = 100.0              # the most the screens' clock may move at once when followed
 
 def describe(s: Screen) -> str:
@@ -624,6 +625,20 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             few = bool(why[1]) and why[0] == Watch.FADED
 
 
+def waited(sinks: list, seconds: float, why: str) -> bool:
+    """Says why on the windows and keeps them answering meanwhile. False: one was closed."""
+    end = time.monotonic() + seconds
+    while True:
+        for s in sinks:
+            if hasattr(s, "note"):
+                s.note(why)
+        if not all([not hasattr(s, "poll") or s.poll() for s in sinks]):
+            return False
+        if time.monotonic() >= end:
+            return True
+        time.sleep(0.05)
+
+
 def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: float,
               gain_db: float | None, max_s: float = 30.0, max_seconds: float | None = None,
               log=None) -> None:
@@ -634,6 +649,8 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
     low, high = min(100e6, freq_hz), max(1000e6, freq_hz)
     clear: dict[int, float] = {}         # detail of the picture at each multiple shown so far
     end = None if max_seconds is None else time.monotonic() + max_seconds
+    say = log or (lambda m: print(m, flush=True))
+    lost = False                         # the radio stopped by itself: worth another try
     while True:
         harmonic = max(1, round(freq_hz / clock))
 
@@ -662,7 +679,14 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
             return bool(asked)
 
         tell()
-        source = open_source(freq_hz, gain_db)
+        try:
+            source = open_source(freq_hz, gain_db)
+        except ConnectionError:
+            if not lost:
+                raise                        # it never worked
+            if not waited(sinks, RETRY_S, "the radio stopped. Is it still plugged in?"):
+                return
+            continue
         try:
             # a recording read flat out counts its own seconds, not ours
             left = max_seconds if gain_db is None or end is None else max(0.0, end - time.monotonic())
@@ -670,7 +694,15 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
         finally:
             source.close()
         if not asked:
-            return
+            # with a window only: without one nobody can see that it waits
+            lost = getattr(source, "stopped", False) and any(hasattr(s, "poll") for s in sinks)
+            if not lost or (end is not None and time.monotonic() >= end):
+                return
+            say("the radio stopped: starting it again")
+            if not waited(sinks, RETRY_S, "the radio stopped: starting it again"):
+                return
+            continue
+        lost = False
         if asked[0].what == "harmonic":
             freq_hz = asked[0].value * clock + BESIDE * cfg.rate_sps
         elif asked[0].what == "gain":
