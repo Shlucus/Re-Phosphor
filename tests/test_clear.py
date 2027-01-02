@@ -10,7 +10,7 @@ import pytest
 
 from rephos.live import LiveConfig, clear, run_clear, still
 from rephos.live.folder import cu8_to_complex, finer
-from rephos.live.run import _ahead
+from rephos.live.lanes import ahead
 from rephos.live.still import CarrierFinder, Rider, find_steady_blanking
 
 FS, FREQ, H = 1.0e6, 280.2e6, 7
@@ -261,14 +261,15 @@ def test_noise_is_hardly_ever_taken_for_a_change() -> None:
     folder = clear.ClearFolder(2.5e6, 280.2e6, -2e5, 7, 1056, 628)
     rng = np.random.default_rng(0)
     sure = np.ones((len(folder.tiles), folder.nc), np.float32)
+    nothing = np.zeros((folder.vt, folder.nc), np.complex64)
     wrong = 0
     for _ in range(300):
         d = rng.standard_normal((folder.vt, 2 * folder.nc), np.float32).view(np.complex64) / 2 ** 0.5
-        found, enough = folder._surprise(d, sure)
+        found, enough = folder._surprise(d, nothing, sure, sure, sure)
         wrong += bool((found > enough).any())
     assert wrong <= 1
     d[200:240, 20:28] += 1.5                 # a real one is seen
-    found, enough = folder._surprise(d, sure)
+    found, enough = folder._surprise(d, nothing, sure, sure, sure)
     assert (found > enough)[50:60, 20:28].mean() > 0.8
 
 
@@ -287,6 +288,7 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
     var = rng.uniform(0.2, 2, (h, w)).astype(np.float32)
     tiles = len(folder.tiles), w
     a, b = rng.uniform(0.1, 1, (2, *tiles)).astype(np.float32)
+    folder.loud = rng.uniform(0.5, 2, (tiles[0], 1)).astype(np.float32)
     tones, levels = noise(250, 3), noise(40, 3)
     coarse = noise(40)
     signal = noise(3 * h * w)
@@ -300,8 +302,12 @@ def test_compiled_steps_match_numpy(monkeypatch, shape):
         still.turned(left, tones[:, 0].copy(), coarse, straight)
         folder.nc = w
         folder.shown, folder.held = x, [x, y, x, y, x, y]
+        mean, loud, middle = folder._halves()
+        folder.sum, folder.known = x.copy(), 1 + var
+        noise = folder._count(y, 0.7, 2.2)
+        counted = folder.sum, folder.known, folder.mean, noise
         folder.mean, folder.known = 0.9 * x, var
-        return (clear.clean(x, var), folder._differ(x, y, a, b), *folder._surprise(x, a),
+        return (clear.clean(x, var), mean, *folder._surprise(x, y, a, b, a), loud, middle, *counted,
                 folder.start.raster(piece, 0.6, -2.5), finer(x, 2), finer(x, 4), total,
                 left, straight, still.tone_levels(left, tones), np.array(clear.slope(x, var, y)) / 1e4,
                 folder._along(np.array([1.3, -0.4])),
@@ -339,7 +345,7 @@ def test_samples_can_stay_as_the_radio_sent_them() -> None:
 
 
 def test_ahead_keeps_order_passes_errors_and_stops():
-    assert list(_ahead(iter(range(20)), lambda: True)) == list(range(20))
+    assert list(ahead(iter(range(20)), lambda: True)) == list(range(20))
 
     def broken():
         yield 1
@@ -347,11 +353,11 @@ def test_ahead_keeps_order_passes_errors_and_stops():
         raise OSError("radio gone")
 
     with pytest.raises(OSError, match="radio gone"):
-        list(_ahead(broken(), lambda: True))
+        list(ahead(broken(), lambda: True))
     before = threading.active_count()
-    ahead = _ahead(iter(range(1000)), lambda: True)
-    assert [next(ahead) for _ in range(3)] == [0, 1, 2]
-    ahead.close()
+    items = ahead(iter(range(1000)), lambda: True)
+    assert [next(items) for _ in range(3)] == [0, 1, 2]
+    items.close()
     assert threading.active_count() == before
 
 
@@ -369,6 +375,30 @@ def test_blanking_is_not_lost_on_a_plain_page():
     finder = still.BlankingFinder((VT, 66), 1 - W / HT, VT - HGT)
     for page in [busy] * 3 + [plain] * 8:
         assert finder.look(raster(page)) == (100, 7)
+
+
+def test_the_picture_start_does_not_flip_between_two_about_equal_places() -> None:
+    """Live at 594 MHz the picture went 4 bins sideways and back every few seconds: part of the
+    blanking was no more even than a plain margin beside it."""
+    rng = np.random.default_rng(3)
+    page = rng.random((HGT, 50)).astype(complex)
+    page[:, :4] = 0.4 + 0.3j            # a plain margin as even as the blanking
+    finder = still.BlankingFinder((VT, 66), 1 - W / HT, VT - HGT)
+    seen = set()
+    for i in range(30):
+        r = np.full((VT, 66), 0.4 + 0.3j, np.complex64)
+        r[:HGT, :50] = page
+        # the start of the blanking now and then busy (sound), now and then not
+        r[:, 62:] += (0.5 if i % 3 else 0.05) * (rng.random((VT, 4)) - 0.5)
+        r += 0.02 * (rng.standard_normal(r.shape) + 1j * rng.standard_normal(r.shape))
+        seen.add(finder.look(r))
+    assert len(seen) == 1, seen
+    moved = np.roll(np.full((VT, 66), 0.4 + 0.3j, np.complex64), 0, 0)
+    moved[:HGT, :50] = rng.random((HGT, 50))
+    moved = np.roll(moved, (0, 20), (0, 1))  # the raster really moved: the start follows
+    for _ in range(10):
+        at = finder.look(moved + 0.02 * rng.standard_normal(moved.shape))
+    assert at == (0, 20)
 
 
 def test_following_ends_when_nothing_matches_at_all(monkeypatch):
@@ -433,3 +463,103 @@ def test_a_new_page_or_a_scrolled_one_is_not_a_slip() -> None:
 
     folder, _ = run(leak(6, 0, shows=shows))
     assert folder.slips == 0
+
+
+def test_a_new_page_after_a_retune_is_taken_after_a_few_beats():
+    """Live: a page put up while the radio listened beside the band was dropped beat after beat for
+    50 s, as if cut by the retune, and the old page stood still."""
+    folder, _ = run(leak(3, 0))
+    rng = np.random.default_rng(5)
+    other = (rng.standard_normal(folder.shown.shape)
+             + 1j * rng.standard_normal(folder.shown.shape)).astype(folder.shown.dtype)
+    folder.expect_slip()
+    before = folder.beats
+    for lock in [True, False] * 15:
+        folder.bursts.append(folder.bursts[-1])
+        folder._beat(other * float(np.abs(folder.shown).mean()), folder.usual, lock)
+    assert folder.beats - before >= 15
+
+
+def test_averaging_disabled_shows_each_update_alone():
+    """Lucas: Average down to Disabled, for a picture as live as a single-frame viewer. Each update
+    then holds its own beat only: a change shows at once, and a faint page stays noisy."""
+    from rephos.live.sidebar import OFF_S
+    keep = Keep()
+    late = np.roll(screen(), (90, -60), (0, 1))
+    x = leak(6, 10, shows=lambda t: screen() if t < 4.5 else late)
+    folder = run_clear(LiveConfig(rate_sps=FS), Source(x), [keep], FREQ, max_s=OFF_S,
+                       log=lambda m: None)
+    assert folder.max_n < 1
+    assert float(folder.known.max()) * folder.usual * folder.beat_s <= 1.01 * folder.beat_s
+    assert match(keep.frames[-2], late) > 0.5
+    # every frame of the screen once locked, about 60 a second, not one picture each 0.25 s
+    one = keep.frames[-1].shape
+    assert len(keep.frames) > 45 * 2 and all(f.shape == one for f in keep.frames[-30:])
+    assert not folder.frames                         # none left behind
+
+
+def test_single_frames_are_not_kept_unless_averaging_is_disabled():
+    keep = Keep()
+    folder = run_clear(LiveConfig(rate_sps=FS), Source(leak(4, 10)), [keep], FREQ,
+                       log=lambda m: None)
+    assert not folder.keep_frames and not folder.frames
+    assert len(keep.frames) < 4 / 0.25 + 2
+
+
+def test_a_slow_window_skips_single_frames_instead_of_falling_behind():
+    """uConsole: drawing all 60 frames a second took a whole core and lost 42 % of the signal. A
+    window too slow for them all now gets fewer, spread out, the newest kept."""
+    import time
+
+    from rephos.live.sidebar import OFF_S
+
+    class Slow(Keep):
+        def show(self, g):
+            time.sleep(0.03)
+            return super().show(g)
+
+    class Live(Source):
+        realtime = True
+
+    keep = Slow()
+    run_clear(LiveConfig(rate_sps=FS), Live(leak(5, 10)), [keep], FREQ, max_s=OFF_S,
+              log=lambda m: None)
+    late = len(keep.frames)
+    assert 5 < late < 5 / 0.03 + 10                  # some, but no more than the time allows
+
+
+def test_single_frames_come_evenly_not_in_bursts(monkeypatch):
+    """uConsole: a whole chunk's work came first, then its pictures, so they came in bursts with a
+    pause four times a second. Frames are now taken and drawn one at a time."""
+    import time
+
+    from rephos.live.sidebar import OFF_S
+
+    class Timed(Keep):
+        def __init__(self):
+            super().__init__()
+            self.at = []
+
+        def show(self, g):
+            self.at.append(time.monotonic())
+            return super().show(g)
+
+    class Live(Source):
+        realtime = True
+
+    beat = clear.ClearFolder._beat
+
+    def slow(self, *a, **k):                           # a beat's work as long as on a uConsole
+        time.sleep(0.04)
+        return beat(self, *a, **k)
+
+    monkeypatch.setattr(clear.ClearFolder, "_beat", slow)
+    keep = Timed()
+    run_clear(LiveConfig(rate_sps=FS), Live(leak(5, 10)), [keep], FREQ, max_s=OFF_S,
+              log=lambda m: None)
+    gaps = np.diff(keep.at[len(keep.at) // 2:])         # once it runs steadily
+    assert len(gaps) > 20
+    # bursty: 0.155 s here, 0.23 s on a uConsole, about ten times in these seconds. One or two can be
+    # the computer being busy with something else
+    assert np.sort(gaps)[-3] < 0.13, np.sort(gaps)[-5:]
+    assert keep.at[-1] - keep.at[0] < 5                 # and never waits so long it falls behind

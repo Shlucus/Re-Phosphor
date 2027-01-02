@@ -20,7 +20,7 @@ from __future__ import annotations
 import itertools
 import warnings
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -29,8 +29,9 @@ from scipy.fft import fft, ifft
 from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, uniform_filter1d
 
 from rephos.live.folder import cu8_to_complex
+from rephos.live.mode import Porches
 
-C_VERSION = 7
+C_VERSION = 9
 try:
     from rephos.live import _clear as compiled
     if getattr(compiled, "VERSION", 0) != C_VERSION:
@@ -44,6 +45,10 @@ except ImportError:                # installed without a C compiler: numpy does 
 @lru_cache(4)
 def hann(n: int) -> np.ndarray:
     return np.hanning(n).astype(np.float32)
+
+
+OWN_STEPS = 8.5         # frame steps beside the tone (and its line copies) where any line on a
+                        # step is the picture, however strong
 
 
 class CarrierFinder:
@@ -115,8 +120,12 @@ class CarrierFinder:
             f = self._centre((i if i < n // 2 else i - n) * df)
             steps = (f - tone) / frame
             lines = (f - tone) / (frame * self.v_total)
-            if ((abs(steps - round(steps)) * frame > max(2.5, 1.5 * df) or p[i] > 4 * own)
-                    and abs(lines - round(lines)) * self.v_total > 0.7):
+            # a few frame steps beside the tone or one of its line copies is the picture: a page can
+            # make a line there as strong as the tone, or the tone followed may be one of those
+            # (live, 594.2 MHz: 3 steps off, and the right tone's copies were taken out)
+            beside = abs(lines - round(lines)) * self.v_total
+            if ((abs(steps - round(steps)) * frame > max(2.5, 1.5 * df) or
+                 (p[i] > 4 * own and beside > OWN_STEPS)) and beside > 0.7):
                 out.append(f)
             p[np.arange(i - round(60 / df), i + round(60 / df) + 1) % n] = 0
         return out
@@ -552,32 +561,229 @@ def _smooth(a: np.ndarray, sigma: float) -> np.ndarray:
     return gaussian_filter1d(a.real, sigma) + 1j * gaussian_filter1d(a.imag, sigma)
 
 
+def _along(a: np.ndarray, n: int, axis: int) -> np.ndarray:
+    """Sum of the n values from each place on along an axis, wrapping around. Running sums: two
+    additions a place, however large n."""
+    # along each row, and down all columns at once, memory is read in order
+    size, at = a.shape[axis], (slice(None),) * axis
+    total = np.zeros((*a.shape[:axis], size + n + 1, *a.shape[axis + 1:]), a.dtype)
+    total[(*at, slice(1, size + 1))] = a
+    total[(*at, slice(size + 1, None))] = a[(*at, slice(0, n))]
+    np.cumsum(total, axis, out=total)
+    return total[(*at, slice(n, n + size))] - total[(*at, slice(0, size))]
+
+
+def _down(a: np.ndarray, spans: tuple) -> list[np.ndarray]:
+    """For each (rows, n): the sum of the n rows from each of those on, wrapping around."""
+    size, few = len(a), len(spans[0][0]) < len(a) // 16
+    if few:                                     # from one to the next, only the ends change
+        out = []
+        for rows, n in spans:
+            sums = [a.take(np.arange(rows[0], rows[0] + n), 0, mode="wrap").sum(0)]
+            for y in rows[:-1]:
+                sums.append(sums[-1] - a[y % size] + a[(y + n) % size])
+            out.append(np.array(sums))
+        return out
+    total = np.zeros((size + 1, *a.shape[1:]), a.dtype)
+    np.cumsum(a, 0, out=total[1:])
+    # past the last row it goes on at the first
+    return [total[(rows % size + n) % size] - total[rows % size]
+            + total[-1] * ((rows % size + n) // size)[:, None] for rows, n in spans]
+
+
 def _windows(a: np.ndarray, rows: int, cols: int) -> np.ndarray:
-    """Sum of the rows x cols window that starts at each place, wrapping around. Running sums: two
-    additions a place, however large the window."""
-    for axis, n in ((0, rows), (1, cols)):
-        a = np.moveaxis(a, axis, 0)
-        total = np.cumsum(np.concatenate([np.zeros_like(a[:1]), a, a[:n]]), 0)
-        a = np.moveaxis(total[n:n + len(a)] - total[:len(a)], 0, axis)
-    return a
+    """Sum of the rows x cols window that starts at each place, wrapping around."""
+    return _along(_along(a, rows, 0), cols, 1)
+
+
+def _run(on: np.ndarray) -> tuple[int, int]:
+    """(start, length) of the one stretch of True, which may wrap around."""
+    return int(np.flatnonzero(on & ~np.roll(on, 1))[0]), int(on.sum())
+
+
+class Place(NamedTuple):
+    row: int
+    bin: float               # in quarter bins (PlaceFinder.FINER per bin)
+    turns: int               # the right tone is the followed one + turns x the frame rate
+    sure: float              # of the turns: 0 as good as the next, 1 as clear as a usual place is bad
+
+
+class _Areas(NamedTuple):
+    edge: tuple[int, int]       # first column that is not surely blanking, and how many
+    inside: tuple[int, int]     # first column that is all picture, and how many
+    hsync: np.ndarray           # share of each column
+    both: np.ndarray            # columns that have some of the picture and of the hsync
+    inverse: np.ndarray         # of the blanking, hsync and vsync areas' products
+    blank_n: float
+    picture_n: float
+    ramp: np.ndarray            # one turn from top to bottom, to undo
+
+
+@lru_cache(maxsize=4)
+def _areas(mode: tuple, p: Porches, bins: int, finer: int) -> _Areas:
+    """Which part of a raster is what, if the picture started at its first row and column.
+    Kept, because before the lock every raster is placed anew."""
+    width, height, h_total, v_total = mode
+    n, u = bins * finer, 16
+    t = np.arange(n * u)
+
+    def columns(a: float, b: float) -> np.ndarray:
+        """Share of each column, one bin wide, that pixels a to b fill."""
+        on = (t >= a * n * u / h_total) & (t < b * n * u / h_total)
+        return uniform_filter1d(on.astype(float), finer * u, mode="wrap")[u // 2::u]
+
+    active = columns(0, width)
+    # a row and a column beyond the picture's edges are half picture and count for neither
+    edge, inside = _run(active >= 0.02), _run(active > 0.98)
+    hsync = columns(width + p.h_front, width + p.h_front + p.h_sync).copy()
+    both = np.flatnonzero((active >= 0.02) & (hsync > 0))   # columns with some of each
+    blank = np.ones((v_total, n))
+    blank[np.ix_(np.arange(-1, height + 1), active >= 0.02)] = 0
+    vsync = np.zeros_like(blank)
+    vsync[height + p.v_front:height + p.v_front + p.v_sync] = 1
+    parts = [blank, blank * hsync, blank * vsync]
+    inverse = np.linalg.inv([[(a * b).sum() for b in parts] for a in parts])
+    return _Areas(edge, inside, hsync, both, inverse, blank.sum(), height * inside[1],
+                  np.exp(-2j * np.pi * np.arange(v_total * n) / (v_total * n)).astype(np.complex64))
+
+
+class PlaceFinder:
+    """Where the picture starts, from the mode's own timing. The blanking keeps one complex level,
+    but for the hsync stripe and the vsync rows, which have one of their own; the picture varies
+    about another. Sound sent in the blanking (HDMI) does not fool this as it fools evenness alone.
+    A tone k frame steps beside the right one turns the raster k times from top to bottom: then
+    the blanking has no one level. A page can make such a tone as strong as the right one (live,
+    594.2 MHz at 1280x720: 3 steps, in 8 of 9 runs, the "H" cut off), so each k is undone and tried,
+    bin by bin, and only the best one is placed between bins."""
+
+    FINER = 4                # places tried per bin, for the place itself
+    NEAR = 4                 # rows above and below the rough place, where it is looked for
+    SKIP = 4                 # every so many rows are enough to tell the turns that are surely wrong
+
+    def __init__(self, width: int, height: int, h_total: int, v_total: int, p: Porches,
+                 bins: int) -> None:
+        self.mode, self.porches, self.bins = (width, height, h_total, v_total), p, bins
+        self.areas = {f: _areas(self.mode, p, bins, f) for f in (1, self.FINER)}
+        self.found: tuple | None = None         # turns, bin and row of the last place, and it
+
+    def find(self, raster: np.ndarray, turns: range = range(-6, 7)) -> Place:
+        """raster: complex, v_total rows of bins, averaged on the tone. turns: those tried."""
+        line = raster.ravel().astype(np.complex64)
+        m = line.reshape(raster.shape)
+        everywhere = np.arange(len(m))
+        if len(turns) > 3:                      # all roughly, and the two that are left exactly
+            rough = self._costs(m, turns, 1, everywhere[::self.SKIP])
+            turns = sorted(rough, key=lambda k: rough[k].min())[:2]
+        coarse = self._costs(m, turns, 1, everywhere)
+        order = sorted(coarse, key=lambda k: coarse[k].min())
+        k = order[0]
+        least, usual = float(coarse[k].min()), float(np.median(coarse[k]))
+        sure = (float(coarse[order[1]].min()) - least) / max(usual - least, 1e-12) \
+            if len(order) > 1 else float("nan")
+        y, x = np.unravel_index(int(coarse[k].argmin()), raster.shape)
+        if self.found is not None and (k, x) == self.found[:2] and abs(y - self.found[2]) <= 1:
+            return self.found[3]._replace(sure=sure)    # as before: no need to look between the bins,
+        at = k, x, y                                    # which takes longest
+        rows = np.arange(y - self.NEAR, y + self.NEAR + 1) % len(m)
+        cost = self._costs(_finer(m, self.FINER), [k], self.FINER, rows)[k]
+        y, x = np.unravel_index(int(cost.argmin()), cost.shape)
+        place = Place(int(rows[y]), float(x) / self.FINER, k, sure)
+        self.found = *at, place
+        return place
+
+    def _cost(self, m: np.ndarray, k: int, finer: int, rows: np.ndarray) -> np.ndarray:
+        """_costs() of one turn in C: a uConsole's cache is too small for whole pictures of sums."""
+        a, height, out = self.areas[finer], self.mode[1], np.empty((len(rows), m.shape[1]))
+        compiled.places(np.ascontiguousarray(m, np.complex64), out, a.hsync, a.inverse, *m.shape, k,
+                        int(rows[0]), int(rows[1] - rows[0]) % len(m), height,
+                        height + self.porches.v_front, self.porches.v_sync, *a.edge, *a.inside,
+                        a.blank_n, a.picture_n)
+        return out
+
+    def _costs(self, m: np.ndarray, turns: Iterable[int], finer: int, rows: np.ndarray
+               ) -> dict[int, np.ndarray]:
+        """Log likelihood, negative, of the picture starting at each of these rows and each column, per
+        turn. Undoing a turn changes the phases, never the power, so what needs only the power is done
+        once. All areas are rows by columns, so running sums do. rows: evenly spaced."""
+        if compiled is not None:
+            return {k: self._cost(m, k, finer, rows) for k in turns}
+        areas, height = self.areas[finer], self.mode[1]
+        first_v, n_v = height + self.porches.v_front, self.porches.v_sync
+        (edge, wide), (left, narrow) = areas.edge, areas.inside
+
+        def around(tall: np.ndarray) -> np.ndarray:
+            """Sum of what is not surely blanking."""
+            return np.roll(_along(tall, wide, 1), -edge, 1)
+
+        # with a row more above and below, those are half picture
+        spans = (rows - 1, height + 2), (rows, height)
+        power = m.real ** 2 + m.imag ** 2
+        tall, short = _down(power, spans)
+        in_blank = power.sum() - around(tall)
+        in_page = np.roll(_along(short, narrow, 1), -left, 1)
+        out = {}
+        for k in turns:
+            y = m if k == 0 else (m.ravel() * (areas.ramp if k > 0 else
+                                               np.conj(areas.ramp)) ** abs(k)).reshape(m.shape)
+            tall, short = _down(y, spans)
+            across = y.sum(1)
+            stripe = ifft(fft(y.sum(0)) * np.conj(fft(areas.hsync)))[None].astype(np.complex64)
+            for x in areas.both:                 # on the picture's rows that column is not blanking
+                stripe = stripe - np.float32(areas.hsync[x]) * np.roll(tall, -x, 1)
+            band = _along(across, n_v, 0)[(rows + first_v) % len(m)][:, None]
+            c = across.sum() - around(tall), stripe, band
+            explained = np.zeros(tall.shape, np.float32)
+            for a in range(3):                  # c* inverse c, which is symmetric
+                left_c = sum(float((1 + (a != b)) * areas.inverse[a, b]) * c[b] for b in range(a, 3))
+                explained += c[a].real * left_c.real + c[a].imag * left_c.imag
+            blank = np.maximum(in_blank - explained, 1e-12) / areas.blank_n
+            level = np.roll(_along(short, narrow, 1), -left, 1)
+            page = np.maximum(in_page - (level.real ** 2 + level.imag ** 2) / areas.picture_n, 1e-12
+                              ) / areas.picture_n
+            out[k] = areas.blank_n * np.log(blank) + areas.picture_n * np.log(page)
+        return out
+
+
+def _finer(m: np.ndarray, finer: int) -> np.ndarray:
+    """The raster as one long line, read between its bins."""
+    vt, nc = m.shape
+    f = fft(m.ravel())
+    n, half = len(f), len(f) // 2
+    wide = np.zeros(n * finer, np.complex64)
+    wide[:half], wide[half - n:] = f[:half], f[half:]
+    return (ifft(wide) * finer).reshape(vt, nc * finer)
 
 
 class BlankingFinder:
     """Where the picture starts in the raster: the blanking is the L-shaped area that keeps one
     complex level, whatever is on the screen. One plain page can have a larger even area than that,
-    but it does not stay, so the evidence of the last looks is added up."""
+    but it does not stay, so the evidence of the last looks is added up. For a mode whose syncs are
+    known (mode.porches) PlaceFinder does it, which also sees past a tone a few frame steps off."""
 
     KEEP = 0.8                         # of the evidence so far, per look
+    SURER = 0.25                       # a new place must beat the one in use by this share of how
+                                       # much better than a usual place it is
+    SURE = 0.3                         # PlaceFinder: less, and the page is changing or too faint
+                                       # (saved runs: 0.63 or more when right, 0.01 or less then)
+    AGAIN = 10                         # looks between two searches over all turns
 
-    def __init__(self, shape: tuple[int, int], h_blank: float, v_blank: int) -> None:
+    def __init__(self, shape: tuple[int, int], h_blank: float, v_blank: int,
+                 mode: tuple[int, int, int, int] | None = None, porches: Porches | None = None
+                 ) -> None:
+        """mode: (width, height, h_total, v_total), with porches its syncs' places, if known."""
         vt, nc = shape
         self.active = vt - v_blank, nc - max(1, round(h_blank * nc))
         self.inside = vt * nc - self.active[0] * self.active[1]
         self.origin: tuple[int, int] | None = None
         self.against: np.ndarray | float = 0.0
+        self.placer = PlaceFinder(*mode, porches, nc) if mode and porches and mode[3] == vt \
+            else None
+        self.turns, self.looks = 0, 0
 
     def look(self, raster: np.ndarray) -> tuple[int, int]:
         """(row, bin) where the active picture starts, from this raster and the ones before."""
+        if self.placer is not None:
+            return self._place(raster)
         power = raster.real.astype(float) ** 2 + raster.imag.astype(float) ** 2
         # over the blanking, if the picture started at each row and bin: all but the picture
         whole, all_power = raster.sum(dtype=complex), power.sum()
@@ -591,7 +797,33 @@ class BlankingFinder:
         y, x = np.unravel_index(int(self.against.argmin()), raster.shape)
         near = max(2, raster.shape[0] // 300), max(1, round(0.02 * raster.shape[1]))
         if self.origin is None or abs(y - self.origin[0]) > near[0] or abs(x - self.origin[1]) > near[1]:
-            self.origin = int(y), int(x)       # else it is the same place, and should not tremble
+            # else it is the same place, and should not tremble. A place about as good as the one
+            # in use is not taken either: live, part of the blanking (where sound may be sent)
+            # was no more even than a plain margin on the page, and the picture went 4 bins
+            # sideways and back every few seconds
+            best = float(self.against[y, x])
+            if self.origin is None or (float(self.against[self.origin]) - best
+                                       > self.SURER * (float(np.median(self.against)) - best)):
+                self.origin = int(y), int(x)
+        return self.origin
+
+
+    def _place(self, raster: np.ndarray) -> tuple[int, int]:
+        """With the mode's timing: all turns now and then, else the one in use and its neighbours."""
+        wide = self.looks % self.AGAIN == 0
+        p = self.placer.find(raster, range(-6, 7) if wide else
+                             range(self.turns - 1, self.turns + 2))
+        self.looks += 1
+        if p.sure < self.SURE:              # a changing page or too faint: no place is surely right
+            self.looks = 0                  # the next look searches all turns again
+            if self.origin is not None:
+                return self.origin
+        self.turns = p.turns
+        y, x = p.row, round(p.bin) % raster.shape[1]
+        near = max(2, raster.shape[0] // 300), max(1, round(0.02 * raster.shape[1]))
+        if self.origin is None or abs(y - self.origin[0]) > near[0] or \
+                abs(x - self.origin[1]) > near[1]:
+            self.origin = int(y), int(x)
         return self.origin
 
 

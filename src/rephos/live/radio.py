@@ -60,6 +60,14 @@ class Radio:
     def tune(self, freq_hz: float, gain_db: float) -> None:
         raise NotImplementedError
 
+    can_hop = False                     # hop() keeps the stream going
+
+    def hop(self, freq_hz: float) -> float:
+        """Another frequency without stopping the stream: no sample is lost or left uncounted, so
+        what is heard before and after shares one clock. Returns how many seconds of signal still
+        come from before."""
+        raise NotImplementedError
+
     def close(self) -> None:
         self._run += 1
 
@@ -213,6 +221,13 @@ class RtlTcpRadio(Radio):
                   2 * int(self.settle_s * self.rate_sps)))
         self._reader.start()
 
+    can_hop = True
+
+    def hop(self, freq_hz: float) -> float:
+        self.freq_hz = float(freq_hz)
+        self._command(0x01, int(freq_hz))
+        return self._queue.qsize() * BLOCK_S + self.settle_s
+
     def close(self) -> None:
         super().close()
         if hasattr(self, "sock"):
@@ -311,6 +326,13 @@ class SoapyRadio(Radio):
                                         args=(self._read, self._run,
                                               2 * int(self.settle_s * self.rate_sps)))
         self._reader.start()
+
+    can_hop = True
+
+    def hop(self, freq_hz: float) -> float:
+        self.freq_hz = float(freq_hz)
+        self.dev.setFrequency(self._lib.SOAPY_SDR_RX, 0, freq_hz)
+        return self._queue.qsize() * BLOCK_S + self.settle_s
 
     def close(self) -> None:
         self._run += 1

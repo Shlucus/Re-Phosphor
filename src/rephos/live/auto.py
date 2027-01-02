@@ -20,7 +20,7 @@ import numpy as np
 
 from rephos.live.mode import Timing
 from rephos.live.radio import RadioStopped
-from rephos.live.run import LiveConfig, run_clear, sidebar_of
+from rephos.live.run import LiveConfig, run_clear
 from rephos.live.scan import (
     BESIDE,
     FAINT,
@@ -32,8 +32,10 @@ from rephos.live.scan import (
     multiples,
     proven,
 )
+from rephos.live.show import sidebar_of
 from rephos.live.sidebar import Mark, Request, Tuning
 
+FOLLOW_PPM = 100.0              # the most the screens' clock may move at once when followed
 
 def describe(s: Screen) -> str:
     t = s.timing
@@ -100,6 +102,9 @@ class Watch:
             late = now - self.locked > max(self.LOCK_S, self.hold)
             return "no picture yet" if late else ""
         self.locked = now
+        if now < getattr(folder, "quiet_until", 0.0):   # the radio was listening beside the band
+            self.faint_since = self.poor_since = None
+            return ""
         rider = folder.start.rider
         strength = max(rider.level, 0.0) / max(rider.noise, 1e-30)
         if now - self.began < 3.0 or self.usual == 0.0:
@@ -436,6 +441,8 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
     moved = few = False
     todo: Request | None = None
     gone: list[Screen] = []                  # in the list, but silent when last listened for
+    ppm_ok: list[tuple[Screen, float]] = []  # the screens' clocks when a band last worked
+    hand_ok = None                           # and the band then, if set by hand
 
     def longest() -> float:
         return max_s or average_for(shown.at.detail)
@@ -508,10 +515,14 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         shown.heard = dict(shown.screen.sightings)
         return True
 
-    def follow(tone_hz: float, harmonic: int) -> None:
-        """The clock of the radio drifts while it warms up, and all screens seem to drift with it."""
-        clock = (radio.freq_hz + tone_hz) / harmonic
+    def follow(tone_hz: float, harmonic: int, centre_hz: float) -> None:
+        """The clock of the radio drifts while it warms up, and all screens seem to drift with it.
+        centre_hz: where the picture's tone was heard. Not radio.freq_hz: while slices are joined
+        the radio is beside it, and the screens took a clock that far off (ppm in the thousands)."""
+        clock = (centre_hz + tone_hz) / harmonic
         by = (clock / shown.screen.timing.pixel_clock_hz - 1) * 1e6 - shown.screen.ppm
+        if abs(by) > FOLLOW_PPM:
+            return                          # no warming radio jumps like that: a wrong tone
         for s in {id(s): s for s in (*screens, *finder.screens)}.values():
             s.ppm += by
 
@@ -576,7 +587,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             # only while it is surely this screen: noise would lead anywhere
             if folder.locked and (proven(folder.detail, folder.looked_s) if folder.looks else
                                   watch.usual and watch.faint_since is None):
-                follow(folder.start.rider.tone, harmonic)
+                follow(folder.start.rider.tone, harmonic, folder.freq)
             if folder.looks and folder.detail != learnt[0]:
                 learnt[0] = folder.detail
                 shown.learn(folder.detail, folder.looked_s)
@@ -587,8 +598,17 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             return bool(why)
 
         left = None if end is None else max(0.0, end - time.monotonic())
-        run_clear(config_for(s, base, radio.rate_sps), radio, sinks, radio.freq_hz, max_s=longest(),
-                  max_seconds=left, log=log, stop=stop, start=start)
+        try:
+            run_clear(config_for(s, base, radio.rate_sps), radio, sinks, radio.freq_hz,
+                      max_s=longest(), max_seconds=left, log=log, stop=stop, start=start)
+        except ValueError as e:              # a band the screen's clock no longer fits: never close
+            log(f"can't show {best.freq_hz / 1e6:.1f} MHz ({e}): back to the last one that worked")
+            for o, ppm in ppm_ok:
+                o.ppm = ppm
+            shown.by_hand, known = hand_ok, hand_ok is not None
+            continue
+        ppm_ok = [(o, o.ppm) for o in {id(o): o for o in (*screens, *finder.screens)}.values()]
+        hand_ok = shown.by_hand
         if not why and radio.stopped and alive() and (left is None or time.monotonic() < end):
             if time.monotonic() - watch.began < 10:
                 raise RadioStopped

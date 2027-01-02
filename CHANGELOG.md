@@ -5,7 +5,63 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Everything below will be the first release, 0.1.0.
+## [0.1.1] - 2027-01-01
+
+### Added
+
+- Slice joining: on a still page the radio also listens just below and above the band, and the slices are
+  joined into a picture with finer detail across each line. It starts with **Join now** on the new Post
+  tab, which shows its progress or what it waits for. Noisy passes are averaged together before they are
+  joined.
+- Post tab with switches for slice joining, motion following and FoldNet. Each name shows its pros and
+  cons, and each switch asks before it turns on something costly. **Advanced settings** holds the finer
+  settings of slice joining: by hand or automatic, listening time, passes, waits and slice spacing. All
+  of them are remembered.
+- Average goes down to Disabled: every frame the screen sends is shown on its own, up to 60 a second.
+  Only a strong signal is readable that way.
+- Thin stats bar on top of the window: CPU, memory and GPU of the computer, and an estimate of how free
+  of noise the picture is. A button on the Live tab or the `s` key turns it on and off.
+- FoldNet can clean the live picture, with NumPy alone. Off at first, and it needs a model file, which is
+  not included.
+- FoldNet can be trained on real recordings of known screens.
+- Animated start pages.
+
+### Changed
+
+- The window shows every new picture as soon as it is there: about ten a second instead of four.
+  `--every` sets a fixed pace instead.
+- Listening, averaging, drawing and the window each run on their own, so a click is answered while the
+  rest is busy.
+- A readable screen opens at once, also when its page is dark.
+- A monitor that changes its mode is followed in about a third of the time.
+- Less computing and memory for the same averaging.
+
+### Fixed
+
+- The picture is put back in place when the radio loses a few samples, instead of jumping sideways.
+- The picture's place comes from the timing of the video mode, so its left edge is no longer cut off when
+  another tone of the page is as strong as the right one.
+- A band switch that fails goes back to the last good band instead of closing the window.
+- A lost picture is looked for again by itself, for example after the antenna has moved.
+- The window says so within about a second when the radio is pulled out.
+- Averaging goes on through short bursts of interference on a still page.
+- Strong tones of other devices that fall on the picture's own steps are taken out, and parts of the
+  picture are no longer mistaken for such tones.
+- Ctrl+C ends the program while the start pages are shown.
+
+### Known problems
+
+- Small text is not readable with an RTL-SDR.
+- At long range the search can settle on another device.
+- When the terminal that `rephos` was started from stops showing its output, the window can freeze.
+- After a page change, joined detail of the old page can stay for about three seconds.
+- HackRF and SoapySDR radios are supported in code, but the live view has not been proven on either.
+  Better HackRF support is planned for 0.2.0.
+- Brightness, Contrast, Sharpen, Less noise, Real colors and the Manual tab are laid out but do nothing yet.
+
+## [0.1.0] - 2026-12-24
+
+First release.
 
 ### Live view
 
@@ -41,3 +97,7 @@ Everything below will be the first release, 0.1.0.
 - Small text is not readable with an RTL-SDR.
 - At long range the search can settle on another device.
 - Brightness, Contrast, Sharpen, Less noise, Real colors and the Manual tab are laid out but do nothing yet.
+
+[Unreleased]: https://github.com/Shlucus/Re-Phosphor/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Shlucus/Re-Phosphor/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/Shlucus/Re-Phosphor/releases/tag/v0.1.0

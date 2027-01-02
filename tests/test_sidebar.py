@@ -18,12 +18,14 @@ from rephos.live.run import LiveConfig, run_clear
 from rephos.live.scan import Finder, Screen, Sighting, measure, proven
 from rephos.live.sidebar import (
     BINS,
+    OFF_S,
     PIECES,
     Mark,
     Request,
     Status,
     Tuning,
     about,
+    average_text,
     beside,
     length,
     spectrum,
@@ -85,7 +87,9 @@ def test_live_graph_shows_a_tone_where_it_is() -> None:
 
 def test_steps_stay_inside_what_there_is() -> None:
     assert (step_average(30, True), step_average(30, False)) == (60, 20)
-    assert (step_average(120, True), step_average(1, False), step_average(7, True)) == (120, 1, 10)
+    assert (step_average(120, True), step_average(1, False), step_average(7, True)) == (120, OFF_S, 10)
+    assert step_average(OFF_S, False) == OFF_S and step_average(OFF_S, True) == 1
+    assert average_text(OFF_S) == "Disabled" and average_text(30) == "up to 30 s"
     marks = [Mark(h, h * 40e6) for h in (3, 9, 11)]
     assert (beside(marks, 9, True).harmonic, beside(marks, 9, False).harmonic) == (11, 3)
     assert beside(marks, 11, True) is None
@@ -428,6 +432,20 @@ def test_colours_change_at_once_and_are_saved(window, tmp_path, monkeypatch) -> 
     assert bar.take() is None                        # nothing for the radio to do
 
 
+def test_the_window_shows_what_a_box_filter_gives(window) -> None:
+    from PIL import Image
+
+    rng = np.random.default_rng(1)
+    for shape in ((600, 200), (1080, 123), (30, 2000)):       # wider, lower, narrower
+        g = rng.integers(0, 256, shape, np.uint8)
+        window.show(g)
+        want = np.asarray(Image.fromarray(g).resize(window.size, Image.BOX))
+        assert (shown(window)[..., 0] == want).all()
+    picture = window._picture
+    window.show(g)                                            # the same one is not drawn again
+    assert window._picture is picture
+
+
 def test_phase_shows_at_once_and_keeps_the_colours(window) -> None:
     bar, asked = window.sidebar, []
     bar.show_as(phase=True)                          # before there is any picture
@@ -533,3 +551,24 @@ def test_quick_clicks_add_up_and_show_at_once(window) -> None:
     bar.tuned(tuning(gain_db=36.0))
     bar.tuned(tuning(gain_db=10.0))                  # the program's own choice
     assert shown() == "10 dB"
+
+
+def test_a_band_that_fails_leaves_the_window_open(monkeypatch) -> None:
+    """uConsole: a band switch whose harmonic fell outside the received band ended the program."""
+    from rephos.live import auto
+
+    room = Room([("800x600@60", -12.0, ROOM)], high_hz=290e6)
+    strip = Strip([Request("harmonic", 7), Request("harmonic", 3)])
+    real, calls, said = auto.run_clear, [], []
+
+    def failing(cfg, source, sinks, freq_hz, **k):
+        calls.append(freq_hz)
+        if len(calls) == 2:
+            raise ValueError("no harmonic of the pixel clock inside the received band")
+        return real(cfg, source, sinks, freq_hz, **k)
+
+    monkeypatch.setattr(auto, "run_clear", failing)
+    run_auto(Finder(room, ONE), [Window(strip)], LiveConfig(), log=said.append)
+    assert not strip.wishes and len(calls) >= 3          # still open, and the next click works
+    assert any("back to the last one that worked" in m for m in said)
+    assert strip.told[-1].harmonic == 3

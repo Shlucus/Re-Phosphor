@@ -732,15 +732,23 @@ def find_blanking(img: np.ndarray, h_blank_frac: float, v_blank_lines: int) -> t
 
 def active_view(img: np.ndarray, width: int, height: int, h_total: int, v_total: int,
                 origin: tuple[int, int] | None = None) -> np.ndarray:
-    """Roll the raster so the blanking sits at the right/bottom and crop the visible area.
+    """The visible area, as if the raster were rolled so that the blanking sits at the right/bottom.
 
     `origin` = (first active row, first active col); found with find_blanking when omitted.
     """
     v, c = img.shape
     r0, c0 = origin if origin is not None else find_blanking(img, 1 - width / h_total,
                                                              v_total - height)
-    out = np.roll(np.roll(img, -r0, axis=0), -c0, axis=1)
-    return out[:height, : max(1, int(round(c * width / h_total)))]
+    r0, c0, wide = r0 % v, c0 % c, min(c, max(1, int(round(c * width / h_total))))
+    height = min(v, height)
+    # what goes over an edge carries on at the other: up to four blocks, each copied once
+    out = np.empty((height, wide), img.dtype)
+    down, across = min(height, v - r0), min(wide, c - c0)
+    out[:down, :across] = img[r0:r0 + down, c0:c0 + across]
+    out[:down, across:] = img[r0:r0 + down, :wide - across]
+    out[down:, :across] = img[:height - down, c0:c0 + across]
+    out[down:, across:] = img[:height - down, :wide - across]
+    return out
 
 
 @lru_cache
