@@ -1,10 +1,11 @@
-"""A radio that loses a few samples without a word moves the page by a few pixels only."""
+"""A wide radio and a weak picture: a few samples lost without a word, and another page."""
 
 import numpy as np
 import pytest
 
 from rephos.live.clear import ClearFolder
 
+LOUD = 13.0                         # times the signal
 FS, CLOCK, H_TOTAL, V_TOTAL = 8e6, 40e6, 1056, 628
 
 
@@ -49,3 +50,33 @@ def test_a_few_lost_samples_are_put_right(page, lost, tail):
     assert f.slips == 1 and f.seconds > 0.8 * seconds
     fit = np.fft.ifft2(np.fft.fft2(after) * np.conj(np.fft.fft2(before)))
     assert np.abs(fit).argmax() == 0
+
+
+def test_another_page_replaces_the_one_before(page):
+    """At 16 MS/s no single spot stands out of the noise, and both pages were seen for over a minute."""
+    r, off, n, block = np.random.default_rng(0), 0.08 * FS, page.size, int(FS / 20)
+    other = np.roll(page.reshape(V_TOTAL, -1)[:600], 12, 0)         # the lines of text are elsewhere
+    other = np.concatenate([other, page.reshape(V_TOTAL, -1)[600:]]).ravel()
+    f = ClearFolder(FS, 8 * CLOCK + off, -off, 8, H_TOTAL, V_TOTAL, 120.0)
+    at = 0
+
+    def listen(blocks: int, what: np.ndarray) -> np.ndarray:
+        nonlocal at
+        for _ in range(blocks):
+            t = (at + np.arange(block)) / FS
+            z = what[(t * CLOCK * 4 % n).astype(np.int64)] * np.exp(-2j * np.pi * (off * t % 1))
+            z = z + LOUD * (r.normal(size=block) + 1j * r.normal(size=block))
+            f.push(z.astype(np.complex64))
+            at += block
+        return f.mean.copy()
+
+    before = listen(300, page)
+    after = listen(60, other)
+    bins = ((np.arange(V_TOTAL * f.nc) + 0.5) / f.nc * H_TOTAL * 4).astype(np.int64) % n
+    old, new = (p[bins].reshape(V_TOTAL, f.nc) for p in (page, other))
+    fit = np.fft.ifft2(np.fft.fft2(before) * np.conj(np.fft.fft2(old)))
+    place = np.unravel_index(np.abs(fit).argmax(), before.shape)
+    old, new = (np.roll(p, place, (0, 1)) for p in (old, new))
+    turn = np.vdot(old, before) / np.vdot(old, old)
+    share = (np.vdot(new - old, after / turn - old) / np.vdot(new - old, new - old)).real
+    assert share > 0.88

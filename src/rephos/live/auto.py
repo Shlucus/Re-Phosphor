@@ -67,6 +67,7 @@ class Watch:
 
     FADE = 0.4          # of its usual strength
     PATIENCE_S = 4.0    # noise bursts pass by themselves
+    BLACK_S = 15.0      # the tone is as strong as ever: maybe a black page, which doesn't stay either
     GOOD = 0.5          # picture quality worth staying for: looking elsewhere makes it stand still
     GONE = 0.15         # of its usual strength: what is on show is only the average from before
     FADED = "the signal faded"
@@ -135,7 +136,9 @@ class Watch:
             self.dipped = True
         elif why := self._poor(folder, strength):
             self.poor_since = self.poor_since or now
-            if now - self.poor_since > self.PATIENCE_S and now - self.began > self.hold:
+            black = why == self.WORSE and self.clear and not self.dipped
+            wait_s = self.BLACK_S if black else self.PATIENCE_S
+            if now - self.poor_since > wait_s and now - self.began > self.hold:
                 return why
         else:
             self.poor_since = None

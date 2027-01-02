@@ -23,6 +23,7 @@ from collections.abc import Callable
 import numpy as np
 from scipy.fft import fft, fft2, ifft, next_fast_len
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
+from scipy.special import erfc
 
 from rephos.live.scan import ROUGH, alone, believed, compared
 from rephos.live.still import Piece, StillFolder, compiled, inside
@@ -32,11 +33,13 @@ class ClearFolder:
     """push() complex samples, then picture() at any time once locked()."""
 
     BEAT = 6                       # frames per update of the picture
+    TWICE = 4, 8                   # beats that _new_page() takes for each of its two looks
     SPANS = (1, 2, 4, 8, 16)       # beats: how far back a change is looked for
     TILE = 4                       # rows that are judged together
     LOOKS = 20                     # at how clear the picture is, that count: about as long as
                                    # a faint one is averaged
-    STAYS, SAME = 0.9, 0.5        # how alike a beat and the picture are where they fit
+    STAYS, SAME = 0.9, 0.7        # how alike a beat and the picture are where they fit
+    PARTS = 10, 16                 # of the raster, down and across, that _new_page() judges
     CLEAR = 20                     # detail this far above the noise needs no longer average
 
     def __init__(self, fs: float, freq_hz: float, tone_hz: float, harmonic: int, h_total: int,
@@ -541,6 +544,9 @@ class ClearFolder:
                                           old / (burst / weight + self.loud / before + own))
             since = np.where((sure > enough) & (sure > best) & old, n, since)
             best = np.maximum(best, sure)
+        for m in self.TWICE:
+            if self.beats % m == 0:
+                since = np.where((since == 0) & self._new_page(b, w, m), 2 * m, since)
         self.resets = float((since > 0).mean())
         if not self.resets:
             if not self.all_calm:
@@ -558,6 +564,62 @@ class ClearFolder:
                 past = [self.ring[-i] for i in range(1, n)]
                 self.sum[hit] = sum(v * x[hit] for x, v in past)
                 self.known[hit] = sum(v for _, v in past)
+
+    def _new_page(self, b: np.ndarray, w: float, m: int) -> np.ndarray:
+        """Which tiles lie in a large part of the picture that holds something else now. A wide radio has
+        so much noise in each tile that no change stands out there, and another page was added to the one
+        before for minutes. Two looks at what is new, a few beats each, share no noise: what they agree
+        on, summed over a large part, is a change however faint it is. m: beats per look."""
+        none = np.zeros((len(self.tiles), self.nc), bool)
+        if len(self.ring) < 2 * m or self.beats < 4 * m:
+            return none
+        last = [(b, w), *(self.ring[-i] for i in range(1, 2 * m))]
+        looks = [sum(v * x for x, v in part) / sum(v for _, v in part) for part in (last[:m], last[m:])]
+        before = self.known - sum(v for _, v in last[1:])
+        then = self.sum - sum(v * x for x, v in last[1:])
+        fine = before > 2 * m * w
+        if not fine.any():
+            return none
+        then = np.where(fine, then / np.maximum(before, w), 0)
+        down = np.linspace(0, self.vt, self.PARTS[0] + 1).astype(int)[:-1]
+        across = np.linspace(0, self.nc, min(self.PARTS[1], self.nc // 3) + 1).astype(int)[:-1]
+
+        def total(x: np.ndarray) -> np.ndarray:
+            return np.add.reduceat(np.add.reduceat(x, down, 0), across, 1).astype(float)
+
+        count = total(fine)
+        level = np.add.reduceat(np.add.reduceat(then, down, 0), across, 1)
+        power_then = total(power(then))
+        off = self.loud[self.tile_of] / np.maximum(before, w) * fine     # noise in what was there before
+        own = np.maximum(power_then - total(off), 1e-30)
+        # a fade makes all of it weaker, and another page turns it a little, as both are measured against
+        # the old one. What did not change, at least the blanking, tells by how much
+        sure, rest = own > 200 * self.noise / (2 * m), []
+        for x in looks:
+            kept = (total(x.real * then.real + x.imag * then.imag)
+                    + 1j * total(x.imag * then.real - x.real * then.imag))[sure] / own[sure]
+            kept = kept[np.argsort(np.abs(kept))[-(kept.size // 5):]] if kept.size > 8 else np.ones(1)
+            gain = complex(np.median(kept.real), np.median(kept.imag))
+            gain *= float(np.clip(abs(gain), 0.3, 1.0)) / max(abs(gain), 1e-9)
+            rest.append((x - np.complex64(gain) * then) * fine)
+        one, two = rest
+        new = total((one * np.conj(two)).real) - abs(gain) ** 2 * total(off)
+        chance = self.noise / m * np.sqrt(np.maximum(count, 1) / 2)
+        detail = own - np.abs(level) ** 2 / np.maximum(count, 1)
+        # where much of the page has changed, less is needed to believe it of the next part
+        z = new / chance
+        least = 6.0
+        if z.max() > 6 or new.sum() > 6 * math.sqrt(float(np.vdot(chance, chance))):
+            by = np.sort(z, axis=None)[::-1]
+            lucky = by.size * erfc(by / math.sqrt(2)) / 2       # so many would be over it by chance
+            enough = np.flatnonzero(lucky <= 0.02 * np.arange(1, by.size + 1))
+            least = min(6.0, float(by[enough[-1]])) if enough.size else 6.0
+        hit = (z >= least) & (new > 0.25 * detail) & (new > 0.02 * own)
+        if hit.mean() > 0.25:           # another page: what seems the same has just not stood out yet
+            hit[:] = True               # (a film does not get here, as nothing in it grows old)
+        row = np.searchsorted(down, self.tiles, side="right") - 1
+        col = np.searchsorted(across, np.arange(self.nc), side="right") - 1
+        return hit[row][:, col] & fine[self.tiles]
 
     def _tile(self, x: np.ndarray) -> np.ndarray:
         """Mean over each few rows."""

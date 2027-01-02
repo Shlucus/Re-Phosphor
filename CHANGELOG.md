@@ -48,6 +48,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   starts over.
 - Among bands that are all faint, a wide radio listens to six for longer, not to three.
 - A band on which the picture keeps jumping is left after some 20 seconds, and comes last in the next choice.
+- After a change to another page the one before no longer shines through for a minute with a wide radio:
+  changes too faint to see in one spot are found over larger parts of the picture.
+- A black page no longer starts a new search after a few seconds.
 - A page that was first placed slightly off moves to its right place after a few looks.
 - A few losses in the HackRF's own buffer no longer make it start over at a lower rate.
 - Slice joining can listen to up to four slices on each side of the band (Advanced settings), for finer
