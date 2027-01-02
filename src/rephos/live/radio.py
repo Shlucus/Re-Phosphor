@@ -31,35 +31,9 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from scipy.fft import fft
 
 BLOCK_S = 0.05
 log = logging.getLogger(__name__)
-
-
-SHARP = 30.0                    # of stands_out(): noise alone gives up to 20
-
-
-def _looked_at(rate_sps: float) -> int:
-    """Samples for stands_out(): about a thirtieth of a second."""
-    return 1 << round(math.log2(rate_sps / 30))
-
-
-def stands_out(b: bytes, rate_sps: float) -> float:
-    """How far the sharpest line in the band stands out of what is around it. Anywhere near a computer
-    there is always one."""
-    n, side = _looked_at(rate_sps), 512
-    x = np.frombuffer(b, np.uint8, 2 * (len(b) // 2)).astype(np.float32).view(np.complex64)
-    if len(x) < n:
-        return math.inf
-    x = (x[:n] - x[:n].mean()) * np.hanning(n).astype(np.float32)
-    z = fft(x, overwrite_x=True)
-    power = (z.real ** 2 + z.imag ** 2)
-    edge, middle = int(0.38 * n), max(side, int(20e3 * n / rate_sps))      # its filter, and its own line
-    power = np.concatenate([power[middle:edge], power[-edge:-middle]])
-    power = power[:len(power) // side * side].reshape(-1, side)
-    around = np.median(power, 1)
-    return float((power.max(1) / np.maximum(around, 1e-9)).max()) if around.any() else math.inf
 
 
 class RadioStopped(ConnectionError):
@@ -115,15 +89,6 @@ class Radio:
 
     def tune(self, freq_hz: float, gain_db: float) -> None:
         raise NotImplementedError
-
-    def sharp(self, b: bytes) -> bool:
-        """False when the radio's own oscillator shakes, so that nothing can be heard until it is tuned
-        again. b: samples just heard."""
-        return True
-
-    def hop_again(self) -> float:
-        """hop() to the same frequency, by way of another."""
-        return self.hop(self.freq_hz)
 
     can_hop = False                     # hop() keeps the stream going
 
@@ -359,7 +324,7 @@ class HackRfRadio(Radio):
                                         # long, and the stream may have broken off
     SILENT_S = 1.0                      # ... or something holds it up, though the library sees nothing
     GIVE_UP_S = 4.0
-    TRIES, AWAY_HZ = 6, 9.6e6           # when it has to be tuned again: see sharp()
+    START_HZ = 818e6                    # see _start()
     OVERRUN_S = 0.5                     # between two looks at how the board's own buffer does
     RING_S = 0.5
     ON_THE_WAY = 262_144 + 32_768       # bytes: the one transfer that is being filled, and the board's
@@ -448,26 +413,28 @@ class HackRfRadio(Radio):
         self._halt()
         self.freq_hz, self.gain_db = float(freq_hz), float(gain_db)
         first, last = self.gains(gain_db)
-        self._do("set_freq", int(freq_hz))
         self._do("set_lna_gain", first)
         self._do("set_vga_gain", last)
         if self._lib.hackrf_is_streaming(self._dev) != 1:       # not yet, or something broke it off
-            self._lib.hackrf_stop_rx(self._dev)
-            self._do("start_rx", self._callback, self._ring.address)
-        self._ring.clear()
-        skip, n = 2 * int(self.settle_s * self.rate_sps), 2 * _looked_at(self.rate_sps)
-        for _ in range(self.TRIES):
-            b = self._ring.take(skip + n, 1.0)
-            if not b or self.sharp(b[skip:]):
-                break
-            self._away()
-            self._ring.clear()
+            self._start()
+        self._do("set_freq", int(freq_hz))
         self._ring.clear()
         self._heard, self._hole = time.monotonic(), 0
         self._reader = threading.Thread(
             target=self._pump, daemon=True,
             args=(self._take, self._run, 2 * int(self.settle_s * self.rate_sps), self._lost))
         self._reader.start()
+
+    def _start(self) -> None:
+        """After a rest of 9 s or more, a HackRF Pro that is started on many frequencies below 600 MHz
+        has an oscillator that shakes: as loud as ever, but every line smeared over 400 kHz, until it is
+        tuned anew often enough. Started up here it never did (26 times; at 297 MHz 16 of 17),
+        nor when it was tuned somewhere else from here."""
+        self._lib.hackrf_stop_rx(self._dev)
+        self._do("set_freq", int(self.START_HZ))
+        self._ring.clear()
+        self._do("start_rx", self._callback, self._ring.address)
+        self._ring.take(2 * int(self.settle_s * self.rate_sps), 1.0)
 
     def _take(self, n: int) -> bytes:
         """The next n bytes. Now and then the stream breaks off, on some computers every few minutes.
@@ -504,23 +471,6 @@ class HackRfRadio(Radio):
         self.freq_hz = float(freq_hz)
         try:
             self._do("set_freq", int(freq_hz))
-        except RadioStopped:
-            self._broke_off()
-        return self._queue.qsize() * BLOCK_S + self._ring.held / 2 / self.rate_sps + self.settle_s
-
-    def sharp(self, b: bytes) -> bool:
-        """Now and then a HackRF comes out of a change of frequency with an oscillator that shakes: every
-        line is smeared over 400 kHz, for as long as it stays there, though it is as loud as before."""
-        return stands_out(b, self.rate_sps) > SHARP
-
-    def _away(self) -> None:
-        self._do("set_freq", int(self.freq_hz + self.AWAY_HZ))
-        time.sleep(self.TURN_S)
-        self._do("set_freq", int(self.freq_hz))
-
-    def hop_again(self) -> float:
-        try:
-            self._away()
         except RadioStopped:
             self._broke_off()
         return self._queue.qsize() * BLOCK_S + self._ring.held / 2 / self.rate_sps + self.settle_s

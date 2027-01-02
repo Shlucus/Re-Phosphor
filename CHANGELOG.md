@@ -32,8 +32,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A HackRF that stops for a moment is started again at once, and the picture keeps its average.
 - A HackRF whose own small buffer runs over, which tears the picture and was never told, now goes to a
   lower sample rate, also when `--rate` asked for more.
-- A HackRF whose tuner did not settle after a change of frequency, which smears every line until no
-  picture is left, is tuned again until it did.
+- A HackRF Pro could come out of a rest with a tuner that never settled, which smears every line until no
+  picture is left. It is now started on a frequency where that doesn't happen.
 - Joined slices keep more of the faint detail that tells letters apart.
 - With `--freq`, a start on noise no longer lasts: without a picture after 20 seconds it looks for the
   screen's tone again.

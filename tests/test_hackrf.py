@@ -11,7 +11,6 @@ import pytest
 
 from rephos.live import radio, still
 from rephos.live.auto import steady
-from rephos.live.join import Hopper
 from rephos.live.look import Look
 from rephos.live.radio import HackRfRadio, Radio, RadioStopped, kind_of, open_radio
 from rephos.live.scan import known_timings, plan, tune_clear
@@ -110,49 +109,16 @@ def test_a_rate_at_which_the_board_itself_loses_signal_is_not_used(board) -> Non
         r.close()
 
 
-def test_tunes_again_when_its_oscillator_shakes(board) -> None:
+def test_always_starts_where_its_oscillator_comes_up_right(board) -> None:
     r = HackRfRadio(8e6)
     try:
-        r.tune(18e6, 40)
-        assert r.sharp(r.read(0.1))
         r.tune(100e6, 40)
-        board.fake_forget()
-        r.hop(18e6)
-        r.read(0.1)
-        b = r.read(0.1)
-        assert not r.sharp(b)
-        for _ in range(2):
-            time.sleep(r.hop_again())
-        r.read(0.1)
-        assert r.sharp(r.read(0.1))
+        assert board.fake_state(6) == 818 and heard(r.read(0.1)) == {100}
+        r.change_rate(4e6)
+        r.tune(101e6, 40)
+        assert board.fake_state(5) == 2 and board.fake_state(6) == 818 and heard(r.read(0.1)) == {101}
     finally:
         r.close()
-
-
-def test_slices_are_only_taken_when_the_radio_hears_sharply() -> None:
-    class Shaky:
-        freq_hz, hops, sharp_after = 0.0, 0, 3
-
-        def hop(self, freq_hz: float) -> float:
-            self.freq_hz, self.hops = freq_hz, 0
-            return 0.0
-
-        def hop_again(self) -> float:
-            self.hops += 1
-            return 0.0
-
-        def sharp(self, b: bytes) -> bool:
-            return self.hops >= self.sharp_after
-
-    radio, fs = Shaky(), 1e5
-    h, b, at = Hopper(radio, 100e6, fs, listen_s=0.5, settle_s=0.1, back_s=0.1), bytes(20000), 0
-    h.begin()
-    for _ in range(60):
-        h.route(b, at)
-        at += 10000
-        if h.slices:
-            break
-    assert [len(s.x) for s in h.slices] == [50000] * 3 and not h.busy and radio.hops == 3
 
 
 def test_a_pulled_plug_is_said(board) -> None:
