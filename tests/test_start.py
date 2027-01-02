@@ -33,7 +33,12 @@ def test_radios_are_read_from_what_their_tools_say(monkeypatch) -> None:
 
 def test_the_second_rtl_sdr_can_be_named(monkeypatch) -> None:
     seen = []
-    monkeypatch.setattr(radio, "RtlTcpRadio", lambda rate, **kw: seen.append(kw["device"]))
+
+    def opened(rate, device, **kw):
+        seen.append(device)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(radio, "RtlTcpRadio", opened)
     radio.open_radio("rtl:1")
     radio.open_radio("rtl", device=2)
     assert seen == [1, 2]

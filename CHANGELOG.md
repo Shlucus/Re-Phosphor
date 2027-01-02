@@ -15,12 +15,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - With fast radios the values between two samples are always calculated, which shows thin strokes that
   used to fall between them.
+- A HackRF goes to a lower sample rate by itself when the computer keeps missing signal, unless `--rate`
+  says which one to use.
+- Slice joining asks less of the outer slices of a fast radio, where noise alone is easier to tell apart.
 
 ### Fixed
 
 - With `--freq`, a radio that stops sending for a moment no longer closes the window: it says so, starts
   the radio again and carries on. A HackRF gets a few seconds before it counts as stopped.
 - When the window closes by itself, the terminal says why.
+- A HackRF that stops for a moment is started again at once, and the picture keeps its average.
+- With `--freq`, a start on noise no longer lasts: without a picture after 20 seconds it looks for the
+  screen's tone again.
 
 ## [0.1.1] - 2027-01-01
 

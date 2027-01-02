@@ -290,7 +290,7 @@ def test_a_band_never_heard_can_be_tried() -> None:
 def test_a_given_frequency_can_be_left_too() -> None:
     opened = []
 
-    def open_source(freq_hz: float, gain_db: float) -> Room:
+    def open_source(freq_hz: float, gain_db: float, rate: float) -> Room:
         opened.append((round(freq_hz / 1e6, 1), gain_db))
         room = Room([("800x600@60", 0.0, ROOM)])
         room.tune(freq_hz, gain_db)
@@ -300,6 +300,61 @@ def test_a_given_frequency_can_be_left_too() -> None:
     run_fixed(LiveConfig(pixel_clock_hz=t.pixel_clock_hz), open_source, [Window(strip)], 120.2e6, 40.0)
     assert opened == [(120.2, 40.0), (160.2, 40.0), (160.2, 30.0)]
     assert strip.told[0].automatic is None
+
+
+def test_a_computer_that_misses_signal_gets_less_of_it(monkeypatch) -> None:
+    from rephos.live.auto import Pace
+
+    now = [0.0]
+    with monkeypatch.context() as m:
+        m.setattr("rephos.live.auto.time.monotonic", lambda: now[0])
+
+        def late(share: float, seconds: float, pace: Pace, missed: list) -> bool:
+            out = False
+            for _ in range(int(seconds * 10)):
+                now[0] += 0.1
+                missed[0] += 0.1 * share
+                out = out or pace.late(missed[0])
+            return out
+
+        pace, missed = Pace(), [0.0]
+        assert not late(1.0, 3.0, pace, missed) and not late(0.02, 30.0, pace, missed)  # a hold-up
+        assert late(0.3, 20.0, pace, missed)                                            # for good
+
+    monkeypatch.setattr(Pace, "late", lambda self, dropped_s: True)
+    opened, said = [], []
+
+    def open_source(freq_hz: float, gain_db: float, rate: float) -> Room:
+        opened.append((round(freq_hz / 1e6, 2), rate))
+        room = Room([("800x600@60", 0.0, ROOM)])
+        room.tune(freq_hz, gain_db)
+        return room
+
+    strip = Strip([])
+    cfg = LiveConfig(pixel_clock_hz=T["800x600@60"].pixel_clock_hz, rate_sps=FS)
+    monkeypatch.setattr(Room, "dropped_s", 0.0, raising=False)
+    run_fixed(cfg, open_source, [Window(strip)], 120.2e6, 40.0, log=said.append, rates=(FS * 0.999,))
+    assert opened == [(120.2, FS), (120.2, FS * 0.999)]
+    assert any("--rate keeps it" in m for m in said)
+
+
+def test_where_nothing_stood_out_the_tone_is_looked_for_again(monkeypatch) -> None:
+    monkeypatch.setattr("rephos.live.auto.LOOK_AGAIN_S", 0.2)
+    opened = []
+
+    def open_source(freq_hz: float, gain_db: float, rate: float) -> Room:
+        opened.append(freq_hz)                  # an empty room, until the third time
+        room = Room([("800x600@60", 0.0, ROOM)] if len(opened) > 2 else [])
+        room.tune(freq_hz, gain_db)
+        return room
+
+    class Until(Window):
+        def poll(self) -> bool:
+            return not (len(opened) > 2 and any(s.locked for s in self.sidebar.seen[-3:]))
+
+    cfg = LiveConfig(pixel_clock_hz=T["800x600@60"].pixel_clock_hz)
+    run_fixed(cfg, open_source, [Until(Strip([], 10**9))], 120.2e6, 40.0, max_seconds=60.0)
+    assert len(opened) == 3
 
 
 def test_a_radio_that_stops_is_started_again_and_the_window_stays(monkeypatch) -> None:
@@ -321,7 +376,7 @@ def test_a_radio_that_stops_is_started_again_and_the_window_stays(monkeypatch) -
         def poll(self) -> bool:
             return len(opened) < 3              # closed by the user once it is back
 
-    def open_source(freq_hz: float, gain_db: float) -> Room:
+    def open_source(freq_hz: float, gain_db: float, rate: float) -> Room:
         opened.append(freq_hz)
         if len(opened) == 2:
             raise ConnectionError("not there yet")

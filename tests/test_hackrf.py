@@ -79,6 +79,22 @@ def test_a_hop_says_how_much_is_still_from_before(board, rate) -> None:
         r.close()
 
 
+def test_the_rate_can_be_lowered_on_the_way(board) -> None:
+    assert HackRfRadio.lower_rates(16e6) == (8e6, 4e6) and Radio.lower_rates(2.5e6) == ()
+    r = open_radio("hackrf", 16e6)
+    try:
+        assert not r.own_rate                                   # the user said so
+        r.tune(100e6, 40)
+        r.read(0.1)
+        r.change_rate(8e6)
+        r.tune(101e6, 40)
+        t = time.monotonic()
+        assert heard(r.read(0.5)) == {101} and r.block == 2 * int(8e6 * radio.BLOCK_S)
+        assert 0.4 < time.monotonic() - t < 1.2
+    finally:
+        r.close()
+
+
 def test_a_pulled_plug_is_said(board) -> None:
     r = HackRfRadio(4e6)
     try:
@@ -93,7 +109,7 @@ def test_a_pulled_plug_is_said(board) -> None:
 
 
 def test_a_busy_computer_is_no_pulled_plug(board, monkeypatch) -> None:
-    monkeypatch.setattr(HackRfRadio, "SILENT_S", 0.1)
+    monkeypatch.setattr(HackRfRadio, "LOOK_S", 0.02)
     r = HackRfRadio(4e6)
     try:
         r.tune(100e6, 40)
@@ -101,6 +117,25 @@ def test_a_busy_computer_is_no_pulled_plug(board, monkeypatch) -> None:
         next(chunks)
         r.hop(14e6)                                             # nothing for three times as long
         assert any(heard(next(chunks)) == {15} for _ in range(20)) and not r.stopped
+    finally:
+        r.close()
+
+
+def test_a_stream_that_breaks_off_goes_on_and_the_hole_is_counted(board) -> None:
+    r = HackRfRadio(4e6)
+    try:
+        r.tune(100e6, 40)
+        chunks, t = r.chunks(r.block), None
+        samples = 0
+        for i in range(40):
+            if i == 10:
+                r.hop(16e6)
+            b = next(chunks)
+            t = t or time.monotonic()
+            samples += (len(b) + r.last_gap_bytes) // 2 if i else 0
+        assert heard(b) == {17} and board.fake_state(5) == 2 and not r.stopped
+        assert 0.05 < r.dropped_s < 0.5
+        assert abs(samples / 4e6 - (time.monotonic() - t)) < 0.15       # the clock goes on as if heard
     finally:
         r.close()
 

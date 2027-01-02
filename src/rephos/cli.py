@@ -394,6 +394,7 @@ def cmd_live(args) -> int:
 
     which = None if args.file else _named_radio(args)
     kind = kind_of(which or "rtl")
+    own_rate = args.rate is None
     args.rate = args.rate or kind.start_rate()
     args.gain = kind.start_gain_db if args.gain is None else args.gain
     # the target's timing: a named mode, with any explicit value overriding it
@@ -420,12 +421,12 @@ def cmd_live(args) -> int:
     if args.file and args.freq is None and not (args.envelope or args.restore):
         print("note: say with --freq what the recording was tuned to, and weak leaks show too")
 
-    def open_source(freq_hz, gain_db):
+    def open_source(freq_hz, gain_db, rate=args.rate):
         if args.file:
             return FileSource(args.file, args.rate, realtime=not args.fast, loop=args.loop)
         if which is None:
-            return RtlSdrSource(freq_hz, args.rate, gain_db, device=args.device, ppm=args.ppm)
-        radio = open_radio(which, args.rate, device=args.device, ppm=args.ppm)
+            return RtlSdrSource(freq_hz, rate, gain_db, device=args.device, ppm=args.ppm)
+        radio = open_radio(which, rate, device=args.device, ppm=args.ppm)
         try:
             radio.tune(freq_hz, gain_db)
         except BaseException:
@@ -470,7 +471,8 @@ def cmd_live(args) -> int:
                 source.close()
         else:
             run_fixed(cfg, open_source, sinks, args.freq, None if args.file else args.gain,
-                      max_s=args.max_memory or 30.0, max_seconds=args.seconds)
+                      max_s=args.max_memory or 30.0, max_seconds=args.seconds,
+                      rates=kind.lower_rates(args.rate) if own_rate and not args.file else ())
     except KeyboardInterrupt:
         pass
     finally:

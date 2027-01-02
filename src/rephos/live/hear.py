@@ -35,6 +35,7 @@ class Hearing:
         self.piece_s = piece_s
         self.chunks = source.chunks(2 * int(round(cfg.rate_sps * piece_s)))
         self.tone = 0.0
+        self.unsure = False             # nothing stands out enough to be sure of the tone
         self.harmonic = self.finder.harmonic
         self.newest = b""               # the start of the last stretch, for the graph of the band
         self.first: list[np.ndarray] = []       # what the tone was found in
@@ -67,7 +68,8 @@ class Hearing:
         self.log(f"tone at {(self.freq + self.tone) / 1e6:.6f} MHz, {self.harmonic} x the pixel clock "
                  f"({(clock / cfg.pixel_clock_hz - 1) * 1e6:+.1f} ppm)"
                  + (f", stands out {score:.0f}x" if start is None else ""))
-        if start is None and score < self.FAINT:
+        self.unsure = start is None and score < self.FAINT
+        if self.unsure:
             self.log("WARNING: no clear leak here. Check the frequency, the antenna and the "
                      "screen mode.")
         self.notch = Notch(cfg.rate_sps, finder.others(self.tone))
@@ -93,6 +95,9 @@ class Hearing:
             n, gap = len(b) // 2, getattr(self.source, "last_gap_bytes", 0) // 2
             if gap:
                 folder.skip(gap)
+                if getattr(self.source, "roughly", False):  # the picture may be anywhere now
+                    self.source.roughly = False
+                    folder.expect_slip()
             at += gap
             mine = route(b, at, gap)
             at += n

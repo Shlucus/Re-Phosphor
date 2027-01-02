@@ -246,6 +246,7 @@ def run_clear(cfg: LiveConfig, source, sinks: list, freq_hz: float, max_s: float
     del start
     folder = ClearFolder(cfg.rate_sps, freq_hz, hearing.tone, hearing.harmonic, cfg.h_total,
                          cfg.v_total, max_s)
+    folder.unsure = hearing.unsure
     say = getattr(out.sidebar, "answer", None) or (lambda text: text and log(text))
     post = Post(cfg, source, freq_hz, hearing.harmonic, getattr(out.sidebar, "options", None), say)
     folder.follow = post.on("follow")

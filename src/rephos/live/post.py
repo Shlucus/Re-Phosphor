@@ -350,7 +350,10 @@ class Post:
     @property
     def least(self) -> float:
         """How alike the high slice's halves must be for a joined frame to be shown."""
-        return AGREE if self.averaging else ALONE
+        # by chance, halves with more values are less alike: noise alone reached 0.17 at 2.5 MS/s, 0.06
+        # at 8 and 0.04 at 16. And the slices of a fast radio lie further out, where a page is fainter
+        wide = min(1.0, math.sqrt(2.5e6 / self.cfg.rate_sps))
+        return (AGREE if self.averaging else ALONE) * wide
 
     @property
     def joining(self) -> bool:

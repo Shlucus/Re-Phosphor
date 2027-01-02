@@ -35,6 +35,9 @@ from rephos.live.scan import (
 from rephos.live.show import sidebar_of
 from rephos.live.sidebar import Mark, Request, Tuning
 
+SLOWER = "slower"
+NOTHING = 0.3                   # picture quality below which there is none
+LOOK_AGAIN_S = 20.0             # without a picture, where no tone stood out: then look for it again
 RETRY_S = 0.5                   # between two tries to start a radio that stopped
 FOLLOW_PPM = 100.0              # the most the screens' clock may move at once when followed
 
@@ -249,6 +252,34 @@ def fit(sinks: list, s: Screen) -> None:
             sink.scale_h = round(sink.scale_w * shape)
         elif isinstance(getattr(sink, "size", None), tuple) and hasattr(sink, "root"):
             sink.size = (sink.size[0], round(sink.size[0] * shape))
+
+
+class Pace:
+    """Tells when the computer can't follow the radio: signal that is missed is missing from the average,
+    so a lower rate shows more. A hold-up of a few seconds is no reason (a new start, slice joining)."""
+
+    SPAN_S, SPANS, SHARE = 4.0, 3, 0.08
+
+    def __init__(self) -> None:
+        self.began = self.before = None
+        self.bad = 0
+
+    def late(self, dropped_s: float) -> bool:
+        """dropped_s: missed so far. True when a good part was in each of the last few spans."""
+        now = time.monotonic()
+        if self.began is None:
+            self.began, self.before = now, dropped_s
+        took = now - self.began
+        if took < self.SPAN_S:
+            return False
+        self.bad = self.bad + 1 if dropped_s - self.before > self.SHARE * took else 0
+        self.began, self.before = now, dropped_s
+        return self.bad >= self.SPANS
+
+
+def slowed(rate: float, lower: float) -> str:
+    return (f"this computer misses signal at {rate / 1e6:g} MS/s: going on at {lower / 1e6:g} MS/s. "
+            "--rate keeps it as it is")
 
 
 class Interrupted(Exception):
@@ -580,9 +611,10 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
         tell()
         why: list[Request | str | bool] = []
         learnt: list[float | None] = [None]
+        pace = Pace()
 
-        def stop(folder, why=why, learnt=learnt, watch=watch, by_hand=shown.by_hand is not None,
-                 harmonic=best.harmonic) -> bool:
+        def stop(folder, why=why, learnt=learnt, watch=watch, pace=pace,
+                 by_hand=shown.by_hand is not None, harmonic=best.harmonic) -> bool:
             asked = wish()
             folder.max_n = longest() / folder.beat_s
             # only while it is surely this screen: noise would lead anywhere
@@ -594,6 +626,9 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
                 shown.learn(folder.detail, folder.looked_s)
                 tell()
             reason = asked or ("" if by_hand else watch.again(folder))
+            if not reason and radio.own_rate and radio.lower_rates(radio.rate_sps) \
+                    and pace.late(radio.dropped_s):
+                reason = SLOWER
             if reason:
                 why[:] = [reason, folder.locked]
             return bool(why)
@@ -619,6 +654,14 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
             return s                         # window closed or time is up
         if isinstance(why[0], Request):
             todo = why[0]
+        elif why[0] == SLOWER:
+            rate, known = radio.lower_rates(radio.rate_sps)[0], True
+            log(slowed(radio.rate_sps, rate))
+            radio.change_rate(rate)
+            seen = [v for s in (*screens, *finder.screens) for v in s.sightings.values()]
+            seen += [*shown.heard.values(), *shown.old.values(), *filter(None, [shown.by_hand])]
+            for v in {id(v): v for v in seen}.values():     # as far beside the tone as suits the rate
+                v.freq_hz, v.tone_hz = v.freq_hz + v.tone_hz + BESIDE * rate, -BESIDE * rate
         else:
             log(f"{why[0]}: picking the frequency again")
             moved = why[0] in (Watch.FADED, Watch.WORSE, Watch.STRONGER)
@@ -641,16 +684,19 @@ def waited(sinks: list, seconds: float, why: str) -> bool:
 
 def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: float,
               gain_db: float | None, max_s: float = 30.0, max_seconds: float | None = None,
-              log=None) -> None:
+              log=None, rates: tuple[float, ...] = ()) -> None:
     """One frequency, said by the user, who can go to other multiples and gains in the sidebar.
-    open_source: (freq_hz, gain_db) -> source. gain_db None: a recording, which stays where it is."""
+    open_source: (freq_hz, gain_db, rate) -> source. gain_db None: a recording, which stays where it is.
+    rates: the lower ones to go to, one by one, when the computer can't follow."""
     sidebar, clock = sidebar_of(sinks), cfg.pixel_clock_hz
     timing = Timing(cfg.width, cfg.height, cfg.h_total, cfg.v_total, clock / cfg.h_total / cfg.v_total)
+    name = f"{cfg.width}x{cfg.height}@{timing.refresh_hz:.0f}"
     low, high = min(100e6, freq_hz), max(1000e6, freq_hz)
     clear: dict[int, float] = {}         # detail of the picture at each multiple shown so far
     end = None if max_seconds is None else time.monotonic() + max_seconds
     say = log or (lambda m: print(m, flush=True))
     worked = lost = False                # the radio gave a picture once, and then stopped by itself
+    patience = LOOK_AGAIN_S
     while True:
         harmonic = max(1, round(freq_hz / clock))
 
@@ -660,11 +706,15 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
                 marks = [Mark(h, h * clock, detail=clear.get(h)) for h in every]
                 sidebar.tuned(Tuning(freq_hz, harmonic, gain_db, marks,
                                      low, high, longest_s=max_s,
-                                     screens=[f"{cfg.width}x{cfg.height}@{timing.refresh_hz:.0f}"]))
+                                     screens=[name]))
 
         asked: list[Request] = []
+        again: list[str] = []
+        opened: list = []
+        pace, began = Pace(), time.monotonic()
 
-        def stop(folder, asked=asked, tell=tell, harmonic=harmonic) -> bool:
+        def stop(folder, asked=asked, tell=tell, harmonic=harmonic, again=again, pace=pace, began=began,
+                 opened=opened, lower=rates, waits=patience, live=gain_db is not None) -> bool:
             nonlocal max_s
             if folder.looks and proven(folder.detail, folder.looked_s) != clear.get(harmonic):
                 clear[harmonic] = proven(folder.detail, folder.looked_s)
@@ -676,17 +726,23 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
                 tell()
             elif wish:
                 asked[:] = [wish]
-            return bool(asked)
+            elif lower and pace.late(opened[0].dropped_s):
+                again[:] = [SLOWER]
+            elif folder.unsure and not folder.locked and folder.quality < NOTHING \
+                    and live and time.monotonic() - began > waits:
+                again[:] = ["no picture yet: looking for the screen's tone again"]
+            return bool(asked or again)
 
         tell()
         try:
-            source = open_source(freq_hz, gain_db)
+            source = open_source(freq_hz, gain_db, cfg.rate_sps)
         except ConnectionError:
             if not lost:
                 raise                        # it never worked
             if not waited(sinks, RETRY_S, "the radio stopped. Is it still plugged in?"):
                 return
             continue
+        opened.append(source)
         try:
             # a recording read flat out counts its own seconds, not ours
             left = max_seconds if gain_db is None or end is None else max(0.0, end - time.monotonic())
@@ -694,6 +750,16 @@ def run_fixed(cfg: LiveConfig, open_source: Callable, sinks: list, freq_hz: floa
                                 stop=stop) is not None
         finally:
             source.close()
+        if again:
+            if again[0] == SLOWER:
+                say(slowed(cfg.rate_sps, rates[0]))
+                cfg = replace(cfg, rate_sps=rates[0])
+                freq_hz = harmonic * clock + BESIDE * rates[0]
+                rates = rates[1:]
+            else:
+                patience *= 2                    # a faint picture needs a long average: less often
+                say(again[0])
+            continue
         if not asked:
             # with a window only: without one nobody can see that it waits
             lost = worked and getattr(source, "stopped", False) \

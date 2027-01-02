@@ -49,6 +49,7 @@ class ClearFolder:
         self.beat_s = self.BEAT * h_total * v_total * harmonic / (freq_hz + tone_hz)
         self.max_n = max_s / self.beat_s
         self.locked = False
+        self.unsure = False            # nothing stood out where this began: perhaps the wrong tone
         self.fast = _smooth_below(self.vt)     # rows the search for movement looks at
         self.tiles = np.arange(0, self.vt, self.TILE)
         self.tile_rows = np.diff(np.append(self.tiles, self.vt))[:, None].astype(np.float32)

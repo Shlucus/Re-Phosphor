@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import logging
 import math
 import queue
 import re
@@ -31,6 +32,7 @@ from pathlib import Path
 import numpy as np
 
 BLOCK_S = 0.05
+log = logging.getLogger(__name__)
 
 
 class RadioStopped(ConnectionError):
@@ -60,6 +62,8 @@ class Radio:
         self.last_gap_bytes = 0
         self.dropped_s = 0.0
         self.stopped = False            # no more samples will come
+        self.roughly = False            # the newest gap was timed by the computer's clock, not counted
+        self.own_rate = False           # nobody asked for this rate: it may be lowered
         self._queue: queue.Queue = queue.Queue(maxsize=max(2, round(backlog_s / BLOCK_S)))
         self._run = 0                   # goes up at every change: older blocks are thrown away
 
@@ -67,6 +71,15 @@ class Radio:
     def start_rate(cls) -> float:
         """Samples per second when the user says nothing."""
         return 2.5e6
+
+    @classmethod
+    def lower_rates(cls, rate_sps: float) -> tuple[float, ...]:
+        """For a computer that can't follow: the next lower ones."""
+        return ()
+
+    def change_rate(self, rate_sps: float) -> None:
+        """Before the next tune(). Only for radios with lower_rates()."""
+        raise NotImplementedError
 
     def tune(self, freq_hz: float, gain_db: float) -> None:
         raise NotImplementedError
@@ -289,30 +302,30 @@ class HackRfRadio(Radio):
     edge = 0.375
     start_gain_db = None
     start_phase = True                  # with this much bandwidth strength alone hides the letters
-    SILENT_S = 1.0                      # the ring gets something every few milliseconds ...
-    PATIENCE = 4                        # ... but on a busy computer it can take a few times as long,
-                                        # while the library says that all is well
+    LOOK_S = 0.1                        # the ring gets something every few milliseconds: nothing for so
+                                        # long, and the stream may have broken off
+    SILENT_S = 1.0                      # ... or something holds it up, though the library sees nothing
+    GIVE_UP_S = 4.0
     RING_S = 0.5
     ON_THE_WAY = 262_144 + 32_768       # bytes: the one transfer that is being filled, and the board's
     TURN_S = 0.01                       # ... own buffer. Then the board sets its chips one by one
 
     def __init__(self, rate_sps: float) -> None:
         super().__init__(rate_sps)
+        self._reader: threading.Thread | None = None
         try:
             from rephos.live import _ring
         except ImportError as e:
             raise FileNotFoundError("a HackRF needs the part of rephos that is written in C: install "
                                     "a C compiler, then rephos again") from e
         self._lib, self._callback, self._dev = _libhackrf(), _ring.CALLBACK, ctypes.c_void_p()
-        self._ring = _ring.Ring(max(self.block, 2 * int(self.RING_S * rate_sps), 1 << 20))
-        self.settle_s = self.ON_THE_WAY / 2 / rate_sps + self.TURN_S
-        self._reader: threading.Thread | None = None
+        self._new_ring = _ring.Ring
         self._lib.hackrf_init()
         if self._lib.hackrf_open(ctypes.byref(self._dev)):
             self._lib.hackrf_exit()
             raise ConnectionError("no HackRF found, or another program is using it")
         try:
-            self._do("set_sample_rate", rate_sps)       # its filter follows, 3/4 as wide
+            self._set_rate(rate_sps)
             self._do("set_amp_enable", 0)
             self._do("set_antenna_enable", 0)           # no voltage on the antenna
         except BaseException:
@@ -327,6 +340,22 @@ class HackRfRadio(Radio):
 
         load = fold_load(16e6)
         return 16e6 if load < 0.125 else 8e6 if load < 0.25 else 4e6
+
+    @classmethod
+    def lower_rates(cls, rate_sps: float) -> tuple[float, ...]:
+        return tuple(r for r in (16e6, 8e6, 4e6) if r < rate_sps)
+
+    def change_rate(self, rate_sps: float) -> None:
+        self._halt()
+        self._lib.hackrf_stop_rx(self._dev)
+        self._set_rate(rate_sps)
+
+    def _set_rate(self, rate_sps: float) -> None:
+        self.rate_sps = float(rate_sps)
+        self.block = 2 * int(round(rate_sps * BLOCK_S))
+        self.settle_s = self.ON_THE_WAY / 2 / rate_sps + self.TURN_S
+        self._ring = self._new_ring(max(self.block, 2 * int(self.RING_S * rate_sps), 1 << 20))
+        self._do("set_sample_rate", self.rate_sps)      # its filter follows, 3/4 as wide
 
     def _do(self, what: str, *values) -> None:
         if not self._dev or getattr(self._lib, "hackrf_" + what)(self._dev, *values):
@@ -356,19 +385,40 @@ class HackRfRadio(Radio):
             self._lib.hackrf_stop_rx(self._dev)
             self._do("start_rx", self._callback, self._ring.address)
         self._ring.clear()
+        self._heard, self._hole = time.monotonic(), 0
         self._reader = threading.Thread(
             target=self._pump, daemon=True,
-            args=(self._take, self._run,
-                  2 * int(self.settle_s * self.rate_sps), lambda: self._ring.lost))
+            args=(self._take, self._run, 2 * int(self.settle_s * self.rate_sps), self._lost))
         self._reader.start()
 
     def _take(self, n: int) -> bytes:
-        run = self._run
-        for _ in range(self.PATIENCE):
-            b = self._ring.take(n, self.SILENT_S)
-            if b or run != self._run or self._lib.hackrf_is_streaming(self._dev) != 1:
+        """The next n bytes. Now and then the stream breaks off, on some computers every few minutes.
+        Then it is started again at once, and what was missed is counted: the picture can go on."""
+        run, since, asked = self._run, time.monotonic(), None
+        while run == self._run:
+            b, now = self._ring.take(n, self.LOOK_S), time.monotonic()
+            if b:
+                if asked is not None:
+                    log.info("the HackRF stopped (%s), going on after %.2f s", asked, now - self._heard)
+                self._heard = now
                 return b
+            if now - since > self.GIVE_UP_S:
+                break
+            state = self._lib.hackrf_is_streaming(self._dev)
+            if state != 1 or (asked is None and now - since > self.SILENT_S):
+                asked = state
+                self._lib.hackrf_stop_rx(self._dev)
+                if self._lib.hackrf_start_rx(self._dev, self._callback, self._ring.address):
+                    break
+                self._ring.clear()
+                self.roughly = True
+                self._hole = 2 * round((time.monotonic() - self._heard) * self.rate_sps)
         return b""
+
+    def _lost(self) -> int:
+        """Bytes missed before those that _take() gave last."""
+        hole, self._hole = self._hole, 0
+        return hole + self._ring.lost
 
     can_hop = True
 
@@ -554,6 +604,12 @@ def kind_of(which: str) -> type[Radio]:
 def open_radio(which: str = "auto", rate_sps: float | None = None, device: int = 0,
                ppm: int = 0) -> Radio:
     """which: auto, rtl, rtl:NUMBER, rtl_tcp://host:port, hackrf, soapy or soapy:driver=..."""
+    radio = _open(which, rate_sps, device, ppm)
+    radio.own_rate = rate_sps is None
+    return radio
+
+
+def _open(which: str, rate_sps: float | None, device: int, ppm: int) -> Radio:
     kind, _, rest = which.partition(":")
 
     def rate(of: type[Radio] = Radio) -> float:

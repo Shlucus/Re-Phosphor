@@ -1,7 +1,7 @@
 /* Stands in for libhackrf: a board that sends at the real pace, every sample the number of MHz it was
  * tuned to when it was heard. Like the real one it hands over
  * 256 KB at a time, through a buffer of its own. At 13 MHz somebody pulls the plug,
- * at 14 MHz the computer is busy for 0.3 s. */
+ * at 14 MHz the computer is busy for 0.3 s, at 16 MHz the stream breaks off. */
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,6 +40,7 @@ static void *send(void *none) {
         while (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
         if (board.freq == 14000000) { usleep(300000); board.freq = 15000000; clock_gettime(CLOCK_MONOTONIC, &next); }
+        if (board.freq == 16000000) { board.freq = 17000000; board.running = 0; break; }
         if (board.freq == 13000000) { board.gone = 1; board.running = 0; break; }
         if (++n % (WHOLE / PACKET) == 0) {
             transfer t = {&board, buffer, WHOLE, WHOLE, board.ctx, NULL};
