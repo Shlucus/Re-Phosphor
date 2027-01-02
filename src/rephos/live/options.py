@@ -101,7 +101,8 @@ class Setting:
 SETTINGS = (
     Setting("join_mode", "join", "Mode", "Manual",
             "Manual: joining starts when you press Join now. Automatic: it starts by itself "
-            "whenever the screen stays still.", choices=("Manual", "Automatic")),
+            "whenever the screen stays still, except with a fast radio (HackRF), which hears most of "
+            "that detail anyway.", choices=("Manual", "Automatic")),
     Setting("join_listen_s", "join", "Listening time", 3.0,
             "How long the radio listens on each side of the band in every pass. Longer gives "
             "cleaner detail, but the picture pauses longer.", low=1.0, high=10.0, step=0.5,

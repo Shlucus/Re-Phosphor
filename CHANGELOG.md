@@ -46,6 +46,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   800x600 and other modes with a round pixel clock. Its own tones are taken out from the start.
 - When a radio loses samples while the picture is weak, the picture no longer shows everything twice or
   starts over.
+- With a HackRF the picture is much cleaner: lines of text and plain areas are taken out of the noise over
+  the same width as with an RTL-SDR, and the finer detail is added on top. It used to be grainier than an
+  RTL-SDR on the same signal.
+- With a HackRF a changed or moving page shows up about as soon as with an RTL-SDR.
+- Slice joining no longer starts by itself with a HackRF, which froze the picture for 8 s again and again.
+  Join now still does it.
 - When two bands look equally good, both are listened to for longer before one is shown.
 - Among bands that are all faint, a wide radio listens to six for longer, not to three.
 - A band on which the picture keeps jumping is left after some 20 seconds, and comes last in the next choice.

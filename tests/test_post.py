@@ -20,6 +20,12 @@ CENTRE = H * PCLK + 20e3
 UP = 4                                   # the leak is made this much wider than the radio hears
 
 
+@pytest.fixture(autouse=True)
+def joins_by_itself(monkeypatch):
+    """The radio in here is a fast one, so that joining is quick to test."""
+    monkeypatch.setattr(post, "WIDE_SPS", 1e9)
+
+
 def page() -> np.ndarray:
     s = np.zeros((HG, W))
     s[5:35:4, 4:60] = 1                  # lines across
@@ -284,6 +290,15 @@ def test_manual_joining_waits_for_join_now_and_follows_the_settings() -> None:
     assert bar.shown == "Join more"                   # on the Join now button
     assert any(t.startswith("Starts in") for t in bar.seen)
     assert "Joining 2 of 2" in bar.seen
+
+
+def test_a_fast_radio_joins_only_when_asked(monkeypatch) -> None:
+    monkeypatch.setattr(post, "WIDE_SPS", CFG.rate_sps)
+    radio = Wide()
+    radio.tune(CENTRE, 0.0)
+    run_clear(CFG, radio, [framed(Bar(join_mode="Automatic", join_step=0.4))], CENTRE, max_seconds=15.0,
+              log=lambda m: None)
+    assert not radio.hops
 
 
 def test_a_noisy_pass_is_skipped_and_the_live_picture_kept(monkeypatch) -> None:

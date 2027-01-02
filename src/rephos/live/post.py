@@ -17,6 +17,7 @@ from rephos.live.folder import active_view
 from rephos.live.join import EDGE, Blend, Hopper, Pool, frame_rate, join, spectrum, usable
 
 AGAIN_S = 10.0              # after the page changed, before the next round
+WIDE_SPS = 6e6              # from here on joining never starts by itself
 QUIET_S = 6.0               # after the radio came back: the tuner settles, its tone looks weaker
 SURE = 0.5                  # folder quality worth a round
 CLEAN_EVERY_S = 3.0         # FoldNet cleans the average this often (it changes slowly)
@@ -200,7 +201,9 @@ class Post:
         still = self.doubt_at is None and folder.locked and _calm(folder) and folder.quality > SURE \
             and folder.seconds >= float(self.on("join_still_s"))
         rounds = int(self.on("join_rounds"))
-        manual = self.on("join_mode") == "Manual"
+        # the picture stands still for seconds while the radio listens elsewhere. A wide one has most of
+        # the detail anyway: there only a press of Join now is worth that (live: 29 times in an hour)
+        manual = self.on("join_mode") == "Manual" or self.cfg.rate_sps >= WIDE_SPS
         need = float(self.on("join_still_s"))
         if not folder.locked:
             self.why = "No picture"
