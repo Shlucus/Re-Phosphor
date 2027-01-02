@@ -88,7 +88,9 @@ class Drawer:
         if not cfg.crop or (self.placed and locked and t < self.due):
             return
         if not self.placed:
-            self.finder = self._new_finder(raster.shape[1])
+            # one without a placer adds up its looks, which must all be of the same place
+            if self.finder is None or self.finder.placer is None:
+                self.finder = self._new_finder(raster.shape[1])
             self.finder.look(raster)
             self.placed = locked
         elif self.looking.idle:

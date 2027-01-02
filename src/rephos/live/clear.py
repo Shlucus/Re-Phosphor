@@ -49,6 +49,7 @@ class ClearFolder:
         self.beat_s = self.BEAT * h_total * v_total * harmonic / (freq_hz + tone_hz)
         self.max_n = max_s / self.beat_s
         self.locked = False
+        self.next = 20                 # pieces until the first look for the lock
         self.unsure = False            # nothing stood out where this began: perhaps the wrong tone
         self.fast = _smooth_below(self.vt)     # rows the search for movement looks at
         self.tiles = np.arange(0, self.vt, self.TILE)
@@ -175,10 +176,14 @@ class ClearFolder:
                 continue
             s = self.start
             s.take(p)
-            if s.fresh >= 20 and s.fresh % 10 == 0:
+            if s.fresh >= self.next:
+                before = s.agreement() if s.half else 0.0
                 s.solve()
+                now = s.agreement()
+                # a longer look takes longer to work out: only once it can tell more
+                self.next = s.fresh + max(10, min(s.fresh // 4, 40))
                 self.pictures += 1
-                if s.agreement() > 0.6:
+                if now > ALIKE or (s.fresh >= 60 and min(now, before) > FAINT):
                     self._begin()
                     self.at = p.at + len(p.y)
 
@@ -677,6 +682,8 @@ PATCHES = ((0, 1, 1, 5.5, 0.34, 0.51), (0, 3, 3, 2.1, 0.74, 0.83), (1, 3, 3, 4.8
 # what may be enough for a change, and how many of those found may be noise: in a faint picture, and
 # in a strong one. There are thousands of looks a minute
 STEPS = (6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5, 10.0)
+ALIKE = 0.6                     # halves of the signal as alike as this: the lock is found ...
+FAINT = 0.3                     # ... or this twice, in a few seconds of a faint one. Noise gets to 0.15
 WRONG = 1e-4, 1e-2
 
 
