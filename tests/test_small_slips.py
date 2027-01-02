@@ -24,8 +24,8 @@ def page() -> np.ndarray:
     return (y / y.std()).astype(np.complex64)
 
 
-@pytest.mark.parametrize("lost", [6, 219, 3000])
-def test_a_few_lost_samples_are_put_right(page, lost):
+@pytest.mark.parametrize("lost,tail", [(6, 0), (219, 0), (3000, 0), (728, 0.02)])
+def test_a_few_lost_samples_are_put_right(page, lost, tail):
     r, off, n, block = np.random.default_rng(0), 0.08 * FS, page.size, int(FS / 20)
     f = ClearFolder(FS, 8 * CLOCK + off, -off, 8, H_TOTAL, V_TOTAL, 60.0)
     at = 0
@@ -35,16 +35,17 @@ def test_a_few_lost_samples_are_put_right(page, lost):
         for _ in range(blocks):
             t = (at + np.arange(block)) / FS
             z = page[(t * CLOCK * 4 % n).astype(np.int64)] * np.exp(-2j * np.pi * (off * t % 1))
-            z = z + 3 * (r.normal(size=block) + 1j * r.normal(size=block))
+            loud = np.where(r.random(block) < tail, 30.0, 3.0)     # not as even as noise should be
+            z = z + loud * (r.normal(size=block) + 1j * r.normal(size=block))
             f.push(z.astype(np.complex64))
             at += block
 
     listen(80)
     assert f.locked
-    before = f.shown - f.shown.mean()
+    before, seconds = f.shown - f.shown.mean(), f.seconds
     at += lost
     listen(40)
     after = f.shown - f.shown.mean()
-    assert f.slips == 1 and f.seconds > 4.5
+    assert f.slips == 1 and f.seconds > 0.8 * seconds
     fit = np.fft.ifft2(np.fft.fft2(after) * np.conj(np.fft.fft2(before)))
     assert np.abs(fit).argmax() == 0

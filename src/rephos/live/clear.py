@@ -316,7 +316,6 @@ class ClearFolder:
         ref = self.shown - self.shown.mean()
         now = b - b.mean()
         energy = float(np.vdot(ref, ref).real)
-        heard = float(np.vdot(now, now).real) - self.noise * self.n
         # too faint to tell, or still in its place
         if energy < 60 * self.noise:
             return False
@@ -330,7 +329,13 @@ class ClearFolder:
         by = int(np.abs(match).argmax())
         there, here = abs(match[by]), abs(match[0])
         side = (by + self.nc // 2) % self.nc - self.nc // 2
-        alike = there / math.sqrt(energy * max(heard, energy / 4))
+        # how much of a picture this beat holds: its halves share no noise. That taken off as measured
+        # elsewhere, a tenth too little of it hid real jumps (live, 800x600: 15 times the picture)
+        half = len(self.held) // 2
+        one, two = _total(self.held[:half]) / half, _total(self.held[half:]) / (len(self.held) - half)
+        heard = float(np.vdot(one - one.mean(), two - two.mean()).real)
+        rough = self.noise * math.sqrt(2 * self.n)
+        alike = there / math.sqrt(energy * max(heard, energy / 4, min(energy, rough)))
         # by whole lines it may be a page that scrolls
         clearly = 1 + min(0.2, max(0.01, 6 * chance))
         if (alike > self.SAME and there > clearly * here and (abs(side) > 1 or self.beats <= self.expect)
