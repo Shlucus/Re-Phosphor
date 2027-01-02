@@ -32,7 +32,7 @@ from scipy.ndimage import convolve1d, gaussian_filter, gaussian_filter1d, unifor
 from rephos.live.folder import cu8_to_complex
 from rephos.live.mode import Porches
 
-C_VERSION = 9
+C_VERSION = 10
 try:
     from rephos.live import _clear as compiled
     if getattr(compiled, "VERSION", 0) != C_VERSION:
@@ -676,6 +676,7 @@ class PlaceFinder:
 
     FINER = 4                # places tried per bin, for the place itself
     NEAR = 4                 # rows above and below the rough place, where it is looked for
+    PLAIN, CLEAR = 0.4, 60   # weight of the picture's evenness, once the signal is so clear: find()
     SKIP = 4                 # every so many rows are enough to tell the turns that are surely wrong
 
     def __init__(self, width: int, height: int, h_total: int, v_total: int, p: Porches,
@@ -683,12 +684,18 @@ class PlaceFinder:
         self.mode, self.porches, self.bins = (width, height, h_total, v_total), p, bins
         self.areas = {f: _areas(self.mode, p, bins, f) for f in (1, self.FINER)}
         self.found: tuple | None = None         # turns, bin and row of the last place, and it
+        self.weight = self.PLAIN
 
-    def find(self, raster: np.ndarray, turns: range = range(-6, 7)) -> Place:
-        """raster: complex, v_total rows of bins, averaged on the tone. turns: those tried."""
+    def find(self, raster: np.ndarray, turns: range = range(-6, 7), again: bool = False) -> Place:
+        """raster: complex, v_total rows of bins, averaged on the tone. turns: those tried.
+        In much noise both areas have to tell. But a page is not as even as is assumed here: with a plain
+        bar down one side it fits better without, and half the blanking in its place. So in a clear
+        signal what the blanking says counts for more."""
         line = raster.ravel().astype(np.complex64)
         m = line.reshape(raster.shape)
         everywhere = np.arange(len(m))
+        if len(turns) > 3 and not again and self.weight != self.PLAIN:
+            self.weight, self.found = self.PLAIN, None  # a wrong place looks like a faint signal
         if len(turns) > 3:                      # all roughly, and the two that are left exactly
             rough = self._costs(m, turns, 1, everywhere[::self.SKIP])
             turns = sorted(rough, key=lambda k: rough[k].min())[:2]
@@ -699,6 +706,10 @@ class PlaceFinder:
         sure = (float(coarse[order[1]].min()) - least) / max(usual - least, 1e-12) \
             if len(order) > 1 else float("nan")
         y, x = np.unravel_index(int(coarse[k].argmin()), raster.shape)
+        weight = self._clear(m, k, y, x)
+        if weight != self.weight and not again:
+            self.weight, self.found = weight, None
+            return self.find(raster, turns, again=True)
         if self.found is not None and (k, x) == self.found[:2] and abs(y - self.found[2]) <= 1:
             return self.found[3]._replace(sure=sure)    # as before: no need to look between the bins,
         at = k, x, y                                    # which takes longest
@@ -709,13 +720,23 @@ class PlaceFinder:
         self.found = *at, place
         return place
 
+    def _clear(self, m: np.ndarray, k: int, y: int, x: int) -> float:
+        """The weight for a signal in which the picture varies as much more than the blanking as here."""
+        rows, weight, cost = np.array([y, y + 1]) % len(m), self.weight, []
+        for self.weight in (0.0, 1.0):
+            cost.append(float(self._costs(m, [k], 1, rows)[k][0, x]))
+        self.weight, a = weight, self.areas[1]
+        more = float(np.exp((cost[1] - cost[0]) / a.picture_n - cost[0] / a.blank_n)) - 1
+        clear = a.picture_n * more * abs(more)
+        return 1.0 if clear < self.CLEAR else self.PLAIN
+
     def _cost(self, m: np.ndarray, k: int, finer: int, rows: np.ndarray) -> np.ndarray:
         """_costs() of one turn in C: a uConsole's cache is too small for whole pictures of sums."""
         a, height, out = self.areas[finer], self.mode[1], np.empty((len(rows), m.shape[1]))
         compiled.places(np.ascontiguousarray(m, np.complex64), out, a.hsync, a.inverse, *m.shape, k,
                         int(rows[0]), int(rows[1] - rows[0]) % len(m), height,
                         height + self.porches.v_front, self.porches.v_sync, *a.edge, *a.inside,
-                        a.blank_n, a.picture_n)
+                        a.blank_n, a.picture_n, self.weight)
         return out
 
     def _costs(self, m: np.ndarray, turns: Iterable[int], finer: int, rows: np.ndarray
@@ -758,7 +779,7 @@ class PlaceFinder:
             level = np.roll(_along(short, narrow, 1), -left, 1)
             page = np.maximum(in_page - (level.real ** 2 + level.imag ** 2) / areas.picture_n, 1e-12
                               ) / areas.picture_n
-            out[k] = areas.blank_n * np.log(blank) + areas.picture_n * np.log(page)
+            out[k] = areas.blank_n * np.log(blank) + self.weight * areas.picture_n * np.log(page)
         return out
 
 
@@ -797,6 +818,7 @@ class BlankingFinder:
         self.placer = PlaceFinder(*mode, porches, nc) if mode and porches and mode[3] == vt \
             else None
         self.turns, self.looks = 0, 0
+        self.surest = 0.0                       # of the place in use, when it was found
 
     def look(self, raster: np.ndarray) -> tuple[int, int]:
         """(row, bin) where the active picture starts, from this raster and the ones before."""
@@ -834,8 +856,9 @@ class BlankingFinder:
         self.looks += 1
         if p.sure < self.SURE:              # a changing page or too faint: no place is surely right
             self.looks = 0                  # the next look searches all turns again
-            if self.origin is not None:
+            if self.origin is not None and p.sure <= self.surest:
                 return self.origin
+        self.surest = p.sure
         self.turns = p.turns
         y, x = p.row, round(p.bin) % raster.shape[1]
         near = max(2, raster.shape[0] // 300), max(1, round(0.02 * raster.shape[1]))

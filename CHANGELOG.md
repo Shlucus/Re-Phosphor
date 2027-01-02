@@ -37,6 +37,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   until it is steady.
 - A screen is found much sooner with a HackRF: how clear its picture is was judged far too low at high
   sample rates, so the search went on for a minute.
+- The page no longer sits sideways, cut in two, when it has a plain column about as wide as the blanking,
+  as mail and chat programs do. An unsure first place is given up once a surer one is found.
 - A few losses in the HackRF's own buffer no longer make it start over at a lower rate.
 - Slice joining can listen to up to four slices on each side of the band (Advanced settings), for finer
   detail. Slices in which the screen can't be heard are left out.

@@ -983,18 +983,19 @@ static void sum_bins(const double *ONLY x, double *ONLY out, N w, N first, N n, 
 /* places(x, out, hsync, inverse, rows, bins, turns, first, step, height, vsync row, vsync rows, edge,
  * wide, left, narrow, blank, picture): PlaceFinder._costs for one turn, row by row, so that all it needs
  * at a time stays in the cache. x: complex64; out: float64, one row for each start first + i step;
- * hsync: float64, a value a bin; inverse: float64, 3 x 3; blank, picture: how many places those have */
+ * hsync: float64, a value a bin; inverse: float64, 3 x 3; blank, picture: how many places those have;
+ * weight: of what the picture says, against the blanking */
 static PyObject *places(PyObject *self, PyObject *args) {
     Py_buffer x, out, hsync, inverse;
     N h, w, first, step, height, v_row, v_rows, edge, wide, left, narrow, r, c, i, count;
-    double turns, blank_n, page_n;
+    double turns, blank_n, page_n, weight;
     float *turned = NULL;
     double *work = NULL;
     N *both = NULL, shared = 0;
     int ok = 0;
-    if (!PyArg_ParseTuple(args, "y*w*y*y*nndnnnnnnnnndd", &x, &out, &hsync, &inverse, &h, &w, &turns,
+    if (!PyArg_ParseTuple(args, "y*w*y*y*nndnnnnnnnnnddd", &x, &out, &hsync, &inverse, &h, &w, &turns,
                           &first, &step, &height, &v_row, &v_rows, &edge, &wide, &left, &narrow, &blank_n,
-                          &page_n))
+                          &page_n, &weight))
         return NULL;
     count = h > 0 && w > 0 ? out.len / (N)(w * sizeof(double)) : 0;
     if (h < 1 || w < 1 || x.len != h * w * 8 || out.len != count * w * (N)sizeof(double) || count < 1
@@ -1077,7 +1078,7 @@ static PyObject *places(PyObject *self, PyObject *args) {
                 in_page = some[5 * w + c]
                           - (some[3 * w + c] * some[3 * w + c] + some[4 * w + c] * some[4 * w + c]) / page_n;
                 o[c] = blank_n * log((rest > 1e-12 ? rest : 1e-12) / blank_n)
-                       + page_n * log((in_page > 1e-12 ? in_page : 1e-12) / page_n);
+                       + weight * page_n * log((in_page > 1e-12 ? in_page : 1e-12) / page_n);
             }
         }
         Py_END_ALLOW_THREADS
@@ -1091,7 +1092,7 @@ static PyObject *places(PyObject *self, PyObject *args) {
 static PyMethodDef methods[] = {
     {"places", places, METH_VARARGS, "places(x, out, hsync, inverse, rows, bins, turns, first, step, "
                                      "height, vsync row, vsync rows, edge, wide, left, narrow, blank, "
-                                     "picture)"},
+                                     "picture, weight)"},
     {"between", between, METH_VARARGS, "between(x, out, taps, count)"},
     {"energies", energies, METH_VARARGS, "energies(x, out, slope, rows, bins, tile)"},
     {"lean", lean, METH_VARARGS, "lean(total, x, by)"},
@@ -1116,6 +1117,6 @@ static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_clear", NULL, -1, m
 PyMODINIT_FUNC PyInit__clear(void) {
     PyObject *m = PyModule_Create(&module);
     /* raise it together with C_VERSION in still.py when a function here changes how it is called */
-    if (m && PyModule_AddIntConstant(m, "VERSION", 9) < 0) { Py_DECREF(m); return NULL; }
+    if (m && PyModule_AddIntConstant(m, "VERSION", 10) < 0) { Py_DECREF(m); return NULL; }
     return m;
 }

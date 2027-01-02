@@ -379,10 +379,12 @@ class Shown:
         return out
 
 
-def average_for(detail: float | None) -> float:
+def average_for(detail: float | None, rate_sps: float = 2.5e6) -> float:
     """Longest average (s) for a picture this clear. A faint one goes on getting clearer for minutes,
-    and keeps what it has while the signal fades."""
-    return 120.0 if detail is not None and detail < 0.3 else 30.0
+    and keeps what it has while the signal fades. So does the finer detail that a faster radio hears,
+    of which `detail` tells nothing."""
+    faint = 0.3 * max(1.0, rate_sps / 2.5e6)
+    return 120.0 if detail is not None and detail < faint else 30.0
 
 
 def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s: float | None = None,
@@ -496,7 +498,7 @@ def run_auto(finder: Finder, sinks: list, base: LiveConfig | None = None, max_s:
     hand_ok = None                           # and the band then, if set by hand
 
     def longest() -> float:
-        return max_s or average_for(shown.at.detail)
+        return max_s or average_for(shown.at.detail, radio.rate_sps)
 
     def tell() -> None:
         if sidebar is not None:

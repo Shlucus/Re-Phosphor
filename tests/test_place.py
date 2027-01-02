@@ -130,7 +130,8 @@ def test_running_sums_give_what_the_areas_themselves_do(name, bins, in_c, monkey
         page = at[:t.height, on[1]]
         c = np.array([(at * area).sum() for area in (blank, blank * a.hsync, blank * vsync)])
         rest = (np.abs(at) ** 2 * blank).sum() - np.real(np.conj(c) @ a.inverse @ c)
-        want = blank.sum() * np.log(rest / blank.sum()) + page.size * np.log(page.var())
+        want = blank.sum() * np.log(rest / blank.sum()) \
+            + f.weight * page.size * np.log(page.var())
         assert cost[y, x] == pytest.approx(want, rel=2e-3)
 
 
@@ -143,7 +144,7 @@ def test_places_are_the_same_in_c_and_in_numpy(name, bins, monkeypatch):
     m = raster(name, bins, turns=2, at=(t.v_total - 3, bins - 2)).astype(np.complex64)
 
     def run():
-        f.found = None
+        f.found, f.weight = None, 1.0
         rows = np.arange(t.v_total)
         near = np.arange(-4, 5) % t.v_total
         return (f._costs(m, [0, 2, -5], 1, rows), f._costs(m, [1], 1, rows[::4]),
@@ -156,3 +157,36 @@ def test_places_are_the_same_in_c_and_in_numpy(name, bins, monkeypatch):
     for a, b in zip(fast, slow, strict=True):
         for k in a:
             assert np.abs(a[k] - b[k]).max() < 2e-4 * np.ptp(b[k])
+
+
+@pytest.mark.parametrize("name,bins", [("1280x720@60", 356), ("800x600@60", 422)])
+def test_a_plain_column_as_wide_as_the_blanking_is_not_taken_for_it(name, bins):
+    """Mail and chat programs: one plain column between two others, seen at 800x600."""
+    t, p, r = COMMON_MODES[name], PORCHES[name], np.random.default_rng(4)
+    w, h, ht, vt = t.width, t.height, t.h_total, t.v_total
+    px = np.full((vt, ht), 1.5 - 0.3j)
+    px[:, w + p.h_front:w + p.h_front + p.h_sync] = 1.3 - 0.9j
+    px[h + p.v_front:h + p.v_front + p.v_sync] = 1.5 - 0.45j
+    px[:h, :w] = 0.9 + 0.1j
+    px[:h, :w // 5] = -1.0 + 0.5j
+    a = w // 5 + ht - w
+    px[:h, a:w] += np.repeat(np.repeat(0.5 * r.choice([-1, 1], (h // 12 + 1, (w - a) // 8 + 1)), 12, 0),
+                             8, 1)[:h, :w - a]
+    edges = np.linspace(0, ht, bins + 1).astype(int)
+    m = np.roll(np.add.reduceat(px, edges[:-1], axis=1) / np.diff(edges), (100, 30), axis=(0, 1))
+    m = m + r.normal(size=m.shape) + 1j * r.normal(size=m.shape)
+    row, col = finder(name, bins).look(m.astype(np.complex64))
+    assert abs(row - 100) <= 2 and abs(col - 30) <= 2
+
+
+def test_an_unsure_first_place_gives_way_to_a_surer_one(monkeypatch):
+    f = finder("1280x720@60", 56)
+    seen = iter([(0.05, 40), (0.02, 20), (0.2, 10), (0.9, 11), (0.1, 30)])
+
+    def find(raster, turns):
+        sure, x = next(seen)
+        return still.Place(100, float(x), 0, sure)
+
+    monkeypatch.setattr(f.placer, "find", find)
+    m = np.zeros((750, 56), np.complex64)
+    assert [f.look(m)[1] for _ in range(5)] == [40, 40, 10, 10, 10]

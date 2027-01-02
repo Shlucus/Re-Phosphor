@@ -354,6 +354,7 @@ def test_a_faint_screen_waits_for_the_ones_near_by_but_not_for_ever() -> None:
 
 def test_a_faint_picture_is_averaged_longer() -> None:
     assert [auto.average_for(d) for d in (None, 0.02, 0.2, 0.4, 50.0)] == [30, 120, 120, 30, 30]
+    assert [auto.average_for(d, 16e6) for d in (None, 0.1, 0.47, 50.0)] == [30, 120, 120, 30]
 
 
 @pytest.mark.parametrize("other, wanted, clear", [
